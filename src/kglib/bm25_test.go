@@ -378,13 +378,13 @@ func TestBM25RespectsTheLimit(t *testing.T) {
 	}
 
 	// The two legs must return DISJOINT sets, or the merge collapses them and
-	// truncation becomes a no-op: with legLimit == limit, two legs returning
-	// the same rows yield exactly `limit` entities and the final slice never
-	// fires. Mutation-confirmed — an earlier fixture where every entity matched
-	// both legs could not catch a removed truncation.
+	// truncation becomes a no-op: each leg fetches `limit` rows, so two legs
+	// returning the same rows yield exactly `limit` entities and the final
+	// slice never fires. Mutation-confirmed — an earlier fixture where every
+	// entity matched both legs could not catch a removed truncation.
 	//
-	// Six match by name only, six by observation only, so the merged set is
-	// twice the leg window.
+	// Six match by name only and six by observation only, so with a limit of 3
+	// each leg returns 3 and the merged set is 6.
 	for i := 0; i < 6; i++ {
 		addTopic(t, store, fmt.Sprintf("marmalade topic %d", i),
 			fmt.Sprintf("prose with no query term, number %d", i), "p")
@@ -408,105 +408,6 @@ func TestBM25RespectsTheLimit(t *testing.T) {
 	}
 }
 
-// When an entity matches in both legs, the merged score is the larger of the
-// two, not the smaller and not the sum.
-//
-// The expected value is derived by running each leg on its own rather than
-// hard-coded, so the test states the merge rule instead of a BM25 constant
-// that would change with any tokenizer or corpus tweak.
-func TestBM25MergeTakesTheStrongerLeg(t *testing.T) {
-	store := bm25Store(t)
-	if err := store.EnsureFTSIndexes(); err != nil {
-		t.Fatalf("EnsureFTSIndexes: %v", err)
-	}
-
-	// Matches on BOTH its name and its observation, with different strengths:
-	// the name is a short document (one token), the prose a longer one.
-	both, err := store.CreateEntity("marmalade", "topic", "p")
-	if err != nil {
-		t.Fatalf("CreateEntity: %v", err)
-	}
-	if _, err := store.CreateObservation(both.ID,
-		"A longer note that mentions marmalade among several other words here.", "p"); err != nil {
-		t.Fatalf("CreateObservation: %v", err)
-	}
-	// Corpus filler so BM25 has non-degenerate document statistics.
-	for i := 0; i < 4; i++ {
-		addTopic(t, store, fmt.Sprintf("unrelated %d", i), "nothing of interest here", "p")
-	}
-
-	params := map[string]any{"q": "marmalade", "project_id": "p"}
-
-	nameScores := map[string]float64{}
-	nameEnts := map[string]*Entity{}
-	nameQ := fmt.Sprintf(`
-		CALL QUERY_FTS_INDEX('Entity', '%s', $q)
-		WITH node AS e, score
-		WHERE e.project_id = $project_id
-		RETURN `+store.entityColumns()+`, score
-	`, ftsEntityIndex)
-	if err := store.collectBM25(nameQ, params, nameScores, nameEnts); err != nil {
-		t.Fatalf("name leg: %v", err)
-	}
-
-	obsScores := map[string]float64{}
-	obsEnts := map[string]*Entity{}
-	obsQ := fmt.Sprintf(`
-		CALL QUERY_FTS_INDEX('Observation', '%s', $q)
-		WITH node AS o, score
-		MATCH (e:Entity)-[:HAS_OBSERVATION]->(o)
-		WHERE e.project_id = $project_id
-		RETURN `+store.entityColumns()+`, score
-	`, ftsObservationIndex)
-	if err := store.collectBM25(obsQ, params, obsScores, obsEnts); err != nil {
-		t.Fatalf("observation leg: %v", err)
-	}
-
-	nameScore, okName := nameScores[both.ID]
-	obsScore, okObs := obsScores[both.ID]
-	if !okName || !okObs {
-		t.Fatalf("fixture does not match in both legs (name=%v obs=%v); the merge rule "+
-			"cannot be observed", okName, okObs)
-	}
-	if nameScore == obsScore {
-		t.Fatalf("both legs scored %v identically; max and min are indistinguishable "+
-			"on this fixture", nameScore)
-	}
-	want := nameScore
-	if obsScore > want {
-		want = obsScore
-	}
-
-	merged, err := store.BM25Search("p", "marmalade", 10)
-	if err != nil {
-		t.Fatalf("BM25Search: %v", err)
-	}
-	var got float64
-	var found bool
-	for _, r := range merged {
-		if r.Entity.ID == both.ID {
-			got, found = r.Score, true
-		}
-	}
-	if !found {
-		t.Fatalf("the doubly-matching entity is missing from %v", names(merged))
-	}
-	if got != want {
-		t.Errorf("merged score = %v, want %v (max of name=%v, observation=%v); "+
-			"the merge is not taking the stronger leg",
-			got, want, nameScore, obsScore)
-	}
-}
-
-// The tradeoff that decides where this leg belongs: BM25 matches whole tokens,
-// so it does NOT find a term inside a camelCase or snake_case identifier, which
-// the CONTAINS path does. For code symbols that is a regression, not an
-// improvement — the two legs are complementary rather than one superseding the
-// other.
-//
-// Pinned as a test because it is the main reason not to simply replace the
-// keyword leg with this one. If a future tokenizer change makes BM25 split
-// identifiers, this test fails and the recommendation should be revisited.
 func TestBM25DoesNotSubstringMatchIdentifiers(t *testing.T) {
 	store := bm25Store(t)
 	if err := store.EnsureFTSIndexes(); err != nil {
@@ -568,5 +469,384 @@ func TestBM25ObservationLegIsProjectScoped(t *testing.T) {
 	if got[0].Entity.ProjectID != "alpha" {
 		t.Errorf("result belongs to project %q, want alpha — the observation leg is "+
 			"not scoped through the parent entity", got[0].Entity.ProjectID)
+	}
+}
+
+// The payoff, and the reason fusion exists rather than a choice between legs:
+// an identifier BM25 cannot tokenize is still reachable.
+//
+// TestBM25DoesNotSubstringMatchIdentifiers pins the limitation; this pins the
+// remedy. If fusion ever stops surfacing PublicEmbedder, the CONTAINS leg has
+// been dropped from the fusion and the regression is silent — the query still
+// returns plausible results, just not that one.
+func TestFusedSearchFindsIdentifiersBM25Cannot(t *testing.T) {
+	store := bm25Store(t)
+	if err := store.EnsureFTSIndexes(); err != nil {
+		t.Fatalf("EnsureFTSIndexes: %v", err)
+	}
+	if _, err := store.CreateEntity("batch_embed_worker", "function", "p"); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	if _, err := store.CreateEntity("PublicEmbedder", "function", "p"); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+
+	bm, err := store.BM25Search("p", "embed", 10)
+	if err != nil {
+		t.Fatalf("BM25Search: %v", err)
+	}
+	for _, r := range bm {
+		if r.Entity.Name == "PublicEmbedder" {
+			t.Fatalf("BM25 alone already finds PublicEmbedder; this test can no longer "+
+				"show what fusion adds (results: %v)", names(bm))
+		}
+	}
+
+	fused, err := store.FusedSearch("p", "embed", 10)
+	if err != nil {
+		t.Fatalf("FusedSearch: %v", err)
+	}
+	var found bool
+	for _, r := range fused {
+		if r.Entity.Name == "PublicEmbedder" {
+			found = true
+			if r.MatchType != legContains {
+				t.Errorf("PublicEmbedder matched via %q, want %q — only the substring "+
+					"leg can see inside a camelCase identifier", r.MatchType, legContains)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("fused search returned %v; PublicEmbedder is missing, so the CONTAINS "+
+			"leg is not contributing to the fusion", names(fused))
+	}
+}
+
+// A substring-only match joins the results but never outranks a BM25 match.
+//
+// This is what the uniform rank at the pool floor buys: BM25 stays in charge of
+// ordering everything it can tokenize, and the substring leg adds reach at the
+// bottom rather than noise at the top. Scoring that leg positionally instead
+// would let an alphabetically-early junk match lead.
+func TestFusedSearchRanksBM25MatchesAboveSubstringOnlyMatches(t *testing.T) {
+	store := bm25Store(t)
+	if err := store.EnsureFTSIndexes(); err != nil {
+		t.Fatalf("EnsureFTSIndexes: %v", err)
+	}
+
+	// Named to sort FIRST alphabetically, so a positional substring leg would
+	// put it at rank 1 and it would lead. Only BM25-invisible: "embed" is
+	// inside a camelCase word.
+	if _, err := store.CreateEntity("AaaEmbedderJunk", "function", "p"); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	// A real BM25 match: the tokenizer splits on underscores.
+	if _, err := store.CreateEntity("zzz_embed_handler", "function", "p"); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+
+	fused, err := store.FusedSearch("p", "embed", 10)
+	if err != nil {
+		t.Fatalf("FusedSearch: %v", err)
+	}
+	if len(fused) != 2 {
+		t.Fatalf("got %d results %v, want both identifiers", len(fused), names(fused))
+	}
+	if fused[0].Entity.Name != "zzz_embed_handler" {
+		t.Errorf("fused order is %v; the BM25 match must lead the substring-only match "+
+			"even though the latter sorts first alphabetically", names(fused))
+	}
+}
+
+// mergeBM25 keeps an entity's strongest score, not the sum and not the weakest.
+//
+// Asserted on the merge function directly, with scores chosen to make all three
+// rules give different answers: max=9, sum=12, min=1. Going through the store
+// would make the assertion depend on Okapi values that shift with any corpus or
+// tokenizer change, which is what the earlier version of this test did wrong.
+func TestMergeBM25KeepsTheStrongestScore(t *testing.T) {
+	name := []bm25Hit{{id: "both", score: 9}, {id: "nameOnly", score: 5}}
+	obs := []bm25Hit{{id: "obsOnly", score: 7}, {id: "both", score: 3}}
+
+	got := mergeBM25(name, obs)
+
+	// 9 (both, max of 9 and 3) > 7 (obsOnly) > 5 (nameOnly). Summing would put
+	// "both" at 12 — still first, so order alone cannot distinguish max from
+	// sum; taking the minimum would put it last, at 3.
+	want := []string{"both", "obsOnly", "nameOnly"}
+	if len(got) != len(want) {
+		t.Fatalf("merged %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("merged order is %v, want %v — the merge is not keeping each "+
+				"entity's strongest score", got, want)
+		}
+	}
+}
+
+// An entity matching through several observations is counted once per leg, so
+// its merged score is the best of those matches rather than a tally of them.
+//
+// Without the per-leg deduplication the observation leg would emit three hits
+// for one entity. The merge takes a max, so the score would be unchanged — the
+// damage is to the ranking: three slots of the leg's `limit` rows go to one
+// entity, pushing genuine matches out of the window entirely.
+func TestBM25CountsAnEntityOncePerLeg(t *testing.T) {
+	store := bm25Store(t)
+	if err := store.EnsureFTSIndexes(); err != nil {
+		t.Fatalf("EnsureFTSIndexes: %v", err)
+	}
+
+	// Name deliberately does NOT match, so this entity reaches the merge
+	// through the observation leg alone and consumes one of its rows.
+	many, err := store.CreateEntity("orange spread notes", "topic", "p")
+	if err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := store.CreateObservation(many.ID, "marmalade", "p"); err != nil {
+			t.Fatalf("CreateObservation %d: %v", i, err)
+		}
+	}
+	// Two more observation-leg matches, with LONGER observations so they score
+	// below the three short ones above. That ordering is what makes the
+	// deduplication observable: without it the leg's three rows all belong to
+	// the entity above and these two never enter the merge at all.
+	addTopic(t, store, "citrus notes",
+		"marmalade jam and other preserves made from whole citrus fruit", "p")
+	addTopic(t, store, "preserve notes",
+		"marmalade jam and other preserves made from shredded citrus peel", "p")
+
+	got, err := store.BM25Search("p", "marmalade", 3)
+	if err != nil {
+		t.Fatalf("BM25Search: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("got %d results %v, want 3 distinct entities — a single entity is "+
+			"consuming several rows of the observation leg", len(got), names(got))
+	}
+	seen := map[string]bool{}
+	for _, r := range got {
+		if seen[r.Entity.ID] {
+			t.Fatalf("%q appears twice in %v", r.Entity.Name, names(got))
+		}
+		seen[r.Entity.ID] = true
+	}
+}
+
+// A substring-only match must score strictly below a BM25 match, which is what
+// pinning the CONTAINS leg at the pool floor buys.
+//
+// The fixture needs a BM25 match that CONTAINS cannot see, which stemming
+// provides: a query for "marmalades" stems to the same root as "marmalade", so
+// BM25 matches, while "marmalades" is not a substring of "marmalade" so
+// CONTAINS does not. Scoring the substring leg at rank 1 instead would make
+// these two equal, which is why the comparison is strict.
+func TestFusedSearchScoresSubstringOnlyMatchesBelowBM25Matches(t *testing.T) {
+	store := bm25Store(t)
+	if err := store.EnsureFTSIndexes(); err != nil {
+		t.Fatalf("EnsureFTSIndexes: %v", err)
+	}
+
+	// Found by BM25 via the porter stemmer; invisible to CONTAINS.
+	stemmed, err := store.CreateEntity("marmalade", "topic", "p")
+	if err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	// Found by CONTAINS as a substring; invisible to BM25, which sees one token.
+	substring, err := store.CreateEntity("AaaMarmaladesJunk", "function", "p")
+	if err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+
+	fused, err := store.FusedSearch("p", "marmalades", 10)
+	if err != nil {
+		t.Fatalf("FusedSearch: %v", err)
+	}
+
+	var bm25Score, substringScore float64
+	var sawBM25, sawSubstring bool
+	for _, r := range fused {
+		switch r.Entity.ID {
+		case stemmed.ID:
+			bm25Score, sawBM25 = r.Score, true
+			if r.MatchType != legBM25 {
+				t.Fatalf("fixture invalid: %q matched via %q, want %q only — CONTAINS "+
+					"should not see it", r.Entity.Name, r.MatchType, legBM25)
+			}
+		case substring.ID:
+			substringScore, sawSubstring = r.Score, true
+			if r.MatchType != legContains {
+				t.Fatalf("fixture invalid: %q matched via %q, want %q only — BM25 "+
+					"should not see it", r.Entity.Name, r.MatchType, legContains)
+			}
+		}
+	}
+	if !sawBM25 || !sawSubstring {
+		t.Fatalf("fixture incomplete (bm25=%v substring=%v) in %v", sawBM25, sawSubstring, names(fused))
+	}
+	if !(bm25Score > substringScore) {
+		t.Errorf("BM25-only match scored %v and substring-only match %v; the substring "+
+			"leg sits at the pool floor, so it must score strictly lower",
+			bm25Score, substringScore)
+	}
+}
+
+// Equal scores are ordered by entity ID. Without it the merge inherits Go's
+// randomised map iteration and the limit truncates a differently-ordered slice
+// on every run, so identical queries return different results.
+func TestMergeBM25TiesBreakByEntityID(t *testing.T) {
+	got := mergeBM25([]bm25Hit{{id: "zz", score: 4}, {id: "aa", score: 4}, {id: "mm", score: 4}})
+
+	want := []string{"aa", "mm", "zz"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("tie order is %v, want %v (ascending entity ID)", got, want)
+		}
+	}
+}
+
+// collectBM25 must read the score from the trailing cell, not any other.
+//
+// Asserted on the leg directly, because the failure is invisible downstream:
+// the score decides only the merge ORDER, and the Score a caller finally sees
+// is a fusion value computed from rank, so it stays plausibly positive even
+// when every BM25 score has been decoded as zero. A leg whose scores are all
+// zero still returns results, just in entity-ID order.
+func TestCollectBM25ReadsTheScoreCell(t *testing.T) {
+	store := bm25Store(t)
+	if err := store.EnsureFTSIndexes(); err != nil {
+		t.Fatalf("EnsureFTSIndexes: %v", err)
+	}
+	// Same matching term, very different document lengths, so BM25's length
+	// normalization must give them different scores.
+	if _, err := store.CreateEntity("marmalade", "topic", "p"); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	if _, err := store.CreateEntity(
+		"marmalade preserves conserves jellies spreads and sundry sweet things",
+		"topic", "p"); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+
+	query := fmt.Sprintf(`
+		CALL QUERY_FTS_INDEX('Entity', '%s', $q)
+		WITH node AS e, score
+		WHERE e.project_id = $project_id
+		RETURN `+store.entityColumns()+`, score
+		ORDER BY score DESC, e.id
+	`, ftsEntityIndex)
+	hits, err := store.collectBM25(query,
+		map[string]any{"q": "marmalade", "project_id": "p"}, map[string]*Entity{})
+	if err != nil {
+		t.Fatalf("collectBM25: %v", err)
+	}
+	if len(hits) != 2 {
+		t.Fatalf("got %d hits, want 2", len(hits))
+	}
+	if !(hits[0].score > hits[1].score) {
+		t.Errorf("leg scores are %v and %v; the short document must outscore the long "+
+			"one, so a non-decreasing pair means the score was read from the wrong cell",
+			hits[0].score, hits[1].score)
+	}
+}
+
+// An entity both legs find is scored once, by BM25 alone.
+//
+// This is what restricting the substring tier to BM25's misses buys. Were they
+// allowed to overlap, the tier's contribution — 1/(k+limit+1) — would be added
+// on top, and it dwarfs the gap between adjacent BM25 ranks (1/61 against
+// 1/62), so BM25's ordering would be reshuffled by which entities happen to
+// contain the query as a literal substring.
+func TestFusedSearchDoesNotBoostEntitiesBothLegsFound(t *testing.T) {
+	store := bm25Store(t)
+	if err := store.EnsureFTSIndexes(); err != nil {
+		t.Fatalf("EnsureFTSIndexes: %v", err)
+	}
+	// Matched by BM25 (a whole token) and by CONTAINS (a literal substring).
+	both, err := store.CreateEntity("marmalade", "topic", "p")
+	if err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+
+	// Confirm the premise: the substring leg really does find it, so the
+	// exclusion is doing work rather than the leg being empty.
+	kw, err := store.KeywordSearch("p", "marmalade", 10)
+	if err != nil {
+		t.Fatalf("KeywordSearch: %v", err)
+	}
+	var inContains bool
+	for _, r := range kw {
+		if r.Entity.ID == both.ID {
+			inContains = true
+		}
+	}
+	if !inContains {
+		t.Fatalf("fixture invalid: the substring leg does not match %q", both.Name)
+	}
+
+	const limit = 10
+	fused, err := store.FusedSearch("p", "marmalade", limit)
+	if err != nil {
+		t.Fatalf("FusedSearch: %v", err)
+	}
+	if len(fused) != 1 {
+		t.Fatalf("got %d results %v, want 1", len(fused), names(fused))
+	}
+	if want := 1.0 / (rrfK + 1); fused[0].Score != want {
+		t.Errorf("score is %v, want %v — a single BM25 placement at rank 1. A larger "+
+			"value means the substring tier is adding a bonus on top of BM25 for an "+
+			"entity BM25 already found", fused[0].Score, want)
+	}
+	if fused[0].MatchType != legBM25 {
+		t.Errorf("MatchType = %q, want %q — the substring tier should not claim an "+
+			"entity BM25 found", fused[0].MatchType, legBM25)
+	}
+}
+
+// An entity is ranked by its BEST matching observation, not its worst.
+//
+// The aggregation that collapses observation rows to one row per entity has to
+// pick a score, and min is the plausible wrong choice: it would punish a
+// well-matched entity for also carrying a long, loosely-related note, which is
+// the normal shape of a topic that has accumulated history.
+func TestBM25RanksAnEntityByItsBestObservation(t *testing.T) {
+	store := bm25Store(t)
+	if err := store.EnsureFTSIndexes(); err != nil {
+		t.Fatalf("EnsureFTSIndexes: %v", err)
+	}
+
+	// Names deliberately do not match, so only the observation leg ranks these.
+	best, err := store.CreateEntity("alpha notes", "topic", "p")
+	if err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	// One very short observation — the strongest possible match — and one long
+	// one, the weakest. max picks the first, min the second.
+	if _, err := store.CreateObservation(best.ID, "marmalade", "p"); err != nil {
+		t.Fatalf("CreateObservation: %v", err)
+	}
+	if _, err := store.CreateObservation(best.ID,
+		"a rambling note which eventually mentions marmalade in passing among a "+
+			"great many other words that have nothing whatsoever to do with it", "p"); err != nil {
+		t.Fatalf("CreateObservation: %v", err)
+	}
+
+	// One observation of middling length: below the short one, above the long.
+	addTopic(t, store, "beta notes", "a shorter note about marmalade and jam", "p")
+
+	got, err := store.BM25Search("p", "marmalade", 10)
+	if err != nil {
+		t.Fatalf("BM25Search: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d results %v, want 2", len(got), names(got))
+	}
+	if got[0].Entity.ID != best.ID {
+		t.Errorf("order is %v; want %q first. Its best observation is an exact "+
+			"one-word match, so ranking it below an entity whose only note is "+
+			"longer means the aggregation is keeping the weakest score, not the "+
+			"strongest", names(got), best.Name)
 	}
 }

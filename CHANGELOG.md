@@ -11,6 +11,19 @@ everything below it is unreleased.
 
 ### Added
 
+- **`kg search --bm25`** — rank with Okapi BM25 over Kuzu's bundled full-text index
+  instead of substring matching. The default keyword leg scores every hit `1.0` and
+  orders by `updated_at`, so it has no term weighting, no stemming and no ranking:
+  `wiping hand-written knowledge` matched every file under `internal/knowledge/` and
+  returned a Spring Boot log plugin. BM25 weights rare terms above common ones and
+  returns the notes that document the wipe hazard. Needs no model, network or API key —
+  the extension ships inside `go-kuzu`. `kg index` builds the index, non-fatally, since
+  only a read-write open can create one.
+- **`kg search --fuse`** — append substring matches BM25 missed below its ranking, by
+  Reciprocal Rank Fusion. BM25 matches whole tokens, so it finds `batch_embed_worker`
+  for a query of `embed` but not `PublicEmbedder`; fusing restores the identifiers
+  without disturbing BM25's order. Both flags are single-scope and refuse `--all`,
+  layered scopes and `--with-personal` rather than silently falling back.
 - **`kg graph`** — render the knowledge graph as mermaid, DOT, or JSON, with `--root`,
   `--depth`, `--type`, and `--limit`. (#5)
 - **`kg graph --federated`** — one graph across a scope and every local layer it

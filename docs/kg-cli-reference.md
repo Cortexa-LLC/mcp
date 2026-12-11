@@ -152,6 +152,41 @@ kg search "handler" --public-only  # only the exported API surface
 See [Symbol visibility](#symbol-visibility) for why unexported symbols are
 indexed at all.
 
+#### BM25 relevance ranking (`--bm25`, `--fuse`)
+
+The default keyword leg matches substrings, OR's the tokens, and scores every
+hit `1.0` — so it has no term weighting, no stemming, and no ranking at all:
+results are ordered by `updated_at`, and relevance plays no part in which ones
+survive the limit. A query for `wiping hand-written knowledge` matched every
+file under `internal/knowledge/` and returned a Spring Boot log plugin.
+
+`--bm25` ranks with Okapi BM25 over Kuzu's bundled full-text index instead. It
+weights rare terms above common ones, so it knows `knowledge` is nearly
+worthless in this repository, and it stems — `replayed` finds `replay`. It needs
+no model, no network and no API key.
+
+```bash
+kg search "journal replay" --bm25
+```
+
+The tradeoff is real and runs the other way for code symbols: BM25 matches whole
+tokens, so it finds `batch_embed_worker` for a query of `embed` (the underscore
+splits) but **not** `PublicEmbedder`, which substring matching does find. The two
+approaches are complementary rather than one replacing the other.
+
+`--fuse` keeps both. BM25 ranks everything it can tokenize, and substring
+matches BM25 missed are appended below — so identifiers stay findable without
+disturbing BM25's ordering:
+
+```bash
+kg search "embedder" --fuse   # adds NewOllamaEmbedder, setEntityVisibility, …
+```
+
+Both flags require the full-text index, which `kg index` builds, and both work
+on a single scope at a time. They refuse `--all`, layered scopes and
+`--with-personal` rather than silently falling back, so a comparison cannot
+quietly measure the wrong search.
+
 ---
 
 ### `kg stats`

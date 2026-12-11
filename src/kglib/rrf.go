@@ -1,0 +1,143 @@
+package kglib
+
+import (
+	"sort"
+	"strings"
+)
+
+// Reciprocal Rank Fusion merges several ranked result lists without requiring
+// their scores to be comparable.
+//
+//	score(e) = Σ_legs 1 / (rrfK + rank_leg(e))
+//
+// Why this exists: the lexical legs are different retrieval paradigms. BM25
+// produces a graded relevance order; CONTAINS produces a set with no usable
+// order at all. There is no scale on which their outputs can be added, but
+// their rank orders are comparable by construction, which is what RRF needs.
+//
+// Where it must NOT be used, because this was measured rather than reasoned
+// about: fusing the two BM25 legs — names and observation content — by rank is
+// worse than keeping the stronger score, and not marginally. RRF reads only
+// ranks, so it throws away the Okapi scores, and the scores are where the IDF
+// weighting lives. IDF is the entire reason BM25 beats CONTAINS here: it is
+// what knows that "knowledge" is near-worthless in a corpus where most files
+// live under internal/knowledge/. Discard it and an entity ranked first for a
+// worthless term scores exactly what one ranked first for a rare term scores —
+// then the cross-leg agreement bonus doubles it, because a common word tends to
+// appear in both a name and its prose. Measured on the real graph, a query for
+// "wiping hand-written knowledge" went from returning the two notes that
+// document the wipe hazard to returning generic "Personal Knowledge Store"
+// documentation, and "journal replay" demoted journal_replay.go below a topic.
+// mergeBM25 keeps the max for that reason.
+//
+// So: max-merge within a paradigm, where the scores mean the same thing and
+// carry information; RRF across paradigms, where they do not.
+//
+// Two things are deliberately NOT folded into the fused score, both because
+// they would decide the order outright rather than adjust it:
+//
+//   - Recency. HybridSearch adds RecencyWeight*recency, up to 0.1. A three-leg
+//     fused score peaks at 3/(60+1) ≈ 0.049, so a recency term twice that size
+//     would rank by age and use relevance as the tiebreak.
+//   - The visibility penalty. defaultVisibilityPenalty is 0.15 — three times
+//     that same maximum — so every private entity would sort below every public
+//     one no matter how much better it matched. Visibility is applied in rank
+//     space instead; see rrfVisibilityOffset.
+const (
+	// rrfK is the conventional smoothing constant from the original RRF paper.
+	// It damps the gap between adjacent ranks: with k=60 a rank-1 hit scores
+	// 1/61 and a rank-5 hit 1/65, a 6% difference, so fusion favours agreement
+	// across legs over a strong placement in any one of them. That is the
+	// intended behaviour here — the legs disagree about what "strong" means.
+	rrfK = 60.0
+
+	// rrfVisibilityOffset demotes unexported symbols by treating them as though
+	// they placed this many positions lower in every leg that found them.
+	//
+	// Stated exactly, because a penalty whose effect nobody can predict is how
+	// the float version went wrong: at offset 2 a private entity ranked 1 is
+	// beaten by a public entity ranked 1 or 2, ties one ranked 3, and beats one
+	// ranked 4 or worse. Unlike subtracting a constant from the score, this does
+	// not depend on how the scores happen to be distributed.
+	rrfVisibilityOffset = 2
+)
+
+// rrfLeg is one retrieval leg's contribution to a fusion.
+type rrfLeg struct {
+	// name labels the leg in the fused result's MatchType, so a surprising
+	// ranking can be traced to the leg that produced it.
+	name string
+
+	// ids are entity IDs. When uniformRank is 0 they are a ranking, best
+	// first, and must already be deduplicated — a repeated ID would be scored
+	// twice at two different ranks.
+	ids []string
+
+	// uniformRank, when non-zero, says this leg has no meaningful internal
+	// order: every member is scored at this one rank.
+	//
+	// The CONTAINS leg is such a leg, and not by choice. KeywordSearchFiltered
+	// orders by updated_at DESC so that recency decides which rows survive the
+	// LIMIT — but it scores every row exactly 1.0, so rankResults then re-sorts
+	// the survivors into (visibility, entity ID) order. What comes back is
+	// alphabetical, and scoring it positionally would encode alphabetical order
+	// as relevance. A set is what it actually is, so a set is what it
+	// contributes.
+	uniformRank int
+}
+
+// fuseRRF scores entities by Reciprocal Rank Fusion and returns them ordered.
+//
+// entities supplies the Entity for every ID any leg mentions; an ID with no
+// entity is skipped rather than returned with a nil Entity, since every
+// consumer dereferences it. Legs are independent: an entity found by one leg
+// and missed by the others is still returned, which is the point — it is how a
+// camelCase identifier that BM25 cannot tokenize survives at all.
+func fuseRRF(legs []rrfLeg, entities map[string]*Entity) []*SearchResult {
+	scores := make(map[string]float64, len(entities))
+	matchedBy := make(map[string][]string, len(entities))
+
+	for _, leg := range legs {
+		for i, id := range leg.ids {
+			entity, ok := entities[id]
+			if !ok || entity == nil {
+				continue
+			}
+
+			rank := leg.uniformRank
+			if rank == 0 {
+				rank = i + 1
+			}
+			if entity.Visibility == VisibilityPrivate {
+				rank += rrfVisibilityOffset
+			}
+
+			scores[id] += 1.0 / (rrfK + float64(rank))
+			matchedBy[id] = append(matchedBy[id], leg.name)
+		}
+	}
+
+	results := make([]*SearchResult, 0, len(scores))
+	for id, score := range scores {
+		results = append(results, &SearchResult{
+			Entity:    entities[id],
+			Score:     score,
+			MatchType: strings.Join(matchedBy[id], "+"),
+		})
+	}
+
+	// A total order, not a stable sort: results are built out of a map and Go
+	// randomises map iteration, so "stable" would only preserve randomness and
+	// the limit would then truncate a differently-ordered slice on every run.
+	// Ties are routine here — two entities at the same rank in the same set of
+	// legs score bit-identically, which is exactly what a uniform-rank leg
+	// produces in bulk.
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].Score != results[j].Score {
+			return results[i].Score > results[j].Score
+		}
+		return entityIDOf(results[i]) < entityIDOf(results[j])
+	})
+
+	return results
+}
