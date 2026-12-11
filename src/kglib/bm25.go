@@ -2,6 +2,7 @@ package kglib
 
 import (
 	"fmt"
+	"sort"
 	"unicode"
 )
 
@@ -31,6 +32,13 @@ const (
 	// Without it BM25 is still weighted, but no better than CONTAINS at
 	// morphology.
 	ftsStemmer = "porter"
+)
+
+// Leg names, which become a result's MatchType so a surprising ranking can be
+// traced to the leg that produced it.
+const (
+	legBM25     = "bm25"
+	legContains = "contains"
 )
 
 // HasFTSIndexes reports whether both BM25 indexes exist in this database.
@@ -140,24 +148,82 @@ func hasSearchableTerm(query string) bool {
 	return false
 }
 
-// BM25Search runs the lexical leg with BM25 ranking and no visibility filter.
+// BM25Search runs the BM25 legs with no visibility filter.
 func (s *Store) BM25Search(projectID, query string, limit int) ([]*SearchResult, error) {
 	return s.BM25SearchFiltered(projectID, query, limit, SearchFilter{})
 }
 
-// BM25SearchFiltered runs BM25 over entity names and observation content,
-// merges the two by entity, and ranks by score.
+// BM25SearchFiltered ranks by BM25 over entity names and observation content.
 //
 // The filter is applied inside the Cypher, before the limit — the same reason
 // KeywordSearchFiltered does: a caller-side skip runs after truncation, so
 // asking for public results returns whatever share of the top N happened to be
 // public, routinely none.
 func (s *Store) BM25SearchFiltered(projectID, query string, limit int, filter SearchFilter) ([]*SearchResult, error) {
+	limit, err := s.prepareLexicalSearch(query, limit)
+	if err != nil {
+		return nil, err
+	}
+
+	entities := map[string]*Entity{}
+	order, err := s.bm25Order(projectID, query, limit, filter, entities)
+	if err != nil {
+		return nil, err
+	}
+
+	legs := []rrfLeg{{name: legBM25, ids: order}}
+	return s.fuseAndAttach(legs, entities, projectID, limit)
+}
+
+// FusedSearch runs every lexical leg with no visibility filter.
+func (s *Store) FusedSearch(projectID, query string, limit int) ([]*SearchResult, error) {
+	return s.FusedSearchFiltered(projectID, query, limit, SearchFilter{})
+}
+
+// FusedSearchFiltered adds the substring leg beneath the BM25 ranking.
+//
+// The two lexical approaches are complementary rather than one superseding the
+// other, which is why both are here. BM25 tokenizes, so it ranks prose well but
+// cannot see inside a camelCase identifier: a query for "embed" finds
+// batch_embed_worker, where the underscore splits, and misses PublicEmbedder
+// entirely. CONTAINS finds both and ranks neither.
+//
+// So the substring leg contributes reach, not order: it is restricted to
+// entities BM25 did not find, and sits at a rank below every BM25 result. That
+// keeps BM25 in charge of everything it can tokenize while leaving identifiers
+// findable. Letting the two legs overlap was tried and is wrong — see fuseRRF.
+func (s *Store) FusedSearchFiltered(projectID, query string, limit int, filter SearchFilter) ([]*SearchResult, error) {
+	limit, err := s.prepareLexicalSearch(query, limit)
+	if err != nil {
+		return nil, err
+	}
+
+	entities := map[string]*Entity{}
+	order, err := s.bm25Order(projectID, query, limit, filter, entities)
+	if err != nil {
+		return nil, err
+	}
+
+	missed, err := s.containsOnlyLeg(projectID, query, limit, filter, order, entities)
+	if err != nil {
+		return nil, err
+	}
+
+	legs := []rrfLeg{
+		{name: legBM25, ids: order},
+		// Strictly below every BM25 rank, which run 1..limit.
+		{name: legContains, ids: missed, uniformRank: limit + 1},
+	}
+	return s.fuseAndAttach(legs, entities, projectID, limit)
+}
+
+// prepareLexicalSearch validates a query and returns the effective limit.
+func (s *Store) prepareLexicalSearch(query string, limit int) (int, error) {
 	if query == "" {
-		return nil, fmt.Errorf("query cannot be empty")
+		return 0, fmt.Errorf("query cannot be empty")
 	}
 	if !hasSearchableTerm(query) {
-		return nil, fmt.Errorf("query contains no searchable terms")
+		return 0, fmt.Errorf("query contains no searchable terms")
 	}
 	if limit <= 0 {
 		limit = 20
@@ -165,14 +231,33 @@ func (s *Store) BM25SearchFiltered(projectID, query string, limit int, filter Se
 
 	has, err := s.HasFTSIndexes()
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	if !has {
-		return nil, fmt.Errorf(
+		return 0, fmt.Errorf(
 			"this database has no BM25 full-text index: run `kg index` to build one " +
 				"(a read-only open cannot create it)")
 	}
 
+	return limit, nil
+}
+
+// bm25Hit is one row from one FTS index: an entity and its Okapi score.
+type bm25Hit struct {
+	id    string
+	score float64
+}
+
+// bm25Order runs both FTS legs and returns their entities in merged BM25 rank
+// order, best first.
+//
+// `limit` rows per leg is provably enough, because the merge below keeps the
+// LARGER of an entity's two scores: anything in the global top-N is already in
+// some leg's top-N. If X's merged score came from leg A, every item ahead of X
+// in A has a higher score in A and so a merged score at least that high,
+// meaning it is ahead of X globally too. Fewer than `limit` items can therefore
+// precede X in A without pushing X out of the global top-N.
+func (s *Store) bm25Order(projectID, query string, limit int, filter SearchFilter, entities map[string]*Entity) ([]string, error) {
 	// Only when the column exists: a database written before it does not carry
 	// the property, and Kuzu rejects the whole query for a missing one.
 	visibilityClause := ""
@@ -183,29 +268,6 @@ func (s *Store) BM25SearchFiltered(projectID, query string, limit int, filter Se
 
 	params := map[string]any{"q": query, "project_id": projectID}
 
-	// `limit` per leg is provably enough, and no more is taken.
-	//
-	// Because the merge keeps the LARGER of an entity's two scores, anything in
-	// the global top-N is already in some leg's top-N: if X's merged score came
-	// from leg A, every item ahead of X in A has a higher score in A and so a
-	// merged score at least that high, meaning it is ahead of X globally too.
-	// Fewer than `limit` items can therefore precede X in A without pushing X
-	// out of the global top-N.
-	//
-	// Known gap, deliberately not papered over with an over-fetch factor:
-	// rankResults applies the visibility penalty AFTER this truncation, so an
-	// exported entity just outside the window cannot be promoted into it. A
-	// wider window makes that less likely without fixing it, and no test here
-	// could pin the right multiplier — the penalty is a flat 0.15 against BM25
-	// scores that span an order of magnitude, so whether it reorders anything
-	// is fixture-specific. The real fix is to apply visibility in the query,
-	// the way KeywordSearchFiltered applies PublicOnly.
-	legLimit := limit
-
-	scores := map[string]float64{}
-	entities := map[string]*Entity{}
-
-	// Leg 1: entity names.
 	nameQuery := fmt.Sprintf(`
 		CALL QUERY_FTS_INDEX('Entity', '%s', $q)
 		WITH node AS e, score
@@ -213,36 +275,132 @@ func (s *Store) BM25SearchFiltered(projectID, query string, limit int, filter Se
 		RETURN `+s.entityColumns()+`, score
 		ORDER BY score DESC, e.id
 		LIMIT %d
-	`, ftsEntityIndex, visibilityClause, legLimit)
-	if err := s.collectBM25(nameQuery, params, scores, entities); err != nil {
+	`, ftsEntityIndex, visibilityClause, limit)
+	nameHits, err := s.collectBM25(nameQuery, params, entities)
+	if err != nil {
 		return nil, fmt.Errorf("bm25 name search: %w", err)
 	}
 
-	// Leg 2: observation content, attributed to the parent entity.
+	// Observation content, attributed to the parent entity.
 	//
 	// Observation has no project_id column (verified: "Cannot find property
 	// project_id for o"), so the scope comes from the parent entity across
 	// HAS_OBSERVATION — the same route GetTopObservations takes.
+	//
+	// The aggregation is load-bearing, not tidiness. This index returns one row
+	// per matching OBSERVATION, so without collapsing to one row per entity the
+	// LIMIT counts observations: an entity with three matching notes consumes
+	// the whole window and genuinely different entities never reach the merge.
+	// Deduplicating in Go cannot fix that — it runs after the LIMIT has already
+	// thrown the other entities away. max(score) is the same rule mergeBM25
+	// applies across legs, pushed into the database where the limit can see it.
 	obsQuery := fmt.Sprintf(`
 		CALL QUERY_FTS_INDEX('Observation', '%s', $q)
 		WITH node AS o, score
 		MATCH (e:Entity)-[:HAS_OBSERVATION]->(o)
 		WHERE e.project_id = $project_id%s
+		WITH e, max(score) AS score
 		RETURN `+s.entityColumns()+`, score
 		ORDER BY score DESC, e.id
 		LIMIT %d
-	`, ftsObservationIndex, visibilityClause, legLimit)
-	if err := s.collectBM25(obsQuery, params, scores, entities); err != nil {
+	`, ftsObservationIndex, visibilityClause, limit)
+	obsHits, err := s.collectBM25(obsQuery, params, entities)
+	if err != nil {
 		return nil, fmt.Errorf("bm25 observation search: %w", err)
 	}
 
-	if len(entities) == 0 {
-		return []*SearchResult{}, nil
+	return mergeBM25(nameHits, obsHits), nil
+}
+
+// mergeBM25 combines the FTS legs by keeping each entity's strongest score.
+//
+// Max, not the sum: summing lets an entity with several mediocre matching
+// observations outrank one precise match, and the two indexes score over
+// different corpora — short identifiers against long prose, so different
+// average document lengths — which means their values are not on a common
+// scale to begin with.
+//
+// Max, and not Reciprocal Rank Fusion either, which is the non-obvious part.
+// Fusing these two legs by rank was measured and is worse: see fuseRRF's note
+// on why discarding the scores discards the IDF weighting that makes BM25 an
+// improvement over CONTAINS at all.
+func mergeBM25(legs ...[]bm25Hit) []string {
+	best := map[string]float64{}
+	for _, leg := range legs {
+		for _, h := range leg {
+			if cur, seen := best[h.id]; !seen || h.score > cur {
+				best[h.id] = h.score
+			}
+		}
 	}
 
-	ids := make([]string, 0, len(entities))
-	for id := range entities {
+	ids := make([]string, 0, len(best))
+	for id := range best {
 		ids = append(ids, id)
+	}
+	// A total order: ids came out of a map, and Go randomises map iteration, so
+	// without the ID tiebreak an identical query against an unchanged database
+	// truncates a differently-ordered slice on every run. Ties are routine —
+	// the indexer stamps one timestamp per file, and equal-length documents
+	// with the same matching term score identically.
+	sort.Slice(ids, func(i, j int) bool {
+		if best[ids[i]] != best[ids[j]] {
+			return best[ids[i]] > best[ids[j]]
+		}
+		return ids[i] < ids[j]
+	})
+	return ids
+}
+
+// containsOnlyLeg returns the substring matches BM25 missed.
+//
+// Restricted to what BM25 did not find, deliberately. If an entity appeared in
+// both legs its scores would add, and the substring leg's contribution
+// (1/(k+limit+1)) is far larger than the gap between adjacent BM25 ranks
+// (1/61 against 1/62), so overlap would reshuffle BM25's ordering according to
+// which results happen to contain the query as a substring. Excluding the
+// overlap also makes every entity's score a single placement, which is what
+// restores the per-leg `limit` proof in bm25Order.
+func (s *Store) containsOnlyLeg(projectID, query string, limit int, filter SearchFilter, bm25Found []string, entities map[string]*Entity) ([]string, error) {
+	results, err := s.KeywordSearchFiltered(projectID, query, limit, filter)
+	if err != nil {
+		return nil, fmt.Errorf("contains search: %w", err)
+	}
+
+	found := make(map[string]bool, len(bm25Found))
+	for _, id := range bm25Found {
+		found[id] = true
+	}
+
+	ids := make([]string, 0, len(results))
+	for _, r := range results {
+		if r.Entity == nil || found[r.Entity.ID] {
+			continue
+		}
+		if _, known := entities[r.Entity.ID]; !known {
+			entities[r.Entity.ID] = r.Entity
+		}
+		ids = append(ids, r.Entity.ID)
+	}
+	return ids, nil
+}
+
+// fuseAndAttach scores the legs, truncates, and fills in observations.
+//
+// Observations are fetched after truncation rather than before: only the rows
+// being returned need them.
+func (s *Store) fuseAndAttach(legs []rrfLeg, entities map[string]*Entity, projectID string, limit int) ([]*SearchResult, error) {
+	results := fuseRRF(legs, entities)
+	if len(results) == 0 {
+		return []*SearchResult{}, nil
+	}
+	if len(results) > limit {
+		results = results[:limit]
+	}
+
+	ids := make([]string, 0, len(results))
+	for _, r := range results {
+		ids = append(ids, r.Entity.ID)
 	}
 	obsMap, err := s.batchGetObservations(ids, projectID, 3)
 	if err != nil {
@@ -251,55 +409,49 @@ func (s *Store) BM25SearchFiltered(projectID, query string, limit int, filter Se
 		obsMap = map[string][]*Observation{}
 	}
 
-	results := make([]*SearchResult, 0, len(entities))
-	for id, entity := range entities {
-		obs := obsMap[id]
+	for _, r := range results {
+		obs := obsMap[r.Entity.ID]
 		if obs == nil {
 			obs = []*Observation{}
 		}
-		results = append(results, &SearchResult{
-			Entity:       entity,
-			Observations: obs,
-			Score:        scores[id],
-			MatchType:    "bm25",
-		})
-	}
-
-	// rankResults imposes a total order, so the map iteration above does not
-	// survive it.
-	rankResults(results, defaultVisibilityPenalty)
-
-	if len(results) > limit {
-		results = results[:limit]
+		r.Observations = obs
 	}
 	return results, nil
 }
 
-// collectBM25 runs one leg and merges its rows into the running maps.
+// collectBM25 runs one FTS leg and returns its hits in rank order,
+// deduplicated.
 //
-// When an entity matches in both legs — or through several observations — the
-// larger score wins rather than the sum. The two indexes score over different
-// corpora (short names versus long prose) with different average document
-// lengths, so their BM25 values are not on a common scale; adding them lets a
-// document that merely has more matching observations outrank a better match.
-// Max is the conservative merge for a prototype, and the choice worth revisiting
-// with real queries.
-func (s *Store) collectBM25(query string, params map[string]any, scores map[string]float64, entities map[string]*Entity) error {
+// The per-leg dedup below is a guard, not a working part: both queries now
+// return one row per entity — the name index inherently, the observation index
+// because of its max(score) aggregation — so no mutation of it changes
+// observable behaviour and no test pins it (mutation-confirmed). It is kept
+// because its absence was a real bug for the observation leg, and the
+// aggregation that made it redundant is one WITH clause away from being
+// removed by someone rewriting that query.
+//
+// Were it ever load-bearing again, the set must stay per leg: `entities` is the
+// registry shared by every leg, so deduplicating against that instead would
+// drop an entity from this leg merely because an earlier leg had seen it, and
+// the merge would never see the second score at all.
+func (s *Store) collectBM25(query string, params map[string]any, entities map[string]*Entity) ([]bm25Hit, error) {
 	result, err := s.QueryParams(query, params)
 	if err != nil {
-		return fmt.Errorf("execute: %w", err)
+		return nil, fmt.Errorf("execute: %w", err)
 	}
 	defer result.Close()
 
+	var hits []bm25Hit
+	inThisLeg := map[string]bool{}
 	for result.HasNext() {
 		tuple, err := result.Next()
 		if err != nil {
-			return fmt.Errorf("next row: %w", err)
+			return nil, fmt.Errorf("next row: %w", err)
 		}
 		row, err := tuple.GetAsSlice()
 		tuple.Close()
 		if err != nil {
-			return fmt.Errorf("row: %w", err)
+			return nil, fmt.Errorf("row: %w", err)
 		}
 		if len(row) < 2 {
 			continue
@@ -309,25 +461,19 @@ func (s *Store) collectBM25(query string, params map[string]any, scores map[stri
 		// the database actually has — so it is read from the end, and the
 		// entity is decoded from everything before it. hnsw_index.go indexes
 		// from the end for the same reason.
-		//
-		// The slice is belt-and-braces rather than load-bearing: on a
-		// pre-visibility database the score would land in row[6], where
-		// entityFromRow looks for the visibility string, but stringOrEmpty
-		// discards a failed type assertion and yields "" for a float. So no
-		// mutation of this line changes observable behaviour and no test
-		// pins it — it is kept because reading a score cell as a string is
-		// wrong regardless of what today's helper tolerates.
 		score := floatOrZero(row[len(row)-1])
 		entity := entityFromRow(row[:len(row)-1])
 
-		if existing, ok := scores[entity.ID]; !ok || score > existing {
-			scores[entity.ID] = score
+		if inThisLeg[entity.ID] {
+			continue
 		}
-		if _, ok := entities[entity.ID]; !ok {
+		inThisLeg[entity.ID] = true
+		if _, known := entities[entity.ID]; !known {
 			entities[entity.ID] = entity
 		}
+		hits = append(hits, bm25Hit{id: entity.ID, score: score})
 	}
-	return nil
+	return hits, nil
 }
 
 // floatOrZero reads a BM25 score cell. Kuzu returns DOUBLE for score, but a

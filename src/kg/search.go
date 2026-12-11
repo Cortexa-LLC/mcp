@@ -15,7 +15,27 @@ var (
 	searchAll        bool
 	searchPublicOnly bool
 	searchBM25       bool
+	searchFuse       bool
 )
+
+// lexicalRankingSelected reports whether either opt-in lexical ranking is on.
+// Both are built on the BM25 full-text indexes, so both carry the same
+// single-database restriction.
+func lexicalRankingSelected() bool { return searchBM25 || searchFuse }
+
+// lexicalSearch runs whichever opt-in lexical ranking the flags selected.
+//
+// --fuse is the superset: it adds the substring leg to the two BM25 legs. They
+// are separate flags rather than one because --bm25 alone is what makes a
+// comparison possible — folding CONTAINS in unconditionally would mean never
+// being able to measure BM25 on its own again.
+func lexicalSearch(store *knowledge.Store, projectID, query string) ([]*knowledge.SearchResult, error) {
+	cfg := searchConfig()
+	if searchFuse {
+		return store.FusedSearchFiltered(projectID, query, cfg.Limit, cfg.Filter)
+	}
+	return store.BM25SearchFiltered(projectID, query, cfg.Limit, cfg.Filter)
+}
 
 var searchCmd = &cobra.Command{
 	Use:   "search [query]",
@@ -34,9 +54,17 @@ Examples:
   kg search "retention" --personal          # Search the personal store only
   kg search "retention" --with-personal     # This project's graph plus personal
   kg search "handler" --public-only         # Only exported symbols
+  kg search "journal replay" --bm25         # BM25 relevance ranking
+  kg search "embed" --fuse                  # BM25 fused with substring matching
 
 Unexported symbols are indexed and searchable; they rank below equally-relevant
-exported ones. Use --public-only to see just a package's API surface.`,
+exported ones. Use --public-only to see just a package's API surface.
+
+--bm25 ranks by term weighting and stemming instead of matching substrings, but
+it matches whole tokens, so it cannot see "embed" inside "PublicEmbedder".
+--fuse adds the substring leg back and merges the two by Reciprocal Rank Fusion,
+which keeps BM25's ordering while leaving camelCase identifiers findable. Both
+need the index built by 'kg index' and work on a single scope at a time.`,
 	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if usePersonal && withPersonal {
@@ -51,9 +79,8 @@ exported ones. Use --public-only to see just a package's API surface.`,
 			}
 			defer store.Close()
 
-			if searchBM25 {
-				cfg := searchConfig()
-				results, err := store.BM25SearchFiltered(projectID, args[0], cfg.Limit, cfg.Filter)
+			if lexicalRankingSelected() {
+				results, err := lexicalSearch(store, projectID, args[0])
 				if err != nil {
 					return err
 				}
@@ -92,12 +119,14 @@ exported ones. Use --public-only to see just a package's API surface.`,
 		}
 
 		if searchAll {
-			// Same reason as the federated refusal below: --all merges scopes
-			// by adding scores, which BM25 values from separate indexes cannot
-			// meaningfully feed.
-			if searchBM25 {
-				return fmt.Errorf("--bm25 cannot be combined with --all yet: " +
-					"merging BM25 scores across scopes needs rank fusion; search one scope at a time")
+			// Same reason as the federated refusal below. RRF would be the right
+			// tool for merging scopes, but it needs each scope's ranks, and
+			// searchAllScopes adds scores from separately-indexed databases
+			// instead. Fusing across scopes is now possible; it is not done.
+			if lexicalRankingSelected() {
+				return fmt.Errorf("--bm25 and --fuse cannot be combined with --all yet: " +
+					"each scope has its own full-text index, and this path adds scores " +
+					"rather than fusing ranks; search one scope at a time")
 			}
 			return searchAllScopes(aiDir, projectID, query)
 		}
@@ -152,9 +181,8 @@ func searchScope(aiDir, projectID, scopeName, query string) error {
 		}
 		defer store.Close()
 
-		if searchBM25 {
-			cfg := searchConfig()
-			results, err := store.BM25SearchFiltered(projectID, query, cfg.Limit, cfg.Filter)
+		if lexicalRankingSelected() {
+			results, err := lexicalSearch(store, projectID, query)
 			if err != nil {
 				return err
 			}
@@ -171,13 +199,14 @@ func searchScope(aiDir, projectID, scopeName, query string) error {
 		return nil
 	}
 
-	// The BM25 leg lives on *Store, not FederatedStore: merging BM25 scores
-	// across layers needs rank fusion, not the score addition the federated
-	// path does today (scores from separate indexes are not on a common
-	// scale). Refused rather than silently falling back, so a comparison run
-	// cannot quietly measure the wrong search.
-	if searchBM25 {
-		return fmt.Errorf("--bm25 does not support layered or federated scopes yet: " +
+	// The lexical legs live on *Store, not FederatedStore. Fusing across layers
+	// is the natural extension — RRF needs only each layer's rank order, which
+	// is exactly what a per-layer search produces — but FederatedStore adds
+	// scores today, and plumbing ranks through it is separate work. Refused
+	// rather than silently falling back, so a comparison run cannot quietly
+	// measure the wrong search.
+	if lexicalRankingSelected() {
+		return fmt.Errorf("--bm25 and --fuse do not support layered or federated scopes yet: " +
 			"search a single database (no layers, no remotes, without --with-personal)")
 	}
 
@@ -282,6 +311,8 @@ func init() {
 		"Show only exported symbols, hiding unexported ones")
 	searchCmd.Flags().BoolVar(&searchBM25, "bm25", false,
 		"Rank with BM25 full-text search instead of substring matching (prototype; single scope only)")
+	searchCmd.Flags().BoolVar(&searchFuse, "fuse", false,
+		"Rank by fusing BM25 with substring matching, so camelCase identifiers stay findable (prototype; single scope only)")
 	searchCmd.Flags().BoolVar(&withPersonal, "with-personal", false,
 		"Also search your personal knowledge store, ranked below project results")
 	registerPersonalFlag(searchCmd)
