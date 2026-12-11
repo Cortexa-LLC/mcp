@@ -14,6 +14,7 @@ var (
 	searchScopeName  string
 	searchAll        bool
 	searchPublicOnly bool
+	searchBM25       bool
 )
 
 var searchCmd = &cobra.Command{
@@ -50,6 +51,16 @@ exported ones. Use --public-only to see just a package's API surface.`,
 			}
 			defer store.Close()
 
+			if searchBM25 {
+				cfg := searchConfig()
+				results, err := store.BM25SearchFiltered(projectID, args[0], cfg.Limit, cfg.Filter)
+				if err != nil {
+					return err
+				}
+				printResults(results)
+				return nil
+			}
+
 			results, err := store.HybridSearch(projectID, args[0],
 				knowledge.SearchEmbedding(store, projectID, args[0]), searchConfig())
 			if err != nil {
@@ -81,6 +92,13 @@ exported ones. Use --public-only to see just a package's API surface.`,
 		}
 
 		if searchAll {
+			// Same reason as the federated refusal below: --all merges scopes
+			// by adding scores, which BM25 values from separate indexes cannot
+			// meaningfully feed.
+			if searchBM25 {
+				return fmt.Errorf("--bm25 cannot be combined with --all yet: " +
+					"merging BM25 scores across scopes needs rank fusion; search one scope at a time")
+			}
 			return searchAllScopes(aiDir, projectID, query)
 		}
 
@@ -134,6 +152,16 @@ func searchScope(aiDir, projectID, scopeName, query string) error {
 		}
 		defer store.Close()
 
+		if searchBM25 {
+			cfg := searchConfig()
+			results, err := store.BM25SearchFiltered(projectID, query, cfg.Limit, cfg.Filter)
+			if err != nil {
+				return err
+			}
+			printResults(results)
+			return nil
+		}
+
 		results, err := store.HybridSearch(projectID, query,
 			knowledge.SearchEmbedding(store, projectID, query), searchConfig())
 		if err != nil {
@@ -141,6 +169,16 @@ func searchScope(aiDir, projectID, scopeName, query string) error {
 		}
 		printResults(results)
 		return nil
+	}
+
+	// The BM25 leg lives on *Store, not FederatedStore: merging BM25 scores
+	// across layers needs rank fusion, not the score addition the federated
+	// path does today (scores from separate indexes are not on a common
+	// scale). Refused rather than silently falling back, so a comparison run
+	// cannot quietly measure the wrong search.
+	if searchBM25 {
+		return fmt.Errorf("--bm25 does not support layered or federated scopes yet: " +
+			"search a single database (no layers, no remotes, without --with-personal)")
 	}
 
 	fs, err := knowledge.OpenFederatedStoreWithExtra(aiDir, scopeConfig, true, extra)
@@ -242,6 +280,8 @@ func init() {
 	searchCmd.Flags().BoolVar(&searchAll, "all", false, "Search all scopes")
 	searchCmd.Flags().BoolVar(&searchPublicOnly, "public-only", false,
 		"Show only exported symbols, hiding unexported ones")
+	searchCmd.Flags().BoolVar(&searchBM25, "bm25", false,
+		"Rank with BM25 full-text search instead of substring matching (prototype; single scope only)")
 	searchCmd.Flags().BoolVar(&withPersonal, "with-personal", false,
 		"Also search your personal knowledge store, ranked below project results")
 	registerPersonalFlag(searchCmd)
