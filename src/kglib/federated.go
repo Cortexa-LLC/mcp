@@ -127,6 +127,19 @@ func (fs *FederatedStore) HybridSearch(projectID, query string, queryEmbedding [
 	if config.Now.IsZero() {
 		config.Now = time.Now().UTC()
 	}
+	// Ask every layer for the summed ranking, whatever the caller asked for.
+	//
+	// This merge adds same-priority scores and then applies a flat 0.15
+	// visibility penalty through rankResults, both of which assume CONTAINS
+	// hits at 1.0 plus cosine similarity. Fused scores peak near 0.05, so that
+	// penalty would sort every unexported symbol below every exported one
+	// regardless of relevance, and adding scores across layers would favour
+	// whichever layer happened to return a row twice.
+	//
+	// Fusing per layer is the right fix and is not done here: each layer
+	// already returns an ordered list, which is exactly what RRF consumes, so
+	// it is a tractable change rather than a hard one — just a separate one.
+	config.Ranking = RankingSummed
 
 	// Collect results from all layers
 	allResults := make(map[string]*SearchResult) // entityID -> result

@@ -1,6 +1,7 @@
 package kglib
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -19,18 +20,72 @@ type SearchConfig struct {
 	// that cannot be compared and an order that changes between runs.
 	Now time.Time
 
-	KeywordWeight float64 // α — keyword match weight, default 0.4
-	RecencyWeight float64 // β — recency boost weight, default 0.1
-	Limit         int     // maximum results to return, default 20
+	// Ranking selects how the legs are combined. The zero value is the current
+	// default; RankingSummed asks for the pre-full-text behaviour.
+	Ranking RankingMode
+
+	// KeywordWeight and VectorWeight scale the lexical and semantic legs in
+	// the fused ranking. Both default to 1.0, which is plain unweighted RRF.
+	//
+	// KeywordWeight was declared and defaulted to 0.4 for a long time while
+	// being read nowhere — a documented knob that did nothing. It does
+	// something now, and the default changed to neutral because 0.4 had no
+	// more basis than any other number.
+	KeywordWeight float64
+	VectorWeight  float64
+
+	// RecencyWeight scaled an additive recency term in the summed ranking. The
+	// fused ranking uses recency only to break ties, where there is nothing to
+	// scale, so this is read only on the RankingSummed path.
+	RecencyWeight float64
+
+	Limit int // maximum results to return, default 20
 }
+
+// RankingMode selects how search legs are combined.
+type RankingMode int
+
+const (
+	// RankingFused ranks lexical and semantic legs by Reciprocal Rank Fusion,
+	// with BM25 deciding the lexical order. It needs the full-text index, and
+	// falls back to RankingSummed on a database that has none — every graph
+	// indexed before the index existed, which `kg index` repairs.
+	RankingFused RankingMode = iota
+
+	// RankingSummed is the original behaviour: CONTAINS hits scored 1.0, cosine
+	// similarity added on top, plus an additive recency term.
+	//
+	// Still required, and not only for old databases. FederatedStore merges
+	// layers by adding same-priority scores and then applies a flat 0.15
+	// visibility penalty, both of which assume this scale — a 0.15 penalty
+	// against fused scores peaking near 0.05 would sort every unexported
+	// symbol below every exported one regardless of relevance. Until that
+	// path fuses ranks per layer, it asks its layers for this.
+	RankingSummed
+)
 
 // DefaultSearchConfig returns the default search configuration
 func DefaultSearchConfig() SearchConfig {
 	return SearchConfig{
-		KeywordWeight: 0.4,
+		Ranking:       RankingFused,
+		KeywordWeight: 1.0,
+		VectorWeight:  1.0,
 		RecencyWeight: 0.1,
 		Limit:         20,
 	}
+}
+
+// legWeight returns a weight, treating zero as neutral so a caller that builds
+// a SearchConfig literal without these fields gets unweighted fusion rather
+// than a leg silently scored at nothing.
+func (c SearchConfig) keywordWeight() float64 { return weightOrOne(c.KeywordWeight) }
+func (c SearchConfig) vectorWeight() float64  { return weightOrOne(c.VectorWeight) }
+
+func weightOrOne(w float64) float64 {
+	if w <= 0 {
+		return 1.0
+	}
+	return w
 }
 
 // SearchFilter narrows what a search returns, in the database rather than after
@@ -515,10 +570,95 @@ func cosineSimilarity32(a, b []float32) float64 {
 }
 
 // HybridSearch combines keyword and vector search with configurable weights
+// HybridSearch combines the lexical and semantic legs.
+//
+// By default the lexical order comes from BM25 and the legs are combined by
+// Reciprocal Rank Fusion; see rrf.go for why fusion is right across paradigms
+// and wrong within one. A database with no full-text index — anything indexed
+// before it existed — falls back to the original summed ranking rather than
+// failing, so an un-reindexed graph keeps working exactly as it did.
 func (s *Store) HybridSearch(projectID, query string, queryEmbedding []float32, config SearchConfig) ([]*SearchResult, error) {
 	if query == "" && len(queryEmbedding) == 0 {
 		return nil, fmt.Errorf("either query or embedding must be provided")
 	}
+	if config.Limit <= 0 {
+		config.Limit = DefaultSearchConfig().Limit
+	}
+
+	if config.Ranking == RankingFused {
+		fused, err := s.fusedHybridSearch(projectID, query, queryEmbedding, config)
+		if err == nil {
+			return fused, nil
+		}
+		// Only a missing index falls through. Any other failure is a real one
+		// and must not be hidden behind a silently different ranking.
+		if !errors.Is(err, errNoFTSIndex) {
+			return nil, err
+		}
+	}
+	return s.summedHybridSearch(projectID, query, queryEmbedding, config)
+}
+
+// fusedHybridSearch ranks by Reciprocal Rank Fusion over up to three legs.
+//
+// Returns errNoFTSIndex when the database carries no full-text index, which is
+// the caller's cue to fall back rather than an error to report.
+func (s *Store) fusedHybridSearch(projectID, query string, queryEmbedding []float32, config SearchConfig) ([]*SearchResult, error) {
+	entities := map[string]*Entity{}
+	var legs []rrfLeg
+
+	if query != "" {
+		if _, err := s.prepareLexicalSearch(query, config.Limit); err != nil {
+			return nil, err
+		}
+		lexical, err := s.lexicalLegs(projectID, query, config.Limit, config.Filter,
+			config.keywordWeight(), entities)
+		if err != nil {
+			return nil, err
+		}
+		legs = append(legs, lexical...)
+	}
+
+	if len(queryEmbedding) > 0 {
+		vectorIDs, err := s.vectorOrder(projectID, queryEmbedding, config.Limit, config.Filter, entities)
+		if err != nil {
+			return nil, fmt.Errorf("vector search: %w", err)
+		}
+		legs = append(legs, rrfLeg{name: legVector, ids: vectorIDs, weight: config.vectorWeight()})
+	}
+
+	return s.fuseAndAttach(legs, entities, projectID, config.Limit)
+}
+
+// vectorOrder returns the semantic leg's entities in similarity order.
+func (s *Store) vectorOrder(projectID string, queryEmbedding []float32, limit int, filter SearchFilter, entities map[string]*Entity) ([]string, error) {
+	results, err := s.VectorSearchFiltered(projectID, queryEmbedding, limit, filter)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(results))
+	for _, r := range results {
+		if r.Entity == nil {
+			continue
+		}
+		if _, known := entities[r.Entity.ID]; !known {
+			entities[r.Entity.ID] = r.Entity
+		}
+		ids = append(ids, r.Entity.ID)
+	}
+	return ids, nil
+}
+
+// summedHybridSearch is the original ranking: CONTAINS hits at 1.0, cosine
+// similarity added to them, an additive recency term, and the visibility
+// penalty applied at comparison time.
+//
+// Kept for databases with no full-text index and for FederatedStore, whose
+// cross-layer merge assumes this scale (see RankingSummed). The Limit*2
+// over-fetch below is original behaviour and is left alone deliberately:
+// changing it would change what an un-reindexed graph returns, which is the
+// one thing this path exists to avoid.
+func (s *Store) summedHybridSearch(projectID, query string, queryEmbedding []float32, config SearchConfig) ([]*SearchResult, error) {
 
 	// Fill in an unset limit without discarding the rest of the config. The
 	// whole struct used to be replaced here, which silently dropped

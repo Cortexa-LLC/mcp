@@ -3,6 +3,7 @@ package kglib
 import (
 	"sort"
 	"strings"
+	"time"
 )
 
 // Reciprocal Rank Fusion merges several ranked result lists without requiring
@@ -68,6 +69,16 @@ type rrfLeg struct {
 	// ranking can be traced to the leg that produced it.
 	name string
 
+	// weight scales this leg's contribution. Zero means 1.0, so an unset
+	// weight is plain unweighted RRF.
+	//
+	// Equal weights are the only setting with anything behind them, which is
+	// to say no evidence against. There is no measured basis for preferring
+	// any other ratio, and inventing one would be the third unjustified
+	// constant on this path — so the knob exists, defaults to neutral, and
+	// `kg search-compare` is how a different value would be justified.
+	weight float64
+
 	// ids are entity IDs. When uniformRank is 0 they are a ranking, best
 	// first, and must already be deduplicated — a repeated ID would be scored
 	// twice at two different ranks.
@@ -112,7 +123,11 @@ func fuseRRF(legs []rrfLeg, entities map[string]*Entity) []*SearchResult {
 				rank += rrfVisibilityOffset
 			}
 
-			scores[id] += 1.0 / (rrfK + float64(rank))
+			weight := leg.weight
+			if weight == 0 {
+				weight = 1.0
+			}
+			scores[id] += weight / (rrfK + float64(rank))
 			matchedBy[id] = append(matchedBy[id], leg.name)
 		}
 	}
@@ -132,12 +147,33 @@ func fuseRRF(legs []rrfLeg, entities map[string]*Entity) []*SearchResult {
 	// Ties are routine here — two entities at the same rank in the same set of
 	// legs score bit-identically, which is exactly what a uniform-rank leg
 	// produces in bulk.
+	//
+	// Recency breaks those ties, and only those ties. It used to be additive —
+	// HybridSearch added RecencyWeight*recency, up to 0.1 — which cannot work
+	// against fused scores that peak near 0.05: age would decide the order and
+	// relevance would become the tiebreak. As a tiebreak it keeps the useful
+	// half of the old behaviour, that the newer of two equally relevant results
+	// comes first, and it needs no reference instant, so it stays deterministic
+	// without one being pinned.
 	sort.Slice(results, func(i, j int) bool {
 		if results[i].Score != results[j].Score {
 			return results[i].Score > results[j].Score
+		}
+		ui, uj := updatedAtOf(results[i]), updatedAtOf(results[j])
+		if !ui.Equal(uj) {
+			return ui.After(uj)
 		}
 		return entityIDOf(results[i]) < entityIDOf(results[j])
 	})
 
 	return results
+}
+
+// updatedAtOf reads a result's timestamp for the recency tiebreak, tolerating a
+// nil Entity the way entityIDOf does.
+func updatedAtOf(r *SearchResult) time.Time {
+	if r.Entity == nil {
+		return time.Time{}
+	}
+	return r.Entity.UpdatedAt
 }

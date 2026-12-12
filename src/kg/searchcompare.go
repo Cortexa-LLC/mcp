@@ -65,11 +65,24 @@ func compareVariants() []compareVariant {
 			},
 		},
 		{
-			// Today's actual default, vector leg included when the graph has
-			// embeddings. This is the baseline a change must not regress.
+			// The shipped default, whatever it currently is. Everything else is
+			// measured against this, so when the default changes the report
+			// shows what the change did rather than silently moving with it.
 			name: "hybrid",
 			run: func(s *kglib.Store, p, q string, n int, cfg kglib.SearchConfig) ([]*kglib.SearchResult, error) {
 				cfg.Limit = n
+				return s.HybridSearch(p, q, knowledge.SearchEmbedding(s, p, q), cfg)
+			},
+		},
+		{
+			// The pre-fusion ranking, kept measurable after it stopped being the
+			// default: CONTAINS at 1.0, cosine added on top, additive recency.
+			// Appended last so adding it does not reorder an earlier report and
+			// make a before/after diff unreadable.
+			name: "legacy",
+			run: func(s *kglib.Store, p, q string, n int, cfg kglib.SearchConfig) ([]*kglib.SearchResult, error) {
+				cfg.Limit = n
+				cfg.Ranking = kglib.RankingSummed
 				return s.HybridSearch(p, q, knowledge.SearchEmbedding(s, p, q), cfg)
 			},
 		},

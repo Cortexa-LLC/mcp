@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/cortexa-llc/mcp/kg/internal/knowledge"
+	"github.com/cortexa-llc/mcp/kglib"
 )
 
 // graphNameRE constrains graph names: they become filesystem path components.
@@ -377,6 +378,12 @@ func (s *Server) searchGraph(name string, info *GraphInfo, query string, limit i
 
 	cfg := knowledge.DefaultSearchConfig()
 	cfg.Limit = limit
+	// A hub graph is consumed as a remote layer of someone else's federated
+	// search, which merges by adding scores on the client side. Returning fused
+	// scores would mix two scales across the network, where the client cannot
+	// even tell which it received. Stays summed until the federated merge fuses
+	// ranks instead.
+	cfg.Ranking = kglib.RankingSummed
 	results, err := store.HybridSearch(info.ProjectID, query,
 		knowledge.SearchEmbedding(store, info.ProjectID, query), cfg)
 	if err != nil {

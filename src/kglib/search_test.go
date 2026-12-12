@@ -516,8 +516,27 @@ func TestHybridSearch(t *testing.T) {
 func TestDefaultSearchConfig(t *testing.T) {
 	config := DefaultSearchConfig()
 
-	if config.KeywordWeight != 0.4 {
-		t.Errorf("Expected KeywordWeight 0.4, got %f", config.KeywordWeight)
+	// The leg weights are asserted to be EQUAL rather than to equal any
+	// particular number. The previous version of this test pinned
+	// KeywordWeight to 0.4, which held for as long as the field was read
+	// nowhere; it now scales the lexical leg, and the only ratio with anything
+	// behind it is neutral. A test that pins the number instead of the property
+	// fails the next time the number is justifiably tuned, and says nothing
+	// about whether the default is sane.
+	if config.KeywordWeight != config.VectorWeight {
+		t.Errorf("KeywordWeight %f and VectorWeight %f differ; the default is "+
+			"unweighted fusion, and no measurement yet justifies favouring either leg",
+			config.KeywordWeight, config.VectorWeight)
+	}
+	if config.KeywordWeight <= 0 {
+		t.Errorf("KeywordWeight is %f; a non-positive weight would silently drop the "+
+			"lexical leg from the fusion", config.KeywordWeight)
+	}
+
+	// Fused ranking is the default; a database without the full-text index
+	// falls back on its own rather than by the caller asking for it.
+	if config.Ranking != RankingFused {
+		t.Errorf("Ranking = %v, want RankingFused", config.Ranking)
 	}
 
 	if config.RecencyWeight != 0.1 {
@@ -526,6 +545,23 @@ func TestDefaultSearchConfig(t *testing.T) {
 
 	if config.Limit != 20 {
 		t.Errorf("Expected Limit 20, got %d", config.Limit)
+	}
+}
+
+// A SearchConfig built as a literal, without the weight fields, must still
+// fuse both legs rather than scoring one of them at zero.
+//
+// This is the trap the zero value sets: callers across this repository build
+// SearchConfig{Limit: n} directly, and a weight of 0 read literally would
+// multiply a whole leg away.
+func TestZeroWeightsMeanNeutralNotSilenced(t *testing.T) {
+	cfg := SearchConfig{Limit: 5}
+
+	if got := cfg.keywordWeight(); got != 1.0 {
+		t.Errorf("keywordWeight() = %f for an unset field, want 1.0", got)
+	}
+	if got := cfg.vectorWeight(); got != 1.0 {
+		t.Errorf("vectorWeight() = %f for an unset field, want 1.0", got)
 	}
 }
 
