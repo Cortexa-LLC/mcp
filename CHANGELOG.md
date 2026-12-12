@@ -34,9 +34,15 @@ everything below it is unreleased.
   - `KeywordWeight` does something for the first time — it was declared, defaulted to
     `0.4`, and read nowhere — and `VectorWeight` joins it. Both default to `1.0`,
     which is unweighted fusion.
-  - Federated and layered scopes, and hub graphs, keep the previous ranking for now:
-    those merges add scores across layers and apply the flat visibility penalty, both
-    of which assume the old scale.
+  - **Federated, layered and `--all` searches fuse each source's ranking** instead of
+    adding scores across them. Each scope or layer has its own full-text index and its
+    own corpus statistics, so an identical score from two of them means two different
+    things; a remote hub layer's scores were being added to local ones with nothing on
+    this side able to tell which scale had arrived. Layer priority still decides which
+    copy of a duplicate survives, as before.
+  - **`kg search --all` is deterministic.** It accumulated results in a map and printed
+    it without sorting, so an identical query returned a differently-ordered answer
+    every run.
 - **`kg search-compare`** (hidden) — run several rankings over one query set and one
   database and report them side by side, so a ranking change is a measurement rather
   than an assertion. Deterministic for a fixed database: recency is pinned to the newest

@@ -112,8 +112,37 @@ func (fs *FederatedStore) isPrimary(l *layeredStore) bool {
 	return len(fs.layers) > 0 && l.name == fs.layers[len(fs.layers)-1].name
 }
 
-// HybridSearch performs hybrid search across all layers and merges results.
-// Results from higher-priority layers override lower-priority duplicates.
+// HybridSearch searches every layer and fuses their rankings.
+//
+// Each layer is one leg of a Reciprocal Rank Fusion, so only each layer's ORDER
+// is used and their scores never meet. That is the point: a layer may be a
+// local database ranking by BM25 fusion, a pre-index database ranking by
+// summed CONTAINS scores, or a hub across the network ranking by whatever it
+// runs — three different scales that could not meaningfully be added, and the
+// previous merge added them. A remote layer's scores reaching this function at
+// all was the worst of it, since nothing here could tell which scale had
+// arrived.
+//
+// What this replaces, and what each piece became:
+//
+//   - Adding same-priority duplicate scores → an entity several layers return
+//     now gains a placement from each, which ranks it above a single-layer hit
+//     for a principled reason rather than an arithmetic accident.
+//   - A flat 0.15 visibility penalty applied here → the rank-space demotion
+//     inside the fusion, applied once per placement. The penalty was three
+//     times the largest achievable fused score, so it would have sorted every
+//     unexported symbol below every exported one whatever it matched.
+//   - Higher priority replacing a lower-priority duplicate → unchanged: the
+//     higher-priority layer's copy of an entity, with its observations, is
+//     still the one returned.
+//
+// Layer priority still decides only which COPY of a duplicate survives, not
+// how layers interleave — which is what it decided before this change too. The
+// documented claim that `--with-personal` ranks personal results below project
+// ones is therefore still not implemented, here or anywhere: it holds only for
+// an entity both stores contain. Making priority affect the ranking would mean
+// choosing a priority-to-weight mapping, and there is no measurement behind any
+// particular one.
 func (fs *FederatedStore) HybridSearch(projectID, query string, queryEmbedding []float32, config SearchConfig) ([]*SearchResult, error) {
 	// Only the limit is filled in: replacing the whole config here dropped
 	// config.Filter, so a public-only federated search came back unfiltered.
@@ -123,27 +152,21 @@ func (fs *FederatedStore) HybridSearch(projectID, query string, queryEmbedding [
 	// One clock for the whole federated query. Each layer would otherwise
 	// sample its own, and results queried microseconds apart would carry
 	// recency scores that differ in their last digits — enough to reorder
-	// results that should tie, differently on every run.
+	// results that should tie, differently on every run. Still needed: a layer
+	// with no full-text index ranks by the summed path, which uses it.
 	if config.Now.IsZero() {
 		config.Now = time.Now().UTC()
 	}
-	// Ask every layer for the summed ranking, whatever the caller asked for.
-	//
-	// This merge adds same-priority scores and then applies a flat 0.15
-	// visibility penalty through rankResults, both of which assume CONTAINS
-	// hits at 1.0 plus cosine similarity. Fused scores peak near 0.05, so that
-	// penalty would sort every unexported symbol below every exported one
-	// regardless of relevance, and adding scores across layers would favour
-	// whichever layer happened to return a row twice.
-	//
-	// Fusing per layer is the right fix and is not done here: each layer
-	// already returns an ordered list, which is exactly what RRF consumes, so
-	// it is a tractable change rather than a hard one — just a separate one.
-	config.Ranking = RankingSummed
 
-	// Collect results from all layers
-	allResults := make(map[string]*SearchResult) // entityID -> result
-	layerSources := make(map[string]string)      // entityID -> layer name
+	// The highest-priority copy of each entity seen so far, which is the one
+	// whose observations are returned.
+	type layerHit struct {
+		result   *SearchResult
+		priority int
+	}
+	best := map[string]layerHit{}
+	entities := map[string]*Entity{}
+	legs := make([]rrfLeg, 0, len(fs.layers))
 	var failures []string
 
 	for _, layer := range fs.layers {
@@ -173,49 +196,39 @@ func (fs *FederatedStore) HybridSearch(projectID, query string, queryEmbedding [
 			continue
 		}
 
-		// Merge results - higher priority wins
+		ids := make([]string, 0, len(results))
+		seen := make(map[string]bool, len(results))
 		for _, result := range results {
-			entityID := result.Entity.ID
-			existing, exists := allResults[entityID]
-
-			if !exists {
-				// New entity
-				allResults[entityID] = result
-				layerSources[entityID] = layer.name
-			} else {
-				// Duplicate - check priority
-				existingLayer := layerSources[entityID]
-				var existingPriority int
-				for _, l := range fs.layers {
-					if l.name == existingLayer {
-						existingPriority = l.priority
-						break
-					}
-				}
-
-				if layer.priority > existingPriority {
-					// Higher priority layer - replace
-					allResults[entityID] = result
-					layerSources[entityID] = layer.name
-				} else if layer.priority == existingPriority {
-					// Same priority - combine scores
-					existing.Score += result.Score
-				}
-				// Lower priority - ignore
+			if result.Entity == nil {
+				continue
 			}
+			id := result.Entity.ID
+			if cur, known := best[id]; !known || layer.priority > cur.priority {
+				best[id] = layerHit{result: result, priority: layer.priority}
+				entities[id] = result.Entity
+			}
+			// One placement per layer. A layer that returned an entity twice
+			// would otherwise be scored twice at two ranks, outranking
+			// genuine cross-layer agreement with a single layer's repetition.
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			ids = append(ids, id)
+		}
+		legs = append(legs, rrfLeg{name: layer.name, ids: ids})
+	}
+
+	merged := fuseRRF(legs, entities)
+
+	// Observations come from the surviving copy, not refetched: this store has
+	// no single database to fetch them from, and the per-layer result already
+	// carries the ones that layer found.
+	for _, result := range merged {
+		if hit, ok := best[result.Entity.ID]; ok {
+			result.Observations = hit.result.Observations
 		}
 	}
-
-	merged := make([]*SearchResult, 0, len(allResults))
-	for _, result := range allResults {
-		merged = append(merged, result)
-	}
-
-	// rankResults, not a bare score sort: this path skipped the visibility
-	// ordering entirely, so a federated search ranked unexported symbols
-	// exactly as a non-federated one did not. It is also a total order, which
-	// is what keeps the merge deterministic despite being built from a map.
-	rankResults(merged, config.visibilityPenalty())
 
 	// Apply limit
 	if len(merged) > config.Limit {

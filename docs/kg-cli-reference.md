@@ -136,7 +136,7 @@ The personal store is searchable the same way — `--personal` instead of the pr
 
 ```bash
 kg search "retention" --personal              # personal store only
-kg search "retention" --with-personal         # project graph + personal, personal ranked lower
+kg search "retention" --with-personal         # project graph + personal together
 ```
 
 Unexported symbols are indexed and searchable. They rank below equally-relevant
@@ -179,8 +179,11 @@ Two consequences worth knowing:
   previous ranking rather than failing. Re-run `kg index` to get the new one;
   `kg search` opens the database read-only and cannot build an index itself.
 
-Federated and layered scopes, and hub graphs, still use the previous ranking:
-those merges add scores across layers, which fused scores cannot feed.
+Layered, federated and `--all` searches rank the same way, by fusing each
+source's ranking rather than comparing scores across sources. Two scopes index
+different corpora, so the same score from each does not mean the same thing.
+Layer priority decides which copy of a duplicate entity you get — the
+higher-priority layer's, with its observations — not how layers interleave.
 
 ---
 

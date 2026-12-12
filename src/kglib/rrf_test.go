@@ -205,3 +205,115 @@ func TestFuseRRFTreatsAnUnsetWeightAsOne(t *testing.T) {
 		t.Errorf("score = %v, want %v", results[0].Score, want)
 	}
 }
+
+// FuseRankedLists is the exported fusion for callers holding result lists from
+// separate databases. Scores from those lists must not be read at all.
+func TestFuseRankedListsIgnoresSourceScores(t *testing.T) {
+	// The first source rates its results far higher than the second rates its
+	// one. Adding scores would put both of its rows on top; fusing by rank
+	// must interleave them.
+	first := RankedList{Name: "scopeA", Results: []*SearchResult{
+		{Entity: pub("a1"), Score: 9.0},
+		{Entity: pub("a2"), Score: 8.0},
+	}}
+	second := RankedList{Name: "scopeB", Results: []*SearchResult{
+		{Entity: pub("b1"), Score: 0.01},
+	}}
+
+	got := FuseRankedLists([]RankedList{first, second}, 10)
+
+	if len(got) != 3 {
+		t.Fatalf("got %d results, want 3", len(got))
+	}
+	pos := map[string]int{}
+	for i, r := range got {
+		pos[r.Entity.ID] = i
+	}
+	if pos["b1"] >= pos["a2"] {
+		t.Errorf("order is %v; b1 placed first in its own source and must outrank a2, "+
+			"which placed second in its source. Its raw score is 0.01 against 8.0, so "+
+			"reading the scores puts it last", []string{got[0].Entity.ID, got[1].Entity.ID, got[2].Entity.ID})
+	}
+}
+
+// The first source's copy of a duplicate survives, with its observations.
+// Callers are documented to pass their highest-priority source first.
+func TestFuseRankedListsKeepsTheFirstSourcesCopy(t *testing.T) {
+	wanted := &SearchResult{
+		Entity:       pub("shared"),
+		Observations: []*Observation{{ID: "obs-first", Content: "from the first source"}},
+	}
+	other := &SearchResult{
+		Entity:       pub("shared"),
+		Observations: []*Observation{{ID: "obs-second", Content: "from the second source"}},
+	}
+
+	got := FuseRankedLists([]RankedList{
+		{Name: "first", Results: []*SearchResult{wanted}},
+		{Name: "second", Results: []*SearchResult{other}},
+	}, 10)
+
+	if len(got) != 1 {
+		t.Fatalf("got %d results, want the duplicate merged into 1", len(got))
+	}
+	if len(got[0].Observations) != 1 || got[0].Observations[0].ID != "obs-first" {
+		t.Errorf("observations are %v, want the first source's copy (obs-first)",
+			got[0].Observations)
+	}
+	// Both sources found it, so it earns a placement from each.
+	if want := 2.0 / (rrfK + 1); got[0].Score != want {
+		t.Errorf("score = %v, want %v — both sources returned it at rank 1", got[0].Score, want)
+	}
+}
+
+func TestFuseRankedListsAppliesTheLimit(t *testing.T) {
+	var results []*SearchResult
+	for _, id := range []string{"a", "b", "c", "d", "e"} {
+		results = append(results, &SearchResult{Entity: pub(id)})
+	}
+
+	got := FuseRankedLists([]RankedList{{Name: "only", Results: results}}, 2)
+
+	if len(got) != 2 {
+		t.Errorf("got %d results, want 2", len(got))
+	}
+}
+
+// A nil result, or one with no entity, is skipped rather than panicking a
+// caller that iterates the fused list and dereferences Entity.
+func TestFuseRankedListsSkipsEmptyResults(t *testing.T) {
+	got := FuseRankedLists([]RankedList{{Name: "mixed", Results: []*SearchResult{
+		nil,
+		{Entity: nil, Score: 5},
+		{Entity: pub("real")},
+	}}}, 10)
+
+	if len(got) != 1 {
+		t.Fatalf("got %d results, want 1", len(got))
+	}
+	if got[0].Entity.ID != "real" {
+		t.Errorf("kept %q, want \"real\"", got[0].Entity.ID)
+	}
+}
+
+// A source that returns the same entity twice gets one placement for it.
+//
+// Asserted as an exact single placement, not by comparison: two placements from
+// one source land at ranks 1 and 2 and sum to slightly LESS than two sources
+// agreeing at rank 1, so a comparison would pass either way.
+func TestFuseRankedListsCountsAnEntityOncePerSource(t *testing.T) {
+	repeating := RankedList{Name: "repeats", Results: []*SearchResult{
+		{Entity: pub("dup")},
+		{Entity: pub("dup")},
+	}}
+
+	got := FuseRankedLists([]RankedList{repeating}, 10)
+
+	if len(got) != 1 {
+		t.Fatalf("got %d results, want 1", len(got))
+	}
+	if want := 1.0 / (rrfK + 1); got[0].Score != want {
+		t.Errorf("score = %v, want exactly %v — one placement at rank 1. A larger "+
+			"value means the repeated row was scored twice", got[0].Score, want)
+	}
+}
