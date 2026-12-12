@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"strings"
+	"time"
 )
 
 // OllamaEmbedder implements the Embedder interface using Ollama's local API
@@ -16,21 +19,61 @@ type OllamaEmbedder struct {
 	dims    int
 }
 
+// ollamaModelDims is the native width of the embedding models Ollama serves.
+//
+// Needed because Ollama does not report a model's dimensions until it has
+// embedded something, and Dimensions() is consulted before that. Every entry
+// is narrower than EmbeddingDims and so is zero-padded on write.
+//
+// The table is advisory, not authoritative: fitEmbedding measures the vector
+// that actually arrives, so an unlisted or mis-listed model still stores
+// correctly. Its only job is to let checkEmbedderDimensions reject a model
+// that cannot fit before the corpus is sent to it.
+var ollamaModelDims = map[string]int{
+	"nomic-embed-text":        768,
+	"mxbai-embed-large":       1024,
+	"bge-m3":                  1024,
+	"bge-large":               1024,
+	"snowflake-arctic-embed":  1024,
+	"snowflake-arctic-embed2": 1024,
+	"all-minilm":              384,
+	"qwen3-embedding":         1024,
+}
+
+// ollamaBaseURL resolves the Ollama endpoint, honouring OLLAMA_HOST.
+//
+// This used to be hardcoded to localhost while `kg embed --help` told the user
+// to set OLLAMA_HOST, so following the documentation had no effect whatsoever.
+// Ollama's own convention allows a bare host:port as well as a full URL, so
+// both are accepted.
+func ollamaBaseURL() string {
+	host := strings.TrimSpace(os.Getenv("OLLAMA_HOST"))
+	if host == "" {
+		return "http://localhost:11434"
+	}
+	if !strings.Contains(host, "://") {
+		host = "http://" + host
+	}
+	return strings.TrimRight(host, "/")
+}
+
 // NewOllamaEmbedder creates an Ollama embedder
 func NewOllamaEmbedder(model string) *OllamaEmbedder {
 	if model == "" {
 		model = "nomic-embed-text"
 	}
 
-	// Default dimensions for common models
-	dims := 768 // nomic-embed-text default
-	if model == "nomic-embed-text" {
-		dims = 768
-	}
+	// Strip any tag ("bge-m3:latest") before looking the width up. Zero means
+	// unknown, which checkEmbedderDimensions treats as "cannot pre-check"
+	// rather than as an error.
+	dims := ollamaModelDims[strings.SplitN(model, ":", 2)[0]]
 
 	return &OllamaEmbedder{
-		client:  &http.Client{},
-		baseURL: "http://localhost:11434",
+		// A deadline, because this embedder makes one request per text: a
+		// backfill is thousands of sequential calls, and with no timeout a
+		// single hung request stalls the whole run with nothing to show for it.
+		client:  &http.Client{Timeout: 60 * time.Second},
+		baseURL: ollamaBaseURL(),
 		model:   model,
 		dims:    dims,
 	}

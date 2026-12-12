@@ -5,82 +5,198 @@ import (
 	"fmt"
 )
 
-// BatchEmbed processes all un-embedded entities and observations in a project
+// maxEmbedBatch is how many texts go in one call to Embedder.Embed.
+//
+// 2048 is OpenAI's documented ceiling on the input array, and exceeding it is
+// a hard 400 that embeds nothing at all:
+//
+//	Invalid 'input': array length must be 2048 or less.
+//
+// This used to send the whole corpus in one call, so any project with more
+// entities than this could not be embedded at all — 2115 entities was enough
+// to make `kg embed` a no-op that reported an error and wrote nothing. The
+// Ollama embedder sends one text per request and is unaffected either way.
+const maxEmbedBatch = 512
+
+// BatchEmbed processes all un-embedded entities and observations in a project.
+//
+// Three guards run before any text is sent, because each failure they prevent
+// is one that would otherwise surface late, after work has been paid for:
+// the embedder's width must fit the column, the model must match whatever
+// already embedded this graph, and the returned vectors must line up with the
+// texts that produced them.
 func (s *Store) BatchEmbed(ctx context.Context, projectID string, embedder Embedder) error {
-	// Get un-embedded entities
+	if err := checkEmbedderDimensions(embedder); err != nil {
+		return err
+	}
+	if err := s.checkEmbedModel(projectID, embedder.Model()); err != nil {
+		return err
+	}
+
 	entities, err := s.GetUnembeddedEntities(projectID)
 	if err != nil {
 		return fmt.Errorf("get un-embedded entities: %w", err)
 	}
-
 	if len(entities) > 0 {
-		// Prepare texts for batch embedding
 		texts := make([]string, len(entities))
 		for i, entity := range entities {
 			texts[i] = fmt.Sprintf("%s: %s", entity.Type, entity.Name)
 		}
+		if err := s.embedInBatches(ctx, embedder, texts, func(i int, vec []float32) error {
+			// entity.ProjectID equals the projectID being embedded
+			// (GetUnembeddedEntities filters on it); passing it keeps
+			// SetEmbedding on this project's node and invalidates this
+			// project's index.
+			return s.SetEmbedding(entities[i].ID, entities[i].ProjectID, vec)
+		}); err != nil {
+			return fmt.Errorf("embed entities: %w", err)
+		}
+	}
 
-		// Generate embeddings
-		embeddings, err := embedder.Embed(ctx, texts)
+	observations, err := s.GetUnembeddedObservations(projectID)
+	if err != nil {
+		return fmt.Errorf("get un-embedded observations: %w", err)
+	}
+	if len(observations) > 0 {
+		obsTexts := make([]string, len(observations))
+		for i, obs := range observations {
+			obsTexts[i] = obs.Content
+		}
+		if err := s.embedInBatches(ctx, embedder, obsTexts, func(i int, vec []float32) error {
+			// projectID is the project BatchEmbed is embedding
+			// (GetUnembeddedObservations filtered on it), so it scopes the
+			// write to this project's observation rows.
+			return s.SetObservationEmbedding(observations[i].ID, projectID, vec)
+		}); err != nil {
+			return fmt.Errorf("embed observations: %w", err)
+		}
+	}
+
+	// Record which model actually produced these vectors. The stamp written at
+	// index time comes from KNOWLEDGE_EMBED_MODEL in the environment, which is
+	// an intention rather than a fact: it is set before anything is embedded
+	// and stays whatever it was even if `kg embed` then ran with a different
+	// model. Search resolves the query model from this field, so a stamp that
+	// does not describe the stored vectors silently produces query vectors from
+	// the wrong model — noise, ranked and displayed exactly like signal.
+	if len(entities) > 0 || len(observations) > 0 {
+		if err := s.recordEmbedModel(projectID, embedder.Model()); err != nil {
+			return fmt.Errorf("record embedding model: %w", err)
+		}
+	}
+	return nil
+}
+
+// embedInBatches sends texts in chunks and stores each vector through store.
+//
+// The index passed to store is the position in the ORIGINAL texts slice, not in
+// the chunk, so a caller can use it to index a parallel slice of entities.
+func (s *Store) embedInBatches(ctx context.Context, embedder Embedder, texts []string, store func(i int, vec []float32) error) error {
+	for start := 0; start < len(texts); start += maxEmbedBatch {
+		end := start + maxEmbedBatch
+		if end > len(texts) {
+			end = len(texts)
+		}
+		chunk := texts[start:end]
+
+		vectors, err := embedder.Embed(ctx, chunk)
 		if err != nil {
-			return fmt.Errorf("generate embeddings: %w", err)
+			return fmt.Errorf("generate embeddings for items %d-%d: %w", start, end-1, err)
 		}
 		// Embed talks to an external service (or any third-party Embedder
 		// implementation), so the returned slice is untrusted input, not a
 		// language-level guarantee. A short response used to be an
 		// index-out-of-range panic in the loop below -- a remote party crashing
-		// the process. Length is the whole contract here: embeddings[i] is only
-		// the vector for entities[i] if the two line up positionally.
-		if len(embeddings) != len(texts) {
-			return fmt.Errorf("embedder returned %d embeddings for %d entities: "+
-				"results are matched by position, so a mismatched count cannot be used", len(embeddings), len(texts))
+		// the process. Length is the whole contract here: vectors[i] is only
+		// the vector for chunk[i] if the two line up positionally.
+		if len(vectors) != len(chunk) {
+			return fmt.Errorf("embedder returned %d embeddings for %d texts: "+
+				"results are matched by position, so a mismatched count cannot be used",
+				len(vectors), len(chunk))
 		}
 
-		// Store embeddings. entity.ProjectID equals the projectID being embedded
-		// (GetUnembeddedEntities filters on it); passing it keeps SetEmbedding on
-		// this project's node and invalidates this project's index.
-		for i, entity := range entities {
-			if err := s.SetEmbedding(entity.ID, entity.ProjectID, embeddings[i]); err != nil {
-				return fmt.Errorf("set embedding for entity %s: %w", entity.ID, err)
+		for i, vec := range vectors {
+			if err := store(start+i, vec); err != nil {
+				return err
 			}
 		}
 	}
+	return nil
+}
 
-	// Get un-embedded observations
-	observations, err := s.GetUnembeddedObservations(projectID)
-	if err != nil {
-		return fmt.Errorf("get un-embedded observations: %w", err)
+// checkEmbedModel refuses to add vectors from a different model than the ones
+// already stored.
+//
+// Cosine similarity between vectors from two different models is not a weak
+// signal, it is no signal: the two models do not share a coordinate space at
+// all. A graph holding both ranks them against each other anyway and presents
+// the result identically to a real match, so a half-finished model switch is
+// worse than either model alone and leaves no trace of what happened.
+func (s *Store) checkEmbedModel(projectID, model string) error {
+	meta, err := s.GetMeta(projectID)
+	if err != nil || meta == nil || meta.EmbedModel == "" || model == "" {
+		// No recorded model, or an embedder that will not name itself: nothing
+		// to contradict. A missing stamp is the normal state for a graph whose
+		// vectors predate this check.
+		return nil
 	}
-
-	if len(observations) == 0 {
+	if meta.EmbedModel == model {
 		return nil
 	}
 
-	// Prepare observation texts
-	obsTexts := make([]string, len(observations))
-	for i, obs := range observations {
-		obsTexts[i] = obs.Content
+	hasVectors, err := s.HasEmbeddings(projectID)
+	if err != nil || !hasVectors {
+		// The stamp describes no vectors, so it describes nothing. This is the
+		// common case: `kg index` writes the stamp from the environment before
+		// anything has been embedded.
+		return nil
 	}
+	return fmt.Errorf(
+		"this graph was embedded with %s and you are using %s: vectors from two "+
+			"models share no coordinate space, so similarity between them is noise "+
+			"that would be ranked like signal. Re-embed everything with one model "+
+			"(`kg embed --reset`) or switch back to %s",
+		meta.EmbedModel, model, meta.EmbedModel)
+}
 
-	// Generate observation embeddings
-	obsEmbeddings, err := embedder.Embed(ctx, obsTexts)
+// recordEmbedModel stores the model that produced this graph's vectors,
+// preserving the rest of the provenance stamp.
+func (s *Store) recordEmbedModel(projectID, model string) error {
+	if model == "" {
+		return nil
+	}
+	meta, err := s.GetMeta(projectID)
 	if err != nil {
-		return fmt.Errorf("generate observation embeddings: %w", err)
+		return err
 	}
-	if len(obsEmbeddings) != len(obsTexts) {
-		return fmt.Errorf("embedder returned %d embeddings for %d observations: "+
-			"results are matched by position, so a mismatched count cannot be used", len(obsEmbeddings), len(obsTexts))
+	if meta == nil {
+		meta = &KGMeta{ProjectID: projectID}
 	}
+	if meta.EmbedModel == model {
+		return nil
+	}
+	meta.EmbedModel = model
+	return s.SetMeta(*meta)
+}
 
-	// Store observation embeddings. projectID is the project BatchEmbed is
-	// embedding (GetUnembeddedObservations filtered on it), so it scopes the
-	// write to this project's observation rows.
-	for i, obs := range observations {
-		if err := s.SetObservationEmbedding(obs.ID, projectID, obsEmbeddings[i]); err != nil {
-			return fmt.Errorf("set embedding for observation %s: %w", obs.ID, err)
+// ClearEmbeddings removes every vector in a project, so a different model can
+// embed it from scratch.
+//
+// The counterpart to checkEmbedModel's refusal: without a way to clear, that
+// refusal is a dead end for anyone who wants to change model.
+func (s *Store) ClearEmbeddings(projectID string) error {
+	for _, stmt := range []string{
+		`MATCH (e:Entity) WHERE e.project_id = $project_id SET e.embedding = NULL`,
+		`MATCH (e:Entity)-[:HAS_OBSERVATION]->(o:Observation)
+		 WHERE e.project_id = $project_id SET o.embedding = NULL`,
+	} {
+		result, err := s.QueryParams(stmt, map[string]any{"project_id": projectID})
+		if err != nil {
+			return fmt.Errorf("clear embeddings: %w", err)
 		}
+		result.Close()
 	}
-
+	s.hnswIdx.invalidate(projectID)
 	return nil
 }
 
@@ -167,6 +283,10 @@ func (s *Store) GetUnembeddedObservations(projectID string) ([]Observation, erro
 // arbitrary one of them, invalidating the wrong project's HNSW index). projectID
 // is required and is the project whose index is invalidated.
 func (s *Store) SetEmbedding(entityID, projectID string, embedding []float32) error {
+	embedding, err := fitEmbedding(embedding)
+	if err != nil {
+		return fmt.Errorf("set embedding for entity %s: %w", entityID, err)
+	}
 	result, err := s.QueryParams(`
 		MATCH (e:Entity {pk: $pk})
 		SET e.embedding = $embedding
@@ -199,6 +319,10 @@ func (s *Store) SetEmbedding(entityID, projectID string, embedding []float32) er
 // !hasPK fallback is needed — writes only happen on a read-write open, which
 // refuses a pre-pk database outright (see openStoreWithConfig).
 func (s *Store) SetObservationEmbedding(observationID, projectID string, embedding []float32) error {
+	embedding, err := fitEmbedding(embedding)
+	if err != nil {
+		return fmt.Errorf("set embedding for observation %s: %w", observationID, err)
+	}
 	result, err := s.QueryParams(`
 		MATCH (o:Observation {pk: $pk})
 		SET o.embedding = $embedding
