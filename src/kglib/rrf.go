@@ -177,3 +177,70 @@ func updatedAtOf(r *SearchResult) time.Time {
 	}
 	return r.Entity.UpdatedAt
 }
+
+// RankedList is one source's results in rank order, best first.
+type RankedList struct {
+	// Name identifies the source in the fused result's MatchType.
+	Name string
+
+	// Results are that source's own ranking. Only the order is read: the
+	// scores are not, and must not be, because two separately-indexed
+	// databases do not produce comparable ones.
+	Results []*SearchResult
+}
+
+// FuseRankedLists merges results from several independently-ranked sources by
+// Reciprocal Rank Fusion, returning at most limit of them.
+//
+// This is the exported form of the fusion, for callers outside this package
+// that hold result lists from separate databases — `kg search --all`, which
+// searches every scope independently. Such a caller cannot add the scores
+// together: each scope has its own full-text index and its own corpus
+// statistics, so an identical score from two scopes means two different things.
+// Adding them is what --all did, which rewarded an entity for appearing in
+// several scopes with an amount that depended on which ranking each scope
+// happened to be using.
+//
+// An entity several sources return keeps the FIRST source's copy, so callers
+// should pass their highest-priority source first. Observations travel with
+// that copy rather than being refetched, since this package cannot know which
+// database to refetch them from.
+func FuseRankedLists(lists []RankedList, limit int) []*SearchResult {
+	entities := map[string]*Entity{}
+	originals := map[string]*SearchResult{}
+	legs := make([]rrfLeg, 0, len(lists))
+
+	for _, list := range lists {
+		ids := make([]string, 0, len(list.Results))
+		seen := make(map[string]bool, len(list.Results))
+		for _, r := range list.Results {
+			if r == nil || r.Entity == nil {
+				continue
+			}
+			id := r.Entity.ID
+			if _, known := originals[id]; !known {
+				originals[id] = r
+				entities[id] = r.Entity
+			}
+			// One placement per source, so a source that repeats a row cannot
+			// manufacture the cross-source agreement signal.
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			ids = append(ids, id)
+		}
+		legs = append(legs, rrfLeg{name: list.Name, ids: ids})
+	}
+
+	fused := fuseRRF(legs, entities)
+	for _, r := range fused {
+		if original, ok := originals[r.Entity.ID]; ok {
+			r.Observations = original.Observations
+		}
+	}
+	if limit > 0 && len(fused) > limit {
+		fused = fused[:limit]
+	}
+	return fused
+}

@@ -131,9 +131,13 @@ func TestFederatedStore_HigherPriorityWins(t *testing.T) {
 	}
 }
 
-// Two layers at equal priority holding the same entity have their scores summed,
-// which ranks a cross-layer hit above a single-layer one.
-func TestFederatedStore_EqualPrioritySumsScores(t *testing.T) {
+// An entity two layers both return ranks above one only a single layer returned.
+//
+// This used to be implemented by summing the two layers' scores and is now a
+// placement from each leg of the fusion. The property is what matters and it is
+// unchanged, which is why this test did not need rewriting when the mechanism
+// did.
+func TestFederatedStore_CrossLayerAgreementOutranksASingleLayer(t *testing.T) {
 	left := newLayerStore(t, "left")
 	right := newLayerStore(t, "right")
 
@@ -164,7 +168,8 @@ func TestFederatedStore_EqualPrioritySumsScores(t *testing.T) {
 		t.Fatalf("expected the duplicate merged into 1 result, got %d", len(bothResults))
 	}
 	if bothResults[0].Score <= singleResults[0].Score {
-		t.Errorf("expected summed score above single-layer score: %f vs %f",
+		t.Errorf("an entity found by two layers scored %f, no better than the same "+
+			"entity found by one (%f); cross-layer agreement must count for something",
 			bothResults[0].Score, singleResults[0].Score)
 	}
 }
@@ -311,22 +316,33 @@ func fakeResult(id string, score float64) *SearchResult {
 	}
 }
 
-// A custom SearchLayer implementation participates in merging exactly like a
-// local store: higher priority wins for duplicates, equal priorities sum
-// scores, and the merged set is sorted by score descending.
+// A custom SearchLayer implementation participates in the fusion exactly like a
+// local store: its order is one leg, duplicates keep the higher-priority
+// layer's copy, and agreement across layers ranks above a single layer's hit.
+//
+// This asserts those properties rather than the arithmetic. The previous
+// version checked for the literal scores 0.2 and 0.6, which were the summed
+// merge's output — numbers that said a layer's own score survived into the
+// result, and that stopped being true the moment layers were fused by rank.
+// The scores a layer reports are now deliberately unused: only its order is.
 func TestFederatedStoreCustomSearchLayer(t *testing.T) {
+	// The scores below are intentionally misleading — `low` rates validate
+	// highest and `high` rates it lowest — to show that none of them reach
+	// the merged ranking.
 	low := &fakeLayer{results: []*SearchResult{
 		fakeResult("function:auth.go:validate", 0.9),
 		fakeResult("function:auth.go:shared", 0.3),
+		fakeResult("function:auth.go:onlyLow", 0.85),
 	}}
-	// Same priority as `low`, sharing one entity with it → scores sum.
+	// Same priority as `low`, sharing one entity with it.
 	peer := &fakeLayer{results: []*SearchResult{
 		fakeResult("function:auth.go:shared", 0.3),
 	}}
-	// Higher priority, duplicating `validate` → its result wins outright.
-	high := &fakeLayer{results: []*SearchResult{
-		fakeResult("function:auth.go:validate", 0.2),
-	}}
+	// Higher priority, duplicating `validate`, and carrying an observation
+	// that identifies its copy as the surviving one.
+	highCopy := fakeResult("function:auth.go:validate", 0.2)
+	highCopy.Observations = []*Observation{{ID: "obs-high", Content: "the high layer's copy"}}
+	high := &fakeLayer{results: []*SearchResult{highCopy}}
 
 	fs := NewFederatedStore([]LayerConfig{
 		{Name: "low", Store: low, Priority: 1},
@@ -338,8 +354,8 @@ func TestFederatedStoreCustomSearchLayer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("KeywordSearch: %v", err)
 	}
-	if len(results) != 2 {
-		t.Fatalf("expected 2 merged results, got %d (%v)", len(results), resultNames(results))
+	if len(results) != 3 {
+		t.Fatalf("expected 3 merged results, got %d (%v)", len(results), resultNames(results))
 	}
 
 	byID := make(map[string]*SearchResult, len(results))
@@ -347,14 +363,26 @@ func TestFederatedStoreCustomSearchLayer(t *testing.T) {
 		byID[r.Entity.ID] = r
 	}
 
-	// Duplicate across different priorities: the higher-priority layer's
-	// result (score 0.2) replaces the lower-priority one (0.9).
-	if got := byID["function:auth.go:validate"].Score; got != 0.2 {
-		t.Errorf("expected higher-priority layer's score 0.2 for validate, got %f", got)
+	// Duplicate across priorities: the higher-priority layer's copy survives,
+	// identified by the observation only it carries.
+	validate := byID["function:auth.go:validate"]
+	if len(validate.Observations) != 1 || validate.Observations[0].ID != "obs-high" {
+		t.Errorf("validate carries observations %v; want the high-priority layer's copy, "+
+			"which is the one holding obs-high", validate.Observations)
 	}
-	// Duplicate at equal priority: scores sum (0.3 + 0.3).
-	if got := byID["function:auth.go:shared"].Score; got != 0.6 {
-		t.Errorf("expected summed score 0.6 for shared, got %f", got)
+
+	// Two layers found `shared`, one found `onlyLow`. Agreement wins, even
+	// though the single layer rated its own find far higher (0.85 against 0.3).
+	if byID["function:auth.go:shared"].Score <= byID["function:auth.go:onlyLow"].Score {
+		t.Errorf("shared scored %v and onlyLow %v; an entity two layers returned must "+
+			"rank above one a single layer returned, whatever scores those layers "+
+			"reported", byID["function:auth.go:shared"].Score, byID["function:auth.go:onlyLow"].Score)
+	}
+
+	// MatchType names the layers that contributed, which is how a surprising
+	// federated ranking gets traced back to a layer.
+	if got := byID["function:auth.go:shared"].MatchType; got != "low+peer" {
+		t.Errorf("MatchType = %q, want \"low+peer\"", got)
 	}
 
 	for i := 1; i < len(results); i++ {
@@ -513,3 +541,136 @@ func (failingLayer) HybridSearch(projectID, query string, embedding []float32, c
 	return nil, fmt.Errorf("simulated layer failure")
 }
 func (failingLayer) Close() error { return nil }
+
+// Layers on different score scales interleave by rank, not by magnitude.
+//
+// This is the defect Phase 2 fixes, and it was not hypothetical: a local
+// database with a full-text index ranks by fused scores that peak near 0.05,
+// while one without it scores every CONTAINS hit at 1.0 and adds recency on
+// top, and a hub across the network returns whatever it runs. Added together,
+// the layer with the larger numbers won outright regardless of relevance —
+// and for a remote layer nothing on this side could even tell which scale had
+// arrived.
+//
+// The fixture puts the whole of one layer's output above the other's under the
+// old arithmetic: 1.05 and 1.02 against 0.0328. Fused, the second layer's only
+// result shares rank 1 and must therefore beat the first layer's rank 2.
+func TestFederatedStoreFusesLayersOnDifferentScoreScales(t *testing.T) {
+	summed := &fakeLayer{results: []*SearchResult{
+		fakeResult("function:a.go:summedFirst", 1.05),
+		fakeResult("function:a.go:summedSecond", 1.02),
+	}}
+	fused := &fakeLayer{results: []*SearchResult{
+		fakeResult("function:b.go:fusedOnly", 0.0328),
+	}}
+
+	fs := NewFederatedStore([]LayerConfig{
+		{Name: "summed", Store: summed, Priority: 1},
+		{Name: "fused", Store: fused, Priority: 2},
+	})
+
+	results, err := fs.KeywordSearch("proj", "anything", 20)
+	if err != nil {
+		t.Fatalf("KeywordSearch: %v", err)
+	}
+	if len(results) != 3 {
+		t.Fatalf("got %d results %v, want 3", len(results), resultNames(results))
+	}
+
+	pos := map[string]int{}
+	for i, r := range results {
+		pos[r.Entity.ID] = i
+	}
+	if pos["function:b.go:fusedOnly"] >= pos["function:a.go:summedSecond"] {
+		t.Errorf("order is %v; the second layer's only result placed first in its own "+
+			"layer and must outrank the other layer's second place. Its raw score is "+
+			"0.0328 against 1.02, so comparing scores across layers puts it last",
+			resultNames(results))
+	}
+}
+
+// A layer that returns the same entity twice gets one placement for it, not two.
+//
+// Two placements from one layer would let a single layer's repetition
+// manufacture the cross-layer agreement signal that ranks an entity above
+// everything else.
+func TestFederatedStoreCountsAnEntityOncePerLayer(t *testing.T) {
+	const repeated = "function:a.go:repeated"
+	repeating := &fakeLayer{results: []*SearchResult{
+		fakeResult(repeated, 0.9),
+		fakeResult(repeated, 0.8),
+		fakeResult("function:a.go:other", 0.7),
+	}}
+	peer := &fakeLayer{results: []*SearchResult{
+		fakeResult("function:a.go:agreed", 0.5),
+	}}
+	other := &fakeLayer{results: []*SearchResult{
+		fakeResult("function:a.go:agreed", 0.5),
+	}}
+
+	fs := NewFederatedStore([]LayerConfig{
+		{Name: "repeating", Store: repeating, Priority: 1},
+		{Name: "peer", Store: peer, Priority: 1},
+		{Name: "other", Store: other, Priority: 1},
+	})
+
+	results, err := fs.KeywordSearch("proj", "anything", 20)
+	if err != nil {
+		t.Fatalf("KeywordSearch: %v", err)
+	}
+
+	byID := map[string]*SearchResult{}
+	for _, r := range results {
+		if _, dup := byID[r.Entity.ID]; dup {
+			t.Fatalf("%s appears twice in %v", r.Entity.ID, resultNames(results))
+		}
+		byID[r.Entity.ID] = r
+	}
+	// Asserted as an exact single placement rather than by comparison with the
+	// cross-layer entity: two placements from one layer land at ranks 1 and 2,
+	// which sum to 1/61+1/62 — fractionally BELOW the 2/61 that two layers
+	// agreeing produce. So the comparison passes either way and says nothing
+	// (mutation-confirmed), while the exact value says it precisely.
+	if want := 1.0 / (rrfK + 1); byID[repeated].Score != want {
+		t.Errorf("the repeated entity scored %v, want exactly %v — one placement at "+
+			"rank 1. A larger value means its layer's repetition was scored twice",
+			byID[repeated].Score, want)
+	}
+}
+
+// Unexported symbols are demoted in federated search too, in rank space.
+//
+// The flat 0.15 penalty this replaces was applied here after merging, and
+// against fused scores peaking near 0.05 it would have sorted every unexported
+// symbol below every exported one no matter what it matched.
+func TestFederatedStoreDemotesUnexportedSymbolsWithoutSinkingThem(t *testing.T) {
+	private := fakeResult("function:a.go:internalThing", 0.9)
+	private.Entity.Visibility = VisibilityPrivate
+	layer := &fakeLayer{results: []*SearchResult{
+		// The private entity placed FIRST in its layer; the demotion is two
+		// positions, so it should fall behind rank 2 but stay ahead of rank 4.
+		private,
+		fakeResult("function:a.go:Second", 0.8),
+		fakeResult("function:a.go:Third", 0.7),
+		fakeResult("function:a.go:Fourth", 0.6),
+	}}
+
+	fs := NewFederatedStore([]LayerConfig{{Name: "only", Store: layer, Priority: 1}})
+	results, err := fs.KeywordSearch("proj", "anything", 20)
+	if err != nil {
+		t.Fatalf("KeywordSearch: %v", err)
+	}
+
+	pos := map[string]int{}
+	for i, r := range results {
+		pos[r.Entity.ID] = i
+	}
+	if pos["function:a.go:internalThing"] <= pos["function:a.go:Second"] {
+		t.Errorf("order is %v; the unexported symbol led its layer but should be "+
+			"demoted behind the exported result one place below it", resultNames(results))
+	}
+	if pos["function:a.go:internalThing"] >= pos["function:a.go:Fourth"] {
+		t.Errorf("order is %v; the demotion is two positions and must not sink an "+
+			"unexported symbol below every exported one", resultNames(results))
+	}
+}

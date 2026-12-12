@@ -55,12 +55,11 @@ const (
 	// RankingSummed is the original behaviour: CONTAINS hits scored 1.0, cosine
 	// similarity added on top, plus an additive recency term.
 	//
-	// Still required, and not only for old databases. FederatedStore merges
-	// layers by adding same-priority scores and then applies a flat 0.15
-	// visibility penalty, both of which assume this scale — a 0.15 penalty
-	// against fused scores peaking near 0.05 would sort every unexported
-	// symbol below every exported one regardless of relevance. Until that
-	// path fuses ranks per layer, it asks its layers for this.
+	// It remains the automatic fallback for a database with no full-text index,
+	// and `kg search-compare` asks for it by name to keep the pre-fusion
+	// ranking measurable. FederatedStore needed it while its merge added
+	// scores across layers; it fuses ranks now, so it no longer asks for a
+	// particular scale from its layers — it reads only their order.
 	RankingSummed
 )
 
@@ -653,8 +652,7 @@ func (s *Store) vectorOrder(projectID string, queryEmbedding []float32, limit in
 // similarity added to them, an additive recency term, and the visibility
 // penalty applied at comparison time.
 //
-// Kept for databases with no full-text index and for FederatedStore, whose
-// cross-layer merge assumes this scale (see RankingSummed). The Limit*2
+// Kept as the fallback for databases with no full-text index. The Limit*2
 // over-fetch below is original behaviour and is left alone deliberately:
 // changing it would change what an un-reindexed graph returns, which is the
 // one thing this path exists to avoid.

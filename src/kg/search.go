@@ -113,8 +113,14 @@ func searchScope(aiDir, projectID, scopeName, query string) error {
 		}
 	}
 
-	// --with-personal adds the personal store as a lowest-priority layer, so
-	// project knowledge outranks it wherever both match.
+	// --with-personal adds the personal store as a lowest-priority layer.
+	//
+	// Priority decides which copy of a DUPLICATE entity survives the merge, not
+	// how the layers interleave — so "project knowledge outranks personal"
+	// holds only for an entity both stores contain, which for a personal store
+	// filed under its own project ID is rare. That was true before the layers
+	// were fused by rank as well; making priority affect the ranking would mean
+	// inventing a priority-to-weight mapping with no measurement behind it.
 	var extra []knowledge.LayerConfig
 	if withPersonal {
 		layer, err := personalLayer()
@@ -173,44 +179,37 @@ func searchAllScopes(aiDir, projectID, query string) error {
 		return fmt.Errorf("no scopes defined")
 	}
 
-	// Collect results from all scopes
-	allResults := make(map[string]*knowledge.SearchResult)
+	cfg := searchConfig()
 
-	for _, cfg := range configs {
-		dbPath := filepath.Join(aiDir, cfg.Database)
+	// One ranked list per scope, fused rather than summed.
+	//
+	// Each scope is a separate database with its own full-text index and its
+	// own corpus statistics, so an identical score from two of them means two
+	// different things and adding them is meaningless. This used to add them,
+	// and then print the map it accumulated them in — unsorted, so the output
+	// order came from Go's randomised map iteration and an identical query
+	// returned a differently-ordered answer every run.
+	var lists []kglib.RankedList
+	for _, scope := range configs {
+		dbPath := filepath.Join(aiDir, scope.Database)
 		store, err := knowledge.OpenStoreReadOnly(dbPath)
 		if err != nil {
-			fmt.Printf("Warning: failed to open %s: %v\n", cfg.Name, err)
+			fmt.Printf("Warning: failed to open %s: %v\n", scope.Name, err)
 			continue
 		}
 
 		results, err := store.HybridSearch(projectID, query,
-			knowledge.SearchEmbedding(store, projectID, query), searchConfig())
+			knowledge.SearchEmbedding(store, projectID, query), cfg)
 		store.Close()
 
 		if err != nil {
-			fmt.Printf("Warning: search in %s failed: %v\n", cfg.Name, err)
+			fmt.Printf("Warning: search in %s failed: %v\n", scope.Name, err)
 			continue
 		}
-
-		// Merge results (simple dedup by entity ID)
-		for _, result := range results {
-			if existing, found := allResults[result.Entity.ID]; found {
-				// Combine scores
-				existing.Score += result.Score
-			} else {
-				allResults[result.Entity.ID] = result
-			}
-		}
+		lists = append(lists, kglib.RankedList{Name: scope.Name, Results: results})
 	}
 
-	// Convert to slice and print
-	merged := make([]*knowledge.SearchResult, 0, len(allResults))
-	for _, result := range allResults {
-		merged = append(merged, result)
-	}
-
-	printResults(merged)
+	printResults(kglib.FuseRankedLists(lists, cfg.Limit))
 	return nil
 }
 
@@ -248,6 +247,6 @@ func init() {
 	searchCmd.Flags().BoolVar(&searchPublicOnly, "public-only", false,
 		"Show only exported symbols, hiding unexported ones")
 	searchCmd.Flags().BoolVar(&withPersonal, "with-personal", false,
-		"Also search your personal knowledge store, ranked below project results")
+		"Also search your personal knowledge store alongside this project's graph")
 	registerPersonalFlag(searchCmd)
 }
