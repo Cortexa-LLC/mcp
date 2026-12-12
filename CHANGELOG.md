@@ -11,19 +11,32 @@ everything below it is unreleased.
 
 ### Added
 
-- **`kg search --bm25`** — rank with Okapi BM25 over Kuzu's bundled full-text index
-  instead of substring matching. The default keyword leg scores every hit `1.0` and
-  orders by `updated_at`, so it has no term weighting, no stemming and no ranking:
-  `wiping hand-written knowledge` matched every file under `internal/knowledge/` and
-  returned a Spring Boot log plugin. BM25 weights rare terms above common ones and
-  returns the notes that document the wipe hazard. Needs no model, network or API key —
-  the extension ships inside `go-kuzu`. `kg index` builds the index, non-fatally, since
-  only a read-write open can create one.
-- **`kg search --fuse`** — append substring matches BM25 missed below its ranking, by
-  Reciprocal Rank Fusion. BM25 matches whole tokens, so it finds `batch_embed_worker`
-  for a query of `embed` but not `PublicEmbedder`; fusing restores the identifiers
-  without disturbing BM25's order. Both flags are single-scope and refuse `--all`,
-  layered scopes and `--with-personal` rather than silently falling back.
+- **BM25 relevance ranking is now how `kg search` ranks.** The lexical leg used to
+  match substrings, OR the tokens, score every hit `1.0`, and order by `updated_at` —
+  no term weighting, no stemming, no ranking. A query for `wiping hand-written
+  knowledge` matched every file under `internal/knowledge/` and returned a Spring Boot
+  log plugin. BM25 over Kuzu's bundled full-text index weights rare terms above common
+  ones and returns the notes that document the wipe hazard. It needs no model, network
+  or API key; `kg index` builds the index.
+  - Substring matching is fused in beneath it by Reciprocal Rank Fusion, so camelCase
+    identifiers BM25 cannot tokenize (`PublicEmbedder` for a query of `embed`) stay
+    findable without disturbing BM25's order.
+  - Semantic similarity joins as a third leg when the graph has embeddings, fused by
+    rank rather than added to the lexical score.
+  - **A graph with no full-text index keeps working**, falling back to the previous
+    ranking rather than failing — `kg index` repairs it.
+  - Recency is now a tiebreak rather than an additive term: against fused scores that
+    peak near 0.05, a 0–0.1 recency term ranked by age and used relevance as the
+    tiebreak.
+  - Unexported symbols are demoted in rank space instead of by a flat `0.15` score
+    penalty, which at this scale sorted every unexported symbol below every exported
+    one regardless of relevance.
+  - `KeywordWeight` does something for the first time — it was declared, defaulted to
+    `0.4`, and read nowhere — and `VectorWeight` joins it. Both default to `1.0`,
+    which is unweighted fusion.
+  - Federated and layered scopes, and hub graphs, keep the previous ranking for now:
+    those merges add scores across layers and apply the flat visibility penalty, both
+    of which assume the old scale.
 - **`kg search-compare`** (hidden) — run several rankings over one query set and one
   database and report them side by side, so a ranking change is a measurement rather
   than an assertion. Deterministic for a fixed database: recency is pinned to the newest

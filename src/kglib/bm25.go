@@ -1,6 +1,7 @@
 package kglib
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"unicode"
@@ -39,7 +40,16 @@ const (
 const (
 	legBM25     = "bm25"
 	legContains = "contains"
+	legVector   = "vector"
 )
+
+// errNoFTSIndex means this database carries no full-text index, which is a
+// recoverable condition rather than a failure: HybridSearch falls back to the
+// summed ranking on it. A sentinel, so that fallback keys off the cause instead
+// of matching the message.
+var errNoFTSIndex = errors.New(
+	"this database has no BM25 full-text index: run `kg index` to build one " +
+		"(a read-only open cannot create it)")
 
 // HasFTSIndexes reports whether both BM25 indexes exist in this database.
 //
@@ -199,22 +209,36 @@ func (s *Store) FusedSearchFiltered(projectID, query string, limit int, filter S
 	}
 
 	entities := map[string]*Entity{}
+	legs, err := s.lexicalLegs(projectID, query, limit, filter, 0, entities)
+	if err != nil {
+		return nil, err
+	}
+	return s.fuseAndAttach(legs, entities, projectID, limit)
+}
+
+// lexicalLegs builds the BM25 ranking and the substring tier that sits beneath
+// it, recording every entity either found.
+//
+// Shared by FusedSearchFiltered and by the fused HybridSearch path rather than
+// written out in both. It was written out in both, and a mutation of the
+// substring tier's rank went uncaught in the HybridSearch copy while the test
+// covering the other one passed — two call sites meant two behaviours, one of
+// them untested. A zero weight is neutral; see rrfLeg.
+func (s *Store) lexicalLegs(projectID, query string, limit int, filter SearchFilter, weight float64, entities map[string]*Entity) ([]rrfLeg, error) {
 	order, err := s.bm25Order(projectID, query, limit, filter, entities)
 	if err != nil {
 		return nil, err
 	}
-
 	missed, err := s.containsOnlyLeg(projectID, query, limit, filter, order, entities)
 	if err != nil {
 		return nil, err
 	}
-
-	legs := []rrfLeg{
-		{name: legBM25, ids: order},
-		// Strictly below every BM25 rank, which run 1..limit.
-		{name: legContains, ids: missed, uniformRank: limit + 1},
-	}
-	return s.fuseAndAttach(legs, entities, projectID, limit)
+	return []rrfLeg{
+		{name: legBM25, ids: order, weight: weight},
+		// Strictly below every BM25 rank, which run 1..limit: the substring
+		// leg contributes reach, not order.
+		{name: legContains, ids: missed, uniformRank: limit + 1, weight: weight},
+	}, nil
 }
 
 // prepareLexicalSearch validates a query and returns the effective limit.
@@ -234,9 +258,7 @@ func (s *Store) prepareLexicalSearch(query string, limit int) (int, error) {
 		return 0, err
 	}
 	if !has {
-		return 0, fmt.Errorf(
-			"this database has no BM25 full-text index: run `kg index` to build one " +
-				"(a read-only open cannot create it)")
+		return 0, errNoFTSIndex
 	}
 
 	return limit, nil

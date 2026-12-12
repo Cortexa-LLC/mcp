@@ -13,8 +13,10 @@ func reg(ents ...*Entity) map[string]*Entity {
 	return m
 }
 
-func pub(id string) *Entity  { return &Entity{ID: id, Name: id, Type: "topic"} }
-func priv(id string) *Entity { return &Entity{ID: id, Name: id, Type: "function", Visibility: VisibilityPrivate} }
+func pub(id string) *Entity { return &Entity{ID: id, Name: id, Type: "topic"} }
+func priv(id string) *Entity {
+	return &Entity{ID: id, Name: id, Type: "function", Visibility: VisibilityPrivate}
+}
 
 // scoreOf finds one entity's fused score.
 func scoreOf(t *testing.T, results []*SearchResult, id string) float64 {
@@ -166,5 +168,40 @@ func TestFuseRRFNamesEveryContributingLeg(t *testing.T) {
 		if r.Entity.ID == "y" && r.MatchType != "alpha" {
 			t.Errorf("single-leg MatchType = %q, want \"alpha\"", r.MatchType)
 		}
+	}
+}
+
+// A leg's weight scales its contribution, so a caller who has measured a
+// reason to favour one retrieval paradigm can act on it.
+func TestFuseRRFAppliesLegWeights(t *testing.T) {
+	entities := reg(pub("heavy"), pub("light"))
+	results := fuseRRF([]rrfLeg{
+		{name: "strong", ids: []string{"heavy"}, weight: 2.0},
+		{name: "weak", ids: []string{"light"}, weight: 0.5},
+	}, entities)
+
+	if want := 2.0 / (rrfK + 1); scoreOf(t, results, "heavy") != want {
+		t.Errorf("weighted score = %v, want %v", scoreOf(t, results, "heavy"), want)
+	}
+	if want := 0.5 / (rrfK + 1); scoreOf(t, results, "light") != want {
+		t.Errorf("weighted score = %v, want %v", scoreOf(t, results, "light"), want)
+	}
+	if results[0].Entity.ID != "heavy" {
+		t.Errorf("order is %q first, want \"heavy\" — the weight did not affect ranking",
+			results[0].Entity.ID)
+	}
+}
+
+// An unset weight is neutral, not silent. Every leg built without the field
+// must still count, or a struct literal would drop a whole retrieval path.
+func TestFuseRRFTreatsAnUnsetWeightAsOne(t *testing.T) {
+	entities := reg(pub("a"))
+	results := fuseRRF([]rrfLeg{{name: "unweighted", ids: []string{"a"}}}, entities)
+
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1 — an unset weight silenced the leg", len(results))
+	}
+	if want := 1.0 / (rrfK + 1); results[0].Score != want {
+		t.Errorf("score = %v, want %v", results[0].Score, want)
 	}
 }
