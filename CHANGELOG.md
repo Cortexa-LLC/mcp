@@ -24,6 +24,12 @@ everything below it is unreleased.
   for a query of `embed` but not `PublicEmbedder`; fusing restores the identifiers
   without disturbing BM25's order. Both flags are single-scope and refuse `--all`,
   layered scopes and `--with-personal` rather than silently falling back.
+- **`kg search-compare`** (hidden) — run several rankings over one query set and one
+  database and report them side by side, so a ranking change is a measurement rather
+  than an assertion. Deterministic for a fixed database: recency is pinned to the newest
+  entity rather than the wall clock, so re-running after a change and diffing the two
+  reports shows exactly what the change moved. Calls the library directly rather than
+  the `--bm25`/`--fuse` flags, so it outlives them.
 - **`kg graph`** — render the knowledge graph as mermaid, DOT, or JSON, with `--root`,
   `--depth`, `--type`, and `--limit`. (#5)
 - **`kg graph --federated`** — one graph across a scope and every local layer it
