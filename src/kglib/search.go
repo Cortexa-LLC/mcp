@@ -416,6 +416,16 @@ func (s *Store) VectorSearch(projectID string, queryEmbedding []float32, limit i
 // KeywordSearch / KeywordSearchFiltered. See VectorSearch for how the
 // neighbour search and the per-entity collapse work.
 func (s *Store) VectorSearchFiltered(projectID string, queryEmbedding []float32, limit int, filter SearchFilter) ([]*SearchResult, error) {
+	// Widen the query vector exactly as the stored ones were widened. Padding
+	// one side only would compare vectors of different widths, which is not a
+	// similarity; padding both is exact (see fitEmbedding).
+	if len(queryEmbedding) > 0 {
+		fitted, err := fitEmbedding(queryEmbedding)
+		if err != nil {
+			return nil, fmt.Errorf("query embedding: %w", err)
+		}
+		queryEmbedding = fitted
+	}
 	if len(queryEmbedding) == 0 {
 		return nil, fmt.Errorf("query embedding cannot be empty")
 	}

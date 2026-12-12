@@ -811,23 +811,52 @@ from the journal kept beside each database. The previous database is archived as
 Backfill vector embeddings for anything in the graph that lacks them.
 
 ```bash
-kg embed                   # default scope
 kg embed --scope selling   # a named scope
 kg embed --personal        # the personal knowledge store
 ```
 
 Indexing does **not** embed. `kg embed` is the only thing that writes vectors,
-so a freshly indexed project has none and `kg search` is keyword-only until you
+so a freshly indexed project has none and `kg search` is lexical-only until you
 run it. It embeds only what is missing, so re-running it after an index is
 cheap.
 
-Requires `OPENAI_API_KEY` or `OLLAMA_HOST`, and fails with a non-zero exit if
-neither is set. Without embeddings, search falls back to keyword matching.
+Requires `OPENAI_API_KEY`, or a running Ollama — set `OLLAMA_HOST` if it is not
+on `localhost:11434`. Without embeddings, `kg search` still ranks by BM25
+relevance fused with substring matching; it is just not semantic.
 
-The embedding columns are fixed at `FLOAT[1536]`, which is the width of
-OpenAI's `text-embedding-3-small`. `text-embedding-3-large` defaults to 3072
-and `nomic-embed-text` to 768, so neither is usable: a model of any other
-width is rejected on write by the database.
+```bash
+kg embed                   # default scope
+kg embed --reset           # clear existing vectors, then re-embed
+```
+
+**Model width.** The embedding columns are `FLOAT[1536]`, the width of OpenAI's
+`text-embedding-3-small`. A narrower model is zero-padded to fit, which
+preserves cosine similarity exactly — padding both the stored and query vectors
+with zeros adds only `0×0` terms to the dot product and only `0²` under each
+norm. So local models work as they are:
+
+| model | dimensions | context |
+| --- | --- | --- |
+| `nomic-embed-text` | 768 | 8192 |
+| `bge-m3` | 1024 | 8192 |
+| `mxbai-embed-large` | 1024 | **512** |
+
+Mind the context column: `mxbai-embed-large` truncates anything over 512
+tokens, and a truncated embedding is silently wrong rather than an error.
+
+A model **wider** than 1536 — `text-embedding-3-large` is 3072 — is refused
+rather than truncated, because dropping dimensions from a non-Matryoshka
+embedding discards meaning while leaving a vector that still looks usable.
+Models supporting Matryoshka dimensions can be asked for a shorter vector
+instead. The width is checked before any text is sent, so a mismatch is one
+message naming the model rather than a database error thousands of rows into a
+backfill.
+
+**One model per graph.** Vectors from two models share no coordinate space, so
+similarity between them is noise that would be ranked and displayed exactly
+like signal. `kg embed` refuses to add vectors from a different model than the
+ones already stored, and records the model that produced them (visible in
+`kg meta`). Use `--reset` to clear and re-embed with a different model.
 
 ---
 

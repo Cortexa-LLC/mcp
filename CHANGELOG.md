@@ -43,6 +43,33 @@ everything below it is unreleased.
   - **`kg search --all` is deterministic.** It accumulated results in a map and printed
     it without sorting, so an identical query returned a differently-ordered answer
     every run.
+- **Local embedding models work.** The embedding columns are `FLOAT[1536]`, sized for
+  OpenAI's `text-embedding-3-small`, and Kuzu's fixed-width ARRAY rejected anything
+  else outright — so every locally-runnable model was unusable (`nomic-embed-text` is
+  768, `bge-m3` and `mxbai-embed-large` are 1024). Narrower vectors are now zero-padded
+  on both the write and query paths, which preserves cosine similarity exactly rather
+  than approximately. A vector wider than the column is refused rather than truncated.
+- **`kg embed` works on a corpus of any size.** It sent every text in one request, so a
+  project above the provider's 2048-element array limit could not be embedded at all —
+  2115 entities was enough to make the command a no-op that wrote nothing. Texts are
+  now sent in batches of 512.
+- **`kg embed` refuses to mix embedding models**, and records the model that actually
+  produced the vectors. The provenance stamp was written at index time from
+  `KNOWLEDGE_EMBED_MODEL`, an intention from the environment rather than a fact about
+  the data, while search resolves the query model from that same field — so a graph
+  embedded with a different model than the stamp named silently produced query vectors
+  from the wrong model. Vectors from two models share no coordinate space, so
+  similarity between them is noise ranked identically to signal.
+- **`kg embed --reset`** clears existing vectors so a different model can embed the
+  graph from scratch, which is the way out of that refusal.
+- **A model's width is checked before any text is sent**, so a mismatch is one clear
+  message naming the model instead of a Kuzu cast error thousands of rows into a
+  backfill.
+- **`OLLAMA_HOST` is honoured.** `kg embed --help` told users to set it while the
+  endpoint was hardcoded to `localhost:11434`, so following the documentation had no
+  effect. The Ollama client also has a request timeout now — it makes one request per
+  text, so a backfill is thousands of sequential calls and a single hung request
+  stalled the run indefinitely.
 - **`kg search-compare`** (hidden) — run several rankings over one query set and one
   database and report them side by side, so a ranking change is a measurement rather
   than an assertion. Deterministic for a fixed database: recency is pinned to the newest
