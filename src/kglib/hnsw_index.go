@@ -10,11 +10,38 @@ import (
 	"github.com/coder/hnsw"
 )
 
-// projectIndex holds a lazily built HNSW graph for a single project plus a
-// reverse map from node key to the *Entity a hit resolves to, so we can
+// vectorPopulation is one HNSW graph over one kind of vector.
+//
+// nodeCount is how many vectors the graph holds. A neighbour search needs it
+// as the ceiling for growing k: without it, a search asking for more distinct
+// entities than the graph can supply would widen forever.
+type vectorPopulation struct {
+	graph     *hnsw.Graph[string]
+	nodeCount int
+}
+
+// newVectorPopulation returns an empty, reproducibly seeded graph.
+func newVectorPopulation() *vectorPopulation {
+	g := hnsw.NewGraph[string]()
+	g.Distance = hnsw.CosineDistance           // smaller = more similar
+	g.Rng = rand.New(rand.NewSource(hnswSeed)) //nolint:gosec // reproducibility, not secrecy
+	return &vectorPopulation{graph: g}
+}
+
+// add inserts nodes and records the new size.
+func (p *vectorPopulation) add(nodes []hnsw.Node[string]) {
+	if len(nodes) == 0 {
+		return
+	}
+	p.graph.Add(nodes...)
+	p.nodeCount += len(nodes)
+}
+
+// projectIndex holds the lazily built vector indices for a single project plus
+// a reverse map from node key to the *Entity a hit resolves to, so we can
 // reconstruct SearchResult without a second round-trip to Kuzu.
 //
-// A node key is not an entity ID. The graph holds two kinds of vector:
+// A node key is not an entity ID. There are two kinds of vector:
 //
 //   - an entity vector, keyed by the entity's own ID
 //   - an observation vector, keyed by obsNodeKey(observation ID)
@@ -22,14 +49,44 @@ import (
 // Both resolve to the entity a result is reported against, so several keys can
 // map to the same *Entity. Callers must therefore deduplicate by entity ID;
 // VectorSearch does.
+//
+// They live in TWO graphs rather than one, and that separation is load-bearing.
+// An entity vector is the embedding of "<type>: <name>" — two to five tokens.
+// An observation vector is the embedding of a markdown section, a PDF page or a
+// hand-written note — hundreds. Cosine similarity against a short query is not
+// comparable between those populations: a short text sits in a compressed,
+// low-information region of the space and scores HIGHER against a short query
+// than a long passage that actually answers it. Measured on this repository's
+// own graph with qwen3-embedding:0.6b, for the query "wiping hand-written
+// knowledge":
+//
+//	0.5556  the Durability section's prose, which is the correct answer
+//	0.7195  the entity name "topic: The Personal Knowledge Store"
+//	0.6619  the entity name "topic: The Shared Knowledge Hub"
+//
+// One graph ranked by raw cosine therefore puts three irrelevant names above
+// the passage that answers the query, and no similarity floor can separate
+// them — any cut that admits 0.72 admits the noise and any cut that rejects it
+// also rejects the answer. The populations have to be ranked independently and
+// fused by RANK, which is what fuseRRF is for and what the fused search path
+// does. Comparing scores across sources whose scales differ is the same defect
+// this package removed from layer, scope and hub merging; it was still here,
+// inside the index.
+//
+// Two graphs, not one graph searched twice: HNSW's connectivity is built from
+// the vectors in it, so a mixed graph's neighbourhoods are themselves shaped by
+// the other population, and a filtered search over it spends its k budget on
+// nodes it will discard.
 type projectIndex struct {
-	graph    *hnsw.Graph[string]
-	entities map[string]*Entity // node key → the entity a hit resolves to
-	// nodeCount is how many vectors the graph holds. VectorSearch needs it as
-	// the ceiling for growing k: without it, a search asking for more distinct
-	// entities than the graph can supply would widen forever.
-	nodeCount int
-	builtAt   time.Time
+	entityVecs *vectorPopulation
+	obsVecs    *vectorPopulation
+	entities   map[string]*Entity // node key → the entity a hit resolves to
+	builtAt    time.Time
+}
+
+// totalNodes is how many vectors the project has across both populations.
+func (idx *projectIndex) totalNodes() int {
+	return idx.entityVecs.nodeCount + idx.obsVecs.nodeCount
 }
 
 // hnswSeed fixes the level-generation RNG, which is one of the two inputs to
@@ -113,8 +170,9 @@ func (c *vectorIndexCache) get(projectID string, build func() (*projectIndex, er
 }
 
 // buildIndex fetches every embedded vector for projectID from Kuzu — entity
-// vectors and observation vectors both — and constructs an HNSW graph. It is
-// called lazily on the first VectorSearch after a cache miss or invalidation.
+// vectors and observation vectors both — and constructs one HNSW graph per
+// population. It is called lazily on the first VectorSearch after a cache miss
+// or invalidation.
 //
 // Observation vectors are what make semantic search useful. An entity vector
 // is the embedding of "<type>: <name>" (see BatchEmbed), so a graph indexing
@@ -122,6 +180,8 @@ func (c *vectorIndexCache) get(projectID string, build func() (*projectIndex, er
 // prose — a PDF's text, a markdown section's body, a hand-written review
 // finding — lives in observations. They were embedded and stored from the
 // start, and until this query existed nothing ever read them.
+//
+// Why they are kept apart rather than indexed together is on projectIndex.
 func (s *Store) buildIndex(projectID string) (*projectIndex, error) {
 	result, err := s.QueryParams(`
 		MATCH (e:Entity)
@@ -134,9 +194,8 @@ func (s *Store) buildIndex(projectID string) (*projectIndex, error) {
 	}
 	defer result.Close()
 
-	g := hnsw.NewGraph[string]()
-	g.Distance = hnsw.CosineDistance           // smaller = more similar
-	g.Rng = rand.New(rand.NewSource(hnswSeed)) //nolint:gosec // reproducibility, not secrecy
+	entityVecs := newVectorPopulation()
+	obsVecs := newVectorPopulation()
 
 	entities := make(map[string]*Entity)
 	nodes := make([]hnsw.Node[string], 0, 256)
@@ -187,12 +246,18 @@ func (s *Store) buildIndex(projectID string) (*projectIndex, error) {
 		nodes = append(nodes, hnsw.MakeNode(entity.ID, emb))
 	}
 
-	obsRead, obsDropped, err := s.addObservationVectors(projectID, entities, &nodes)
+	// Entity nodes are complete; they become the first population before the
+	// observation query runs, so the two slices can never be mixed up.
+	entityVecs.add(nodes)
+
+	obsNodes := make([]hnsw.Node[string], 0, 256)
+	obsRead, obsDropped, err := s.addObservationVectors(projectID, entities, &obsNodes)
 	if err != nil {
 		return nil, err
 	}
 	read += obsRead
 	dropped += obsDropped
+	obsVecs.add(obsNodes)
 
 	if dropped > 0 {
 		// Not an error — the index is still usable — but silently reduced
@@ -202,22 +267,19 @@ func (s *Store) buildIndex(projectID string) (*projectIndex, error) {
 			projectID, dropped, read)
 	}
 
-	if len(nodes) > 0 {
-		g.Add(nodes...)
-	}
-
 	return &projectIndex{
-		graph:     g,
-		entities:  entities,
-		nodeCount: len(nodes),
-		builtAt:   time.Now().UTC(),
+		entityVecs: entityVecs,
+		obsVecs:    obsVecs,
+		entities:   entities,
+		builtAt:    time.Now().UTC(),
 	}, nil
 }
 
 // addObservationVectors loads every embedded observation in the project and
-// appends one node per observation, keyed by obsNodeKey and resolving to the
-// parent entity. Returns how many rows were read and how many were dropped,
-// which the caller folds into its own counts for the single build report.
+// appends one node per observation to the observation population's node slice,
+// keyed by obsNodeKey and resolving to the parent entity. Returns how many rows
+// were read and how many were dropped, which the caller folds into its own
+// counts for the single build report.
 //
 // The parent entity is projected alongside, rather than looked up in the
 // `entities` map already built: an entity carries a vector only once it has
