@@ -262,8 +262,8 @@ somewhere you are willing to keep it.
 					errs[v.name] = fmt.Errorf("skipped: no full-text index")
 					continue
 				}
-				if v.needsReranker && !rerankerConfigured() {
-					errs[v.name] = fmt.Errorf("skipped: %s is not set", envRerankModel)
+				if v.needsReranker && !rerankerAvailable() {
+					errs[v.name] = fmt.Errorf("skipped: no reranker (see `kg rerank`)")
 					continue
 				}
 				results, err := v.run(store, projectID, query, cmpLimit, cfg)

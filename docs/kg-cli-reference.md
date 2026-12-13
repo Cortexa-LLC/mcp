@@ -898,6 +898,52 @@ kg version
 
 ---
 
+### `kg rerank`
+
+Report whether search results are reranked, and by what.
+
+```bash
+kg rerank
+```
+
+Reranking is **zero-configuration**. Drop a cross-encoder into `.ai/rerank/`
+(this project) or `~/.kg/rerank/` (every project) and `kg search` uses it; a
+directory holding an `.onnx` file and a `vocab.txt` is all it looks for.
+Case folding and sequence length are read from the model's own
+`tokenizer_config.json`, or inferred from the vocabulary when it ships without
+one, so neither has to be set.
+
+```bash
+brew install onnxruntime          # once
+mkdir -p ~/.kg/rerank && cd ~/.kg/rerank
+curl -LO https://huggingface.co/Xenova/ms-marco-MiniLM-L-6-v2/resolve/main/onnx/model.onnx
+curl -LO https://huggingface.co/Xenova/ms-marco-MiniLM-L-6-v2/resolve/main/vocab.txt
+curl -LO https://huggingface.co/Xenova/ms-marco-MiniLM-L-6-v2/resolve/main/tokenizer_config.json
+kg rerank                         # Status: ready
+```
+
+A cross-encoder reads the query and each candidate **together**, which is what
+BM25 and vector similarity cannot do: both score each side independently. It
+runs over a candidate pool several times the result limit and reorders it, so a
+result can be promoted from below the page into it.
+
+What it costs: one model forward pass per candidate. Measured on this
+repository's graph, reranking adds roughly 0.5–1.1s to a search depending on
+the pool size. Lower `KG_RERANK_POOL` to trade recall for latency.
+
+Nothing is reported when no model is installed — that is the normal case. But a
+model that is present and *unusable* is reported on every search, because a
+search that is not reranked while you believe it is, is the failure worth being
+noisy about.
+
+**Only BERT-family models work.** The tokenizer is WordPiece, and a
+SentencePiece vocabulary (`bge-reranker-v2-m3`, any XLM-RoBERTa model) is
+refused by name rather than mis-tokenized — a tokenizer mismatch does not fail,
+it shifts every token id and the model returns confident scores for text it
+never saw.
+
+---
+
 ## Typical Workflow
 
 ```bash
@@ -1059,6 +1105,11 @@ has nothing to replay. The two most recent are kept; older ones are pruned.
 | `OPENAI_API_KEY` | Enables OpenAI embeddings for semantic (vector) search |
 | `OLLAMA_HOST` | Enables Ollama embeddings (default: `http://localhost:11434`) |
 | `KG_HOME` | Directory holding the personal knowledge store (default: `~/.kg`) |
+| `KG_RERANK_OFF` | Set to `1` to switch reranking off without removing the model |
+| `KG_RERANK_POOL` | Candidates to rerank (default: 5x the result limit, capped at 100) |
+| `KG_RERANK_MODEL` / `KG_RERANK_VOCAB` | Use a model from an explicit path instead of discovery; both or neither |
+| `KG_RERANK_LOWERCASE` | Case folding for the explicit path only; discovery reads it from the model |
+| `ONNXRUNTIME_LIB` | Path to the ONNX Runtime shared library, if it is not in a standard location |
 | `KG_HUB_HOME` | Data directory for `kg hub serve` (default: `~/.kg-hub`) |
 | `KG_HUB_READ_TOKEN` | Read token: required by `kg hub serve` clients, sent by `kg hub list` |
 | `KG_HUB_SEED_TOKEN` | Seed token: enables seeding on `kg hub serve`, required by `kg push` |

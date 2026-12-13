@@ -1,15 +1,13 @@
-//go:build onnx
-
 // ONNX cross-encoder reranking.
 //
-// Behind a build tag because it is the only part of this package that needs a
-// native library at link time. Without `-tags onnx` the Reranker interface and
-// the rerank stage are still here and still work — a caller can supply any
-// implementation — and the binary links exactly what it linked before. With
-// the tag, onnxruntime_go is compiled in and ONNX Runtime's shared library has
-// to be present at RUN time: the binding resolves it with dlopen, so a build
-// that links cleanly can still fail on a machine without the library, and
-// ONNXRerankerConfig.LibraryPath exists to point at a bundled copy.
+// Compiled unconditionally, with no build tag, because nothing here is needed
+// at LINK time. onnxruntime_go declares only `#cgo LDFLAGS: -ldl` and resolves
+// ONNX Runtime with dlopen at run time, so this builds and links on a machine
+// that has never heard of ONNX Runtime and fails only when a reranker is
+// actually constructed. That makes presence a run-time question — see
+// FindONNXLibrary — rather than a build-time one, which is the right shape: a
+// build tag would have made the binary that can rerank a different artifact
+// from the binary people install.
 package kglib
 
 import (

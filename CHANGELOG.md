@@ -31,15 +31,35 @@ everything below it is unreleased.
     refused rather than realigned by position.
   - `kg search-compare` gains a `rerank` variant, skipped unless configured, so the
     change is measured rather than asserted.
-  - Configured by `KG_RERANK_MODEL`, `KG_RERANK_VOCAB`, `KG_RERANK_LIB`,
-    `KG_RERANK_LOWERCASE` and `KG_RERANK_POOL`.
-- **An ONNX cross-encoder backend, behind `-tags onnx`.** The default build links no
-  native inference library and ships exactly as before; a binary built without the tag
-  that finds `KG_RERANK_MODEL` set says so rather than silently returning un-reranked
-  results. **It is not a single self-contained binary:** the Go binding resolves ONNX
-  Runtime with `dlopen` at run time, so the ~24MB shared library has to be installed
-  (`brew install onnxruntime`) or bundled and pointed at with `KG_RERANK_LIB`. Static
-  linking exists only as an unmerged upstream proposal.
+  - Needs no configuration. `KG_RERANK_OFF` switches it off, `KG_RERANK_POOL` sizes
+    the pool, and `KG_RERANK_MODEL`/`KG_RERANK_VOCAB` override discovery.
+- **An ONNX cross-encoder backend, with no build tag and no configuration.** It is
+  compiled unconditionally: `onnxruntime_go` declares only `#cgo LDFLAGS: -ldl` and
+  resolves ONNX Runtime with `dlopen`, so nothing is needed at link time and
+  `otool -L` on the shipped binary shows no reference to it. Presence is therefore a
+  run-time question, which is the right shape — a build tag would have made the binary
+  that can rerank a different artifact from the binary people install.
+  - **A model is discovered, not configured.** Drop an `.onnx` file and its
+    `vocab.txt` into `.ai/rerank/` or `~/.kg/rerank/` and search uses it. Case folding
+    and sequence length are read from the model's own `tokenizer_config.json`, or
+    inferred from the vocabulary when it ships without one; both fail silently when
+    wrong, so neither is left to a default. Only kg's own directories are searched —
+    deliberately **not** the HuggingFace cache, where a model was downloaded for
+    something else and activating on it would change what `kg search` returns because
+    of an unrelated download.
+  - **The shared library is located by probe**, because `onnxruntime_go`'s default is
+    the bare string `onnxruntime.so` — a name that exists on no macOS installation,
+    where Homebrew ships `libonnxruntime.dylib`. Without the probe, reranking reports a
+    missing library on a machine that has it correctly installed. A copy beside the
+    binary wins over a system install, so a bundled artifact behaves the same
+    everywhere.
+  - `kg rerank` reports what resolved, and loads the model — a model that is present
+    and one that works are different things, and only search output distinguished them
+    before.
+  - Measured on this repository's graph with `ms-marco-MiniLM-L-6-v2`: reranking adds
+    roughly 0.5–1.1s per search depending on pool size, and moved the correct answer to
+    **rank 1** on all three queries that the fused ranking still got wrong —
+    `wiping hand-written knowledge`, `visibility penalty` and `setEntityVisibility`.
 - **A pure-Go WordPiece tokenizer**, so the part that must be bit-exact has no Rust or
   native dependency. A tokenizer mismatch does not fail — it shifts every token id and
   the model returns confident scores for text it never saw. Verified against
