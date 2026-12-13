@@ -34,9 +34,10 @@ var (
 
 // compareVariant is one ranking under test.
 type compareVariant struct {
-	name     string
-	needsFTS bool
-	run      func(store *kglib.Store, projectID, query string, limit int, cfg kglib.SearchConfig) ([]*kglib.SearchResult, error)
+	name          string
+	needsFTS      bool
+	needsReranker bool
+	run           func(store *kglib.Store, projectID, query string, limit int, cfg kglib.SearchConfig) ([]*kglib.SearchResult, error)
 }
 
 // Fixed order, so two reports of the same database diff cleanly.
@@ -71,6 +72,28 @@ func compareVariants() []compareVariant {
 			name: "hybrid",
 			run: func(s *kglib.Store, p, q string, n int, cfg kglib.SearchConfig) ([]*kglib.SearchResult, error) {
 				cfg.Limit = n
+				return s.HybridSearch(p, q, knowledge.SearchEmbedding(s, p, q), cfg)
+			},
+		},
+		{
+			// The shipped default plus a cross-encoder over a wider candidate
+			// pool. Skipped unless KG_RERANK_MODEL is configured and this
+			// binary was built with a backend, so the report is identical to
+			// one from an unconfigured machine until there is something to
+			// measure.
+			//
+			// Measured against "hybrid" rather than on its own, because the
+			// question a reranker has to answer is whether reading the text
+			// beats the fused order — not whether it differs from it.
+			name:          "rerank",
+			needsFTS:      true,
+			needsReranker: true,
+			run: func(s *kglib.Store, p, q string, n int, cfg kglib.SearchConfig) ([]*kglib.SearchResult, error) {
+				cfg.Limit = n
+				applyReranker(&cfg)
+				if cfg.Reranker == nil {
+					return nil, fmt.Errorf("no reranker available")
+				}
 				return s.HybridSearch(p, q, knowledge.SearchEmbedding(s, p, q), cfg)
 			},
 		},
@@ -237,6 +260,10 @@ somewhere you are willing to keep it.
 			for _, v := range variants {
 				if v.needsFTS && !hasFTS {
 					errs[v.name] = fmt.Errorf("skipped: no full-text index")
+					continue
+				}
+				if v.needsReranker && !rerankerConfigured() {
+					errs[v.name] = fmt.Errorf("skipped: %s is not set", envRerankModel)
 					continue
 				}
 				results, err := v.run(store, projectID, query, cmpLimit, cfg)

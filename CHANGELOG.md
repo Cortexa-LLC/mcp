@@ -11,6 +11,43 @@ everything below it is unreleased.
 
 ### Added
 
+- **Cross-encoder reranking, opt-in and in-process.** A `Reranker` re-scores the top
+  candidates by reading their text, which is the one thing neither BM25 nor a
+  bi-encoder can do: both compress each side independently, while a cross-encoder
+  sees the query and the document together. It also sidesteps the comparability
+  problem directly — one model produces every score from the same input shape, so an
+  entity reached by its name and one reached by a paragraph of prose come back on one
+  scale.
+  - The candidate pool is fetched **wider than the page and truncated after**
+    reranking, and every search leg fetches to the pool's depth. A reranker can only
+    promote a candidate some leg produced: with the legs fetching at page depth, a
+    5-entity fixture produced 2 candidates for a pool of 5 and the answer was never
+    among them.
+  - Observations are attached **before** reranking, because the prose is what a
+    cross-encoder reads; judging bare entity names is the one thing it adds nothing to.
+  - A reranker that fails or is misconfigured **does not fail the search** — the fused
+    order is returned and the reason is logged, the same judgement the
+    missing-full-text-index fallback makes. A score list of the wrong length is
+    refused rather than realigned by position.
+  - `kg search-compare` gains a `rerank` variant, skipped unless configured, so the
+    change is measured rather than asserted.
+  - Configured by `KG_RERANK_MODEL`, `KG_RERANK_VOCAB`, `KG_RERANK_LIB`,
+    `KG_RERANK_LOWERCASE` and `KG_RERANK_POOL`.
+- **An ONNX cross-encoder backend, behind `-tags onnx`.** The default build links no
+  native inference library and ships exactly as before; a binary built without the tag
+  that finds `KG_RERANK_MODEL` set says so rather than silently returning un-reranked
+  results. **It is not a single self-contained binary:** the Go binding resolves ONNX
+  Runtime with `dlopen` at run time, so the ~24MB shared library has to be installed
+  (`brew install onnxruntime`) or bundled and pointed at with `KG_RERANK_LIB`. Static
+  linking exists only as an unmerged upstream proposal.
+- **A pure-Go WordPiece tokenizer**, so the part that must be bit-exact has no Rust or
+  native dependency. A tokenizer mismatch does not fail — it shifts every token id and
+  the model returns confident scores for text it never saw. Verified against
+  `bert-base-uncased`: the special-token ids come out at 0/100/101/102 and
+  `embeddings` tokenizes to `em ##bed ##ding ##s`. It covers BERT-family vocabularies
+  only and **refuses** a SentencePiece vocabulary by name rather than mis-tokenizing
+  it, so `bge-reranker-v2-m3` needs a Unigram tokenizer that does not exist here yet.
+
 - **BM25 relevance ranking is now how `kg search` ranks.** The lexical leg used to
   match substrings, OR the tokens, score every hit `1.0`, and order by `updated_at` —
   no term weighting, no stemming, no ranking. A query for `wiping hand-written
