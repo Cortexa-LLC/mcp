@@ -27,6 +27,7 @@ func init() {
 	rootCmd.AddCommand(embedCmd)
 	rootCmd.AddCommand(perfCmd)
 	rootCmd.AddCommand(personalCmd)
+	rootCmd.AddCommand(rerankCmd)
 	rootCmd.AddCommand(versionCmd)
 }
 
