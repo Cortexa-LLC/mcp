@@ -21,8 +21,19 @@ everything below it is unreleased.
   - Substring matching is fused in beneath it by Reciprocal Rank Fusion, so camelCase
     identifiers BM25 cannot tokenize (`PublicEmbedder` for a query of `embed`) stay
     findable without disturbing BM25's order.
-  - Semantic similarity joins as a third leg when the graph has embeddings, fused by
-    rank rather than added to the lexical score.
+  - Semantic similarity joins when the graph has embeddings, fused by rank rather
+    than added to the lexical score — as **two** legs, not one: entity-name vectors
+    and observation-prose vectors are ranked separately. They are different
+    populations, and their cosine scores are not comparable. A two-token entity name
+    sits in a compressed region of the embedding space and scores higher against a
+    short query than a long passage that answers it: measured on this repository's
+    graph with `qwen3-embedding:0.6b`, the query `wiping hand-written knowledge`
+    scored the correct answer's prose at **0.5556** and three irrelevant entity names
+    at **0.72, 0.66 and 0.62**. One index ranked by raw cosine therefore buried the
+    answer, and no similarity floor could separate them — any cut admitting 0.72
+    admits the noise, any cut rejecting it rejects the answer. Ranking each population
+    within itself and fusing by rank is the same correction already applied to layer,
+    scope and hub merging; it was still wrong inside the vector index.
   - **A graph with no full-text index keeps working**, falling back to the previous
     ranking rather than failing — `kg index` repairs it.
   - Recency is now a tiebreak rather than an additive term: against fused scores that

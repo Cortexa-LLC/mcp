@@ -445,72 +445,10 @@ func (s *Store) VectorSearchFiltered(projectID string, queryEmbedding []float32,
 		return []*SearchResult{}, nil
 	}
 
-	// Collect entities and similarities from the k nearest neighbours, keeping
-	// one candidate per entity: its best-matching vector. Without that, an
-	// entity with many embedded observations occupies most of the result page.
-	type candidate struct {
-		entity     *Entity
-		similarity float64
-	}
-	collect := func(k int) []candidate {
-		// Search returns the k nearest neighbours sorted by ascending distance.
-		// Node.Value is the stored vector; cosine similarity is ours to compute.
-		neighbours := idx.graph.Search(queryEmbedding, k)
-		best := make(map[string]int, len(neighbours)) // entity ID → candidates index
-		out := make([]candidate, 0, len(neighbours))
-		for _, node := range neighbours {
-			entity, ok := idx.entities[node.Key]
-			if !ok {
-				continue
-			}
-			// The vector path has to exclude private entities itself. The
-			// keyword path pushes PublicOnly into the Cypher WHERE clause, and
-			// rankResults only *demotes* private entities by a score penalty —
-			// it never drops them — so without this skip a private entity with
-			// a strong vector match lands in a --public-only result set.
-			//
-			// The skip belongs here, inside the collection the widening loop
-			// below re-runs, rather than after the search returns: results are
-			// truncated to limit on the way out, so a private entity dropped
-			// afterwards would already have consumed a result slot and left
-			// the page under-filled. Skipping it during collection lets the
-			// widening compensate and find a public entity to take its place.
-			if filter.PublicOnly && entity.Visibility == VisibilityPrivate {
-				continue
-			}
-			similarity := cosineSimilarity32(queryEmbedding, node.Value)
-			if i, seen := best[entity.ID]; seen {
-				if similarity > out[i].similarity {
-					out[i].similarity = similarity
-				}
-				continue
-			}
-			best[entity.ID] = len(out)
-			out = append(out, candidate{entity, similarity})
-		}
-		return out
-	}
-
-	// Observation nodes collapse onto their parent entity, so k neighbours yield
-	// strictly fewer than k distinct entities. A fixed over-fetch factor is not
-	// enough: a document with more embedded sections than the budget takes every
-	// slot and crowds every other match out of the page completely — the better
-	// the document matches, the more total the eviction. So widen the neighbour
-	// search until the page can be filled, or until it covers the whole graph.
-	// Measured against the index: a second entity ranked behind one document's
-	// sections is missed at k=8 and k=16 and found at k=32, at every graph size
-	// tried — and raising HNSW's EfSearch instead changed nothing, so the
-	// neighbour count is the lever and the candidate-list size is not. Widening
-	// stops at the graph size, past which there is nothing left to find; a page
-	// can still under-fill when one document owns the whole neighbourhood, which
-	// is an inherent limit of approximate search rather than a tuning problem.
-	const vectorOverfetch = 4
-	k := limit * vectorOverfetch
-	candidates := collect(k)
-	for len(candidates) < limit && k < idx.nodeCount {
-		k *= 2
-		candidates = collect(k)
-	}
+	candidates := mergeByBestSimilarity(
+		idx.nearest(idx.entityVecs, queryEmbedding, limit, filter),
+		idx.nearest(idx.obsVecs, queryEmbedding, limit, filter),
+	)
 
 	// Batch-fetch observations for all candidate entities in a single query.
 	entityIDs := make([]string, len(candidates))
@@ -550,6 +488,146 @@ func (s *Store) VectorSearchFiltered(projectID string, queryEmbedding []float32,
 	}
 
 	return results, nil
+}
+
+// vectorCandidate is one entity reached by the vector path, carrying the
+// similarity of its best-matching vector within one population.
+type vectorCandidate struct {
+	entity     *Entity
+	similarity float64
+}
+
+// mergeByBestSimilarity collapses several populations' candidate lists to one
+// candidate per entity, keeping its highest similarity, and sorts by it.
+//
+// This is the cross-population cosine comparison that projectIndex documents as
+// unsound, and it survives here on purpose: VectorSearchFiltered is exported,
+// and summedHybridSearch adds its Score to a CONTAINS score of 1.0. That path
+// is the fallback for graphs with no full-text index and is deliberately
+// frozen — changing what an un-reindexed graph returns is the one thing it
+// exists to avoid. The fused path, which is the default, does not come through
+// here: it ranks each population separately and fuses by rank.
+func mergeByBestSimilarity(lists ...[]vectorCandidate) []vectorCandidate {
+	best := map[string]int{}
+	out := make([]vectorCandidate, 0, 16)
+	for _, list := range lists {
+		for _, c := range list {
+			if i, seen := best[c.entity.ID]; seen {
+				if c.similarity > out[i].similarity {
+					out[i].similarity = c.similarity
+				}
+				continue
+			}
+			best[c.entity.ID] = len(out)
+			out = append(out, c)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].similarity != out[j].similarity {
+			return out[i].similarity > out[j].similarity
+		}
+		// A total order, so a truncation downstream is reproducible.
+		return out[i].entity.ID < out[j].entity.ID
+	})
+	return out
+}
+
+// nearest returns the entities reached by the k nearest neighbours in one
+// population, best-matching vector per entity, in descending similarity.
+//
+// Scores are comparable WITHIN the returned list and not across populations;
+// see projectIndex. Callers that need to combine two populations must fuse by
+// rank, not by these values.
+func (idx *projectIndex) nearest(
+	pop *vectorPopulation,
+	queryEmbedding []float32,
+	limit int,
+	filter SearchFilter,
+) []vectorCandidate {
+	if pop == nil || pop.nodeCount == 0 {
+		return nil
+	}
+
+	collect := func(k int) []vectorCandidate {
+		// Search returns the k nearest neighbours sorted by ascending distance.
+		// Node.Value is the stored vector; cosine similarity is ours to compute.
+		neighbours := pop.graph.Search(queryEmbedding, k)
+		best := make(map[string]int, len(neighbours)) // entity ID → candidates index
+		out := make([]vectorCandidate, 0, len(neighbours))
+		for _, node := range neighbours {
+			entity, ok := idx.entities[node.Key]
+			if !ok {
+				continue
+			}
+			// The vector path has to exclude private entities itself. The
+			// keyword path pushes PublicOnly into the Cypher WHERE clause, and
+			// rankResults only *demotes* private entities by a score penalty —
+			// it never drops them — so without this skip a private entity with
+			// a strong vector match lands in a --public-only result set.
+			//
+			// The skip belongs here, inside the collection the widening loop
+			// below re-runs, rather than after the search returns: results are
+			// truncated to limit on the way out, so a private entity dropped
+			// afterwards would already have consumed a result slot and left
+			// the page under-filled. Skipping it during collection lets the
+			// widening compensate and find a public entity to take its place.
+			if filter.PublicOnly && entity.Visibility == VisibilityPrivate {
+				continue
+			}
+			similarity := cosineSimilarity32(queryEmbedding, node.Value)
+			if i, seen := best[entity.ID]; seen {
+				if similarity > out[i].similarity {
+					out[i].similarity = similarity
+				}
+				continue
+			}
+			best[entity.ID] = len(out)
+			out = append(out, vectorCandidate{entity, similarity})
+		}
+		return out
+	}
+
+	// Observation nodes collapse onto their parent entity, so k neighbours yield
+	// strictly fewer than k distinct entities. A fixed over-fetch factor is not
+	// enough: a document with more embedded sections than the budget takes every
+	// slot and crowds every other match out of the page completely — the better
+	// the document matches, the more total the eviction. So widen the neighbour
+	// search until the page can be filled, or until it covers the whole
+	// population. Measured against the index: a second entity ranked behind one
+	// document's sections is missed at k=8 and k=16 and found at k=32, at every
+	// graph size tried — and raising HNSW's EfSearch instead changed nothing, so
+	// the neighbour count is the lever and the candidate-list size is not.
+	// Widening stops at the population size, past which there is nothing left to
+	// find; a page can still under-fill when one document owns the whole
+	// neighbourhood, which is an inherent limit of approximate search rather
+	// than a tuning problem.
+	//
+	// The ceiling is this population's size, not the whole graph's. With one
+	// mixed graph the two counts were the same number; now they are not, and
+	// widening past a population's own size would re-run an identical search
+	// for every doubling up to the other population's size.
+	//
+	// No test pins this, and a mutation to idx.totalNodes() is NOT caught:
+	// HNSW returns at most nodeCount neighbours, so the extra rounds produce an
+	// identical candidate list and the difference is wasted work rather than a
+	// different answer. A test asserting it would have to count searches, which
+	// pins the implementation and not the behaviour.
+	const vectorOverfetch = 4
+	k := limit * vectorOverfetch
+	candidates := collect(k)
+	for len(candidates) < limit && k < pop.nodeCount {
+		k *= 2
+		candidates = collect(k)
+	}
+
+	sort.Slice(candidates, func(a, b int) bool {
+		if candidates[a].similarity != candidates[b].similarity {
+			return candidates[a].similarity > candidates[b].similarity
+		}
+		// A total order: ties are then truncated and ranked reproducibly.
+		return candidates[a].entity.ID < candidates[b].entity.ID
+	})
+	return candidates
 }
 
 // cosineSimilarity32 computes the cosine similarity between two float32 vectors.
@@ -608,7 +686,8 @@ func (s *Store) HybridSearch(projectID, query string, queryEmbedding []float32, 
 	return s.summedHybridSearch(projectID, query, queryEmbedding, config)
 }
 
-// fusedHybridSearch ranks by Reciprocal Rank Fusion over up to three legs.
+// fusedHybridSearch ranks by Reciprocal Rank Fusion over up to four legs:
+// BM25, substring, entity-name vectors and observation-prose vectors.
 //
 // Returns errNoFTSIndex when the database carries no full-text index, which is
 // the caller's cue to fall back rather than an error to report.
@@ -629,33 +708,76 @@ func (s *Store) fusedHybridSearch(projectID, query string, queryEmbedding []floa
 	}
 
 	if len(queryEmbedding) > 0 {
-		vectorIDs, err := s.vectorOrder(projectID, queryEmbedding, config.Limit, config.Filter, entities)
+		// Two legs, not one. Entity-name vectors and observation-prose vectors
+		// are separate populations whose cosine scales are not comparable, so
+		// each is ranked within itself and fused by rank. See projectIndex for
+		// the measurement that forced this, and fuseRRF's doc comment for why
+		// rank fusion is right ACROSS sources and wrong within one.
+		nameIDs, proseIDs, err := s.vectorOrders(projectID, queryEmbedding, config.Limit, config.Filter, entities)
 		if err != nil {
 			return nil, fmt.Errorf("vector search: %w", err)
 		}
-		legs = append(legs, rrfLeg{name: legVector, ids: vectorIDs, weight: config.vectorWeight()})
+		legs = append(legs,
+			rrfLeg{name: legVectorName, ids: nameIDs, weight: config.vectorWeight()},
+			rrfLeg{name: legVectorProse, ids: proseIDs, weight: config.vectorWeight()},
+		)
 	}
 
 	return s.fuseAndAttach(legs, entities, projectID, config.Limit)
 }
 
-// vectorOrder returns the semantic leg's entities in similarity order.
-func (s *Store) vectorOrder(projectID string, queryEmbedding []float32, limit int, filter SearchFilter, entities map[string]*Entity) ([]string, error) {
-	results, err := s.VectorSearchFiltered(projectID, queryEmbedding, limit, filter)
+// vectorOrders returns each vector population's entities in its own similarity
+// order: names first, prose second.
+//
+// It reads the index directly rather than going through VectorSearchFiltered,
+// for two reasons. The scores must not be merged — merging them is the defect
+// projectIndex documents — and VectorSearchFiltered attaches observations to
+// every candidate, which fuseAndAttach then re-fetches after truncation
+// anyway.
+//
+// Both lists register their entities in the shared map, because fuseRRF
+// resolves IDs through it and silently skips any ID it cannot resolve.
+func (s *Store) vectorOrders(
+	projectID string,
+	queryEmbedding []float32,
+	limit int,
+	filter SearchFilter,
+	entities map[string]*Entity,
+) (nameIDs, proseIDs []string, err error) {
+	// Widen the query vector exactly as the stored ones were widened; see
+	// fitEmbedding. VectorSearchFiltered does the same, and this path no
+	// longer goes through it.
+	fitted, err := fitEmbedding(queryEmbedding)
 	if err != nil {
-		return nil, err
+		return nil, nil, fmt.Errorf("query embedding: %w", err)
 	}
-	ids := make([]string, 0, len(results))
-	for _, r := range results {
-		if r.Entity == nil {
-			continue
-		}
-		if _, known := entities[r.Entity.ID]; !known {
-			entities[r.Entity.ID] = r.Entity
-		}
-		ids = append(ids, r.Entity.ID)
+	if limit <= 0 {
+		limit = 20
 	}
-	return ids, nil
+
+	idx, err := s.hnswIdx.get(projectID, func() (*projectIndex, error) {
+		return s.buildIndex(projectID)
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("build vector index: %w", err)
+	}
+
+	order := func(pop *vectorPopulation) []string {
+		candidates := idx.nearest(pop, fitted, limit, filter)
+		ids := make([]string, 0, len(candidates))
+		for _, c := range candidates {
+			if c.entity == nil {
+				continue
+			}
+			if _, known := entities[c.entity.ID]; !known {
+				entities[c.entity.ID] = c.entity
+			}
+			ids = append(ids, c.entity.ID)
+		}
+		return ids
+	}
+
+	return order(idx.entityVecs), order(idx.obsVecs), nil
 }
 
 // summedHybridSearch is the original ranking: CONTAINS hits at 1.0, cosine

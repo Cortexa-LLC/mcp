@@ -40,7 +40,10 @@ const (
 const (
 	legBM25     = "bm25"
 	legContains = "contains"
-	legVector   = "vector"
+	// Two vector legs, because entity-name vectors and observation-prose
+	// vectors are separate populations: see projectIndex.
+	legVectorName  = "vector-name"
+	legVectorProse = "vector-prose"
 )
 
 // errNoFTSIndex means this database carries no full-text index, which is a
