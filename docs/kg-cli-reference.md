@@ -112,9 +112,11 @@ deliberately: a query vector built with a different model than the stored
 vectors is noise, and it would be ranked and displayed exactly like signal.
 
 Both entity vectors and observation vectors are searched. That distinction
-matters more than it sounds: an entity vector is the embedding of its *name*,
-so prose — a markdown section's body, a PDF's text, a recorded review finding —
-is reachable only through observation vectors.
+matters more than it sounds: an entity vector is built from its *name* only —
+the type and name, plus that name split into words, so `parseHTTPConfig` also
+embeds as `parse http config` — so prose — a markdown section's body, a PDF's
+text, a recorded review finding — is reachable only through observation
+vectors.
 
 ```bash
 kg search "auth middleware"
@@ -202,7 +204,8 @@ kg stats --personal            # size of the personal store
 ### `kg meta`
 
 Show the provenance stamp `kg index` records into the database: which repo and
-commit it was built from, when, and a staleness check against the local HEAD.
+commit it was built from, when, what the vectors were built with, and a
+staleness check against the local HEAD.
 
 ```bash
 kg meta
@@ -210,19 +213,27 @@ kg meta --scope platform     # stamp for one scope's database
 ```
 
 ```
-Project:     my-repo
-Database:    /path/to/my-repo/.ai/knowledge.db
-Repo:        git@github.com:org/my-repo.git
-Commit:      3f2a91c04b7d8e6f15c2a90d4e7b6a3c8d1f0e25
-Indexed at:  2026-08-20 09:14:03 PDT
-Embed model: (not set)
-kg version:  dev
-Staleness:   local HEAD is 2 commit(s) ahead of the indexed commit
+Project:            my-repo
+Database:           /path/to/my-repo/.ai/knowledge.db
+Repo:               git@github.com:org/my-repo.git
+Commit:             3f2a91c04b7d8e6f15c2a90d4e7b6a3c8d1f0e25
+Indexed at:         2026-08-20 09:14:03 PDT
+Embed model:        (not set)
+Embed text recipe:  2
+kg version:         dev
+Staleness:          local HEAD is 2 commit(s) ahead of the indexed commit
 ```
 
 `(dirty)` after the commit means the working tree had uncommitted changes at
 index time. Databases indexed before this stamp existed print a hint to re-run
 `kg index`.
+
+`Embed text recipe` is the recipe the stored *entity* vectors were built from —
+see `kg embed` below. `(unknown)` means the graph predates the stamp, which is
+not the same as recipe 1: what those vectors were built from genuinely was not
+recorded. `kg embed` resolves it to `1` the first time it runs over such a
+graph, since a graph holding entity vectors with no stamp can only be holding
+pre-stamp ones.
 
 ---
 
@@ -857,6 +868,22 @@ similarity between them is noise that would be ranked and displayed exactly
 like signal. `kg embed` refuses to add vectors from a different model than the
 ones already stored, and records the model that produced them (visible in
 `kg meta`). Use `--reset` to clear and re-embed with a different model.
+
+**One text recipe per graph — a warning, not a refusal.** An entity vector is
+built from the entity's type and name plus that name split into words; that
+recipe is versioned and recorded alongside the model (`Embed text recipe` in
+`kg meta`). Two recipes' vectors share one coordinate space — the model has not
+changed — so every similarity between them is real, just unevenly informative:
+an entity embedded under an older recipe carries less of its meaning in its
+vector and loses to a newer one for reasons unrelated to relevance. So a
+mismatch logs a warning naming both recipes and pointing at `kg embed --reset`,
+rather than refusing the way a model mismatch does; refusing would stop
+`kg embed` on every existing graph the moment the recipe is bumped.
+
+Only `--reset` clears a mismatch. An ordinary run embeds just the rows that
+lack a vector, so it rebuilds none of the old ones and leaves the recorded
+recipe describing them alone — the warning keeps arriving until the vectors it
+describes are actually gone.
 
 ---
 

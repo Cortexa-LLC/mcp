@@ -23,6 +23,15 @@ everything below it is unreleased.
     promote a candidate some leg produced: with the legs fetching at page depth, a
     5-entity fixture produced 2 candidates for a pool of 5 and the answer was never
     among them.
+  - Because the pool is sized independently of the page, a page can be longer than the
+    pool, and the rows past it were never scored by the model. Those rows are
+    **rewritten onto the head's scale** rather than left carrying their fused value, so
+    one page never mixes cross-encoder logits with RRF sums: a logit is routinely
+    negative for a weak match while an RRF sum is always positive, so a tail row could
+    otherwise show a *higher* `Score` than head rows ranked above it, and anything
+    re-sorting the page by `Score` would invert it. `Score` is public and
+    JSON-serialized, so treat it as an ordering within one response, never as a stable
+    cross-request relevance measure. `MatchType` still says which rows a model read.
   - Observations are attached **before** reranking, because the prose is what a
     cross-encoder reads; judging bare entity names is the one thing it adds nothing to.
   - A reranker that fails or is misconfigured **does not fail the search** — the fused
@@ -137,6 +146,34 @@ everything below it is unreleased.
   similarity between them is noise ranked identically to signal.
 - **`kg embed --reset`** clears existing vectors so a different model can embed the
   graph from scratch, which is the way out of that refusal.
+- **An entity vector is built from more than its bare name.** It was the embedding of
+  `"<type>: <name>"` and nothing else — in this graph, 2,141 of 2,433 entity vectors
+  were built from a text like `function: parseConfig`. Two things went wrong with
+  that: the text is short enough to sit in the compressed region of the embedding
+  space where cosine similarity against any short query runs high regardless of
+  meaning, and its one content-bearing token is an identifier the tokenizer shreds
+  into fragments no natural-language query produces. The identity line still comes
+  first, and the identifier is now appended as lowercase words — `parseHTTPConfig`
+  also embeds as `parse http config`, `src/kglib/search.go` as `src kglib search go`.
+  Observation prose is deliberately **not** included: adding an observation does not
+  touch the entity's vector and only entities with a NULL embedding are ever
+  re-embedded, so an entity that gained observations after being embedded would keep
+  a vector built from stale text indefinitely, with nothing able to detect it.
+- **The entity-embed-text recipe is versioned and recorded** (`Embed text recipe` in
+  `kg meta`, `KGMeta.EmbedTextVersion`), so a graph half-built under each recipe is
+  reportable instead of invisible. A mismatch **warns and points at
+  `kg embed --reset`** rather than refusing, unlike a model mismatch: two models'
+  vectors share no coordinate space, so similarity between them is noise and refusing
+  is the only honest answer, while two recipes' vectors share one space and every
+  similarity is real, just unevenly informative. Refusing would break `kg embed` on
+  every existing graph the moment the recipe is bumped. The recipe is advanced only by
+  a run that rebuilt every entity vector — a fresh graph or `--reset` — because an
+  ordinary run embeds only the rows that lack a vector; stamping the current recipe
+  there would be a false all-clear that silenced the warning permanently with the
+  whole old corpus still on the old recipe. A graph that holds entity vectors with no
+  recorded recipe is resolved to recipe `1`, which is an inference but not a guess:
+  the stamp is written before the first vector of a run, so "vectors but no stamp"
+  cannot be a state a recipe-aware build left behind.
 - **A model's width is checked before any text is sent**, so a mismatch is one clear
   message naming the model instead of a Kuzu cast error thousands of rows into a
   backfill.

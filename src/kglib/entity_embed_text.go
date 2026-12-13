@@ -20,6 +20,16 @@ import (
 // checkEmbedTextVersion for why a mismatch warns rather than refusing.
 const embedTextVersion = "2"
 
+// embedTextVersionLegacy is the recipe that produced every entity vector
+// written before the stamp existed.
+//
+// It is an inference, but not a guess: this build records the stamp before the
+// first vector of a run reaches the graph, so "entity vectors present, recipe
+// stamp empty" is a state no build carrying this constant can leave behind. It
+// can only mean vectors older than the stamp, and the only recipe older than
+// the stamp is version 1.
+const embedTextVersionLegacy = "1"
+
 // entityEmbedMaxBytes bounds one entity's embed text. Entity names are short
 // by nature, so this is a backstop against a pathological one (a generated
 // symbol, a markdown heading used as a name) rather than a routine cut; ~2000

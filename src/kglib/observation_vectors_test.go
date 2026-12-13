@@ -34,7 +34,8 @@ func unitVec(theta float64) []float32 {
 // TestVectorSearch_ReachesObservationVectors is the regression test for
 // semantic search being unable to see prose.
 //
-// Entity vectors are embeddings of "<type>: <name>" (BatchEmbed), so an index
+// Entity vectors are embeddings of entityEmbedText (BatchEmbed) — the entity's
+// type and name, plus that name split into words, and no prose — so an index
 // built from those alone can only match a query against a symbol name. Every
 // piece of prose in the graph — PDF text, markdown section bodies, review
 // findings — lives in observations, whose vectors were written by

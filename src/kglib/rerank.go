@@ -100,9 +100,9 @@ func (c SearchConfig) rerankPool(limit int) int {
 
 // rerankDocument is the text a reranker is asked to judge for one result.
 //
-// The entity's name alone is what the embedding of "<type>: <name>" already
-// captures, and judging a name against a query is precisely what a
-// cross-encoder adds nothing to. The observations are the point: they hold the
+// The entity's name alone is what its own vector already captures — that is
+// all entityEmbedText builds from — and judging a name against a query is
+// precisely what a cross-encoder adds nothing to. The observations are the point: they hold the
 // prose, and reading them is the whole reason to pay for a forward pass. They
 // are attached before this runs for that reason.
 //

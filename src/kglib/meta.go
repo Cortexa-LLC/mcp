@@ -22,6 +22,13 @@ type KGMeta struct {
 	// vectors were built from. Empty means the graph predates the stamp,
 	// which is not the same as "version 1" — it is "unknown", and the read
 	// paths must not guess.
+	//
+	// The embed path is the one place that may resolve "unknown", because it
+	// alone also knows whether the graph holds any entity vector at all: a
+	// stamp-less graph WITH entity vectors can only have been written before
+	// the stamp existed, so recipeToRecord backfills the legacy recipe there.
+	// Nothing that merely reads this field has that second fact, so for a
+	// reader empty still means unknown.
 	EmbedTextVersion string
 }
 
