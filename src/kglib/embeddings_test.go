@@ -324,3 +324,78 @@ func TestBatchEmbedStampsTheModelBeforeAPartialRunCanLeaveVectorsUnstamped(t *te
 		}
 	}
 }
+
+// The mixing guard compares what two different hands spelled.
+//
+// `kg config set-embed-model ollama:qwen3-embedding:0.6b` is the string the
+// user chose; "qwen3-embedding:0.6b" is what the embedder calls itself once
+// ProviderFor has taken the prefix off, and the stamp usually holds the latter
+// because BatchEmbed writes embedder.Model(). The stamp can also be seeded
+// straight from KNOWLEDGE_EMBED_MODEL by an index run on a graph with no model
+// recorded — which is the ordinary state of a graph whose vectors predate this
+// check — and then it holds the prefixed spelling instead.
+//
+// Compared as strings, those two spellings disagree, and the guard refuses a
+// graph embedded with the very model about to run: same provider, same model,
+// one coordinate space. The refusal tells the user to `kg embed --reset`,
+// which would discard vectors that were never at risk. A guard that refuses
+// the safe case is a guard that gets switched off.
+func TestCheckEmbedModelAcceptsTheSameModelSpelledWithAPrefix(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+
+	const projectID = "prefix-spelling"
+	for i := 0; i < 2; i++ {
+		if _, err := store.CreateEntity(fmt.Sprintf("entity-%d.go", i), "file", projectID); err != nil {
+			t.Fatalf("CreateEntity %d: %v", i, err)
+		}
+	}
+	// One batch, so this embedder succeeds and leaves real vectors behind.
+	embedder := &failAfterFirstBatch{name: "qwen3-embedding:0.6b", dim: embeddingDim}
+	if err := store.BatchEmbed(context.Background(), projectID, embedder); err != nil {
+		t.Fatalf("BatchEmbed: %v", err)
+	}
+	hasVectors, err := store.HasEmbeddings(projectID)
+	if err != nil {
+		t.Fatalf("HasEmbeddings: %v", err)
+	}
+	if !hasVectors {
+		t.Fatal("no vectors were written, so checkEmbedModel's refusal path is " +
+			"unreachable and this test proves nothing")
+	}
+
+	// As an index run would have seeded it from the environment.
+	if err := store.SetMeta(KGMeta{
+		ProjectID:  projectID,
+		EmbedModel: "ollama:qwen3-embedding:0.6b",
+	}); err != nil {
+		t.Fatalf("SetMeta: %v", err)
+	}
+
+	for _, model := range []string{"qwen3-embedding:0.6b", "ollama:qwen3-embedding:0.6b"} {
+		if err := store.checkEmbedModel(projectID, model); err != nil {
+			t.Errorf("checkEmbedModel(%q) against a stamp of %q = %v, want accepted. "+
+				"The prefix is how the provider is named, not a different model, so both "+
+				"spellings resolve to the same Ollama model and the same coordinate "+
+				"space -- refusing here sends the user to `kg embed --reset` to discard "+
+				"vectors that are perfectly good",
+				model, "ollama:qwen3-embedding:0.6b", err)
+		}
+	}
+
+	// A real change of provider must still be refused, in the recorded and
+	// requested spellings rather than the trimmed ones.
+	if err := store.SetMeta(KGMeta{ProjectID: projectID, EmbedModel: "ollama:bge-m3"}); err != nil {
+		t.Fatalf("SetMeta: %v", err)
+	}
+	err = store.checkEmbedModel(projectID, "text-embedding-3-small")
+	if err == nil {
+		t.Fatal("a graph embedded with ollama:bge-m3 accepted text-embedding-3-small; " +
+			"normalizing the comparison must not stop it refusing a genuine switch")
+	}
+	for _, want := range []string{"ollama:bge-m3", "text-embedding-3-small"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal %q should name %q as the user knows it", err, want)
+		}
+	}
+}

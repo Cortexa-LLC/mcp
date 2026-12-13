@@ -120,11 +120,14 @@ func resolveEmbedModel(store embedModelSource, projectID string) string {
 	return model
 }
 
-// newEmbedderForModel builds an embedder for an explicit model name, falling
-// back to kglib's default when it is empty. Kept apart from
-// NewEmbedderFromEnv, which reads the model from the environment, because the
-// model a database was built with is not necessarily the one the environment
-// names — and for a query vector only the former is usable.
+// newEmbedderForModel builds an embedder for an explicit model name. An empty
+// name never reaches it: SearchEmbedding resolves the model first and returns
+// when nothing resolved, because there is no default to fall back to — kglib
+// refuses an empty model rather than choosing a provider.
+//
+// Still its own seam rather than resolution and construction in one, because
+// the model a database was built with is not necessarily the one the
+// environment names — and for a query vector only the former is usable.
 //
 // A var, not a func, so tests can substitute a provider. Every property worth
 // asserting here — that an unembedded graph is never embedded against, that

@@ -157,9 +157,26 @@ func noEmbedModelMessage(aiDir string) string {
 // A pure function rather than a Printf in the command, so the wording is under
 // test: the case that matters is a switch away from a local model, and a test
 // asserting only "the command succeeded" would pass if this said nothing at all.
+//
+// The comparison is on resolved identity, not on the two strings, because the
+// two sides are not spelled by the same hand. The stamp records the embedder's
+// own model name, which ProviderFor has already stripped of its prefix, while
+// the resolved side is whatever the user configured — so a graph embedded by
+// `kg config set-embed-model ollama:qwen3-embedding:0.6b` stores
+// "qwen3-embedding:0.6b" and compares unequal to the very setting that built
+// it. A warning whose whole value is that it fires only on a real provider
+// change cannot afford to cry wolf over a prefix: once it announces a switch
+// that is not happening, it stops being read on the day one is. Both names are
+// still DISPLAYED as written, since "ollama:bge-m3 -> text-embedding-3-small"
+// says more about what is changing than the trimmed pair does.
 func EmbedModelSwitchNotice(stored, resolved string) string {
 	stored, resolved = strings.TrimSpace(stored), strings.TrimSpace(resolved)
-	if stored == "" || resolved == "" || stored == resolved {
+	if stored == "" || resolved == "" {
+		return ""
+	}
+	storedProvider, storedName := kglib.ProviderFor(stored)
+	resolvedProvider, resolvedName := kglib.ProviderFor(resolved)
+	if storedProvider == resolvedProvider && storedName == resolvedName {
 		return ""
 	}
 	return fmt.Sprintf(
@@ -314,16 +331,28 @@ func EmbedModelReport(configured, env, suggested string) string {
 	configured, env = strings.TrimSpace(configured), strings.TrimSpace(env)
 
 	var b strings.Builder
-	if configured == "" {
+	switch {
+	case configured != "" && env != "":
+		b.WriteString(fmt.Sprintf("Embedding model: %s\n", configured))
+		b.WriteString(fmt.Sprintf("Overridden in this shell by %s: %s\n", "$"+embedModelEnv, env))
+	case env != "":
+		// Nothing is configured, so there is nothing for the variable to
+		// override — it is supplying the model outright. Printing "none
+		// configured" above "overridden" contradicted itself, and left the one
+		// thing worth saying about this state unsaid: the model is the shell's,
+		// not the user's, and goes away with it.
+		b.WriteString(fmt.Sprintf("Set in this shell by %s: %s\n", "$"+embedModelEnv, env))
+		b.WriteString("Nothing is configured persistently, so this model lasts only as long as\n" +
+			"this shell (make it the standing choice with 'kg config set-embed-model <model>')\n")
+	case configured != "":
+		b.WriteString(fmt.Sprintf("Embedding model: %s\n", configured))
+	default:
 		b.WriteString("Embedding model: none configured " +
 			"(set one with 'kg config set-embed-model <model>')\n")
-	} else {
-		b.WriteString(fmt.Sprintf("Embedding model: %s\n", configured))
 	}
 
 	effective, from := configured, "configured"
 	if env != "" {
-		b.WriteString(fmt.Sprintf("Overridden in this shell by %s: %s\n", "$"+embedModelEnv, env))
 		effective, from = env, "$"+embedModelEnv
 	}
 	if effective != "" {

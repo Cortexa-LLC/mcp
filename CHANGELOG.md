@@ -302,6 +302,40 @@ everything below it is unreleased.
   same inference into a false alarm on a current graph. Recording only what was observed
   and deriving the rest where it is read is the trade taken deliberately; run `kg meta`
   after upgrading.
+- **`kg index` no longer erases the record of which model a graph's vectors were built
+  with.** The sibling of the recipe bug below, in the same full-row replace, and a worse
+  one: `KGMeta.EmbedModel` is what the mixing guard reasons from, and it reads an empty
+  stamp as "nothing to contradict" without even asking whether the graph holds vectors.
+  So an ordinary `kg index` with `KNOWLEDGE_EMBED_MODEL` unset — the expected steady
+  state now that the model is configured persistently — blanked the stamp, and the next
+  `kg embed` wrote a second model's vectors in beside the first with no warning and no
+  refusal. That is the exact failure this release exists to close, reached through the
+  index path instead of the embed one. An index run now keeps whatever model is
+  recorded, whatever the environment says: it neither builds nor inspects vectors, so it
+  cannot have learned otherwise, and rewriting the stamp to the model the shell happens
+  to name would only destroy the evidence the guard runs on while leaving the two to
+  agree. The environment still seeds the stamp for a graph with no model recorded at
+  all, which is the one case with nothing to protect.
+- **`kg embed --reset` no longer announces a model switch that is not happening.** The
+  stamp holds the embedder's own model name, with the provider prefix already stripped,
+  while the resolved side holds the string the user configured — so a graph embedded
+  under `kg config set-embed-model ollama:qwen3-embedding:0.6b` reported
+  `Switching embedding model: qwen3-embedding:0.6b -> ollama:qwen3-embedding:0.6b`, with
+  its warning that the existing vectors would be discarded, over a pure difference in
+  spelling. Both sides are now compared as a resolved provider and model name, and still
+  displayed as written. A warning worth anything here is one that fires only on a real
+  switch.
+- **The mixing guard no longer refuses a graph over that same spelling difference.** The
+  two sides of `checkEmbedModel` are normally both trimmed, but a legacy graph — vectors
+  and no stamp, the state the check was written for — gets its stamp seeded from
+  `KNOWLEDGE_EMBED_MODEL` verbatim by the next `kg index`. A prefixed spelling there made
+  the following `kg embed` refuse with "this graph was embedded with X and you are using
+  Y" naming the same Ollama model twice, and recommend a `kg embed --reset` that would
+  have discarded good vectors.
+- **`kg config show-embed-model` no longer reports an override of nothing.** With a model
+  in `$KNOWLEDGE_EMBED_MODEL` and none configured, the report printed "Overridden in this
+  shell by ..." directly under "none configured". It now says the shell *supplied* the
+  model, and that nothing persists beyond it.
 - **`kg index` no longer erases the embed-text recipe stamp.** `SetMeta` replaces the
   whole provenance row, and the index run rebuilt it from scratch — so a field only the
   embed path owns was dropped on every index. Nothing re-derives it: an embed run

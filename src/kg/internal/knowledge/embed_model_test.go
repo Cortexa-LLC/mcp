@@ -200,7 +200,16 @@ func TestEmbedModelSwitchNotice(t *testing.T) {
 	}{
 		{"a switch is announced", "qwen3-embedding:0.6b", "text-embedding-3-small", true},
 		{"hosted to local is announced too", "text-embedding-3-small", "ollama:bge-m3", true},
+		{"a local switch is announced", "ollama:a", "ollama:b", true},
 		{"no switch is silent", "qwen3-embedding:0.6b", "qwen3-embedding:0.6b", false},
+		// The stamp holds the embedder's own trimmed model name; the resolved
+		// side holds the string the user configured. Same provider, same model,
+		// same coordinate space -- nothing is switching, and announcing one
+		// here teaches the reader to ignore the notice that matters.
+		{"a prefix on the resolved side is not a switch",
+			"qwen3-embedding:0.6b", "ollama:qwen3-embedding:0.6b", false},
+		{"nor on the stored side",
+			"ollama:qwen3-embedding:0.6b", "qwen3-embedding:0.6b", false},
 		{"an unembedded graph is silent", "", "text-embedding-3-small", false},
 		{"an unresolved model is silent", "qwen3-embedding:0.6b", "", false},
 	}
@@ -345,6 +354,27 @@ func TestEmbedModelReport(t *testing.T) {
 		// claiming either provider would be wrong.
 		if strings.Contains(report, "HOSTED") || strings.Contains(report, "LOCAL") {
 			t.Errorf("report discloses a provider it has not got:\n%s", report)
+		}
+	})
+
+	t.Run("an environment model with nothing configured is not an override", func(t *testing.T) {
+		report := EmbedModelReport("", "text-embedding-3-small", "")
+
+		// Nothing was configured, so there is nothing to override -- the
+		// variable is supplying the model outright, and the old wording put
+		// "Overridden in this shell" directly under "none configured".
+		if strings.Contains(report, "Overridden") {
+			t.Errorf("report claims an override with nothing configured:\n%s", report)
+		}
+		if !strings.Contains(report, "Set in this shell by $KNOWLEDGE_EMBED_MODEL") {
+			t.Errorf("report does not say the shell supplied the model:\n%s", report)
+		}
+		// And it must still say that nothing persists, with the way to fix it.
+		if !strings.Contains(report, "kg config set-embed-model") {
+			t.Errorf("report does not say how to make the choice persistent:\n%s", report)
+		}
+		if !strings.Contains(report, "Effective model: text-embedding-3-small (from $KNOWLEDGE_EMBED_MODEL)") {
+			t.Errorf("report does not name the effective model and its source:\n%s", report)
 		}
 	})
 
