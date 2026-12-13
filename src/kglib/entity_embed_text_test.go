@@ -185,6 +185,22 @@ func TestRecordEmbedStampRecordsTheRecipeWhenTheModelIsUnchanged(t *testing.T) {
 	if meta.EmbedTextVersion != "3" {
 		t.Errorf("EmbedTextVersion = %q, want %q", meta.EmbedTextVersion, "3")
 	}
+
+	// An empty recipe means the caller has nothing to assert about the graph —
+	// not that the graph's recipe is unknown. Erasing the recorded recipe here
+	// would leave a mismatch that no longer names what the vectors were built
+	// from, which is a mismatch nobody can diagnose or report.
+	if err := store.recordEmbedStamp(pid, "m1", ""); err != nil {
+		t.Fatalf("recordEmbedStamp with no recipe: %v", err)
+	}
+	meta, err = store.GetMeta(pid)
+	if err != nil {
+		t.Fatalf("GetMeta: %v", err)
+	}
+	if meta.EmbedTextVersion != "3" {
+		t.Errorf("EmbedTextVersion = %q; an empty recipe erased the stamp, leaving an "+
+			"un-diagnosable mismatch", meta.EmbedTextVersion)
+	}
 }
 
 // A graph written before the recipe column existed must still read.
@@ -315,13 +331,144 @@ func TestRecipeMismatchWarnsRatherThanRefusing(t *testing.T) {
 			got)
 	}
 
-	// And the run restamps, so the state stops being reported once it is true.
+	// And the run must NOT restamp. BatchEmbed only fills rows whose embedding
+	// is NULL, so it rebuilt none of the vectors the recorded recipe describes;
+	// claiming the current recipe here is a false all-clear that makes the next
+	// checkEmbedTextVersion see a matching stamp and skip the warning — for
+	// good, since nothing short of --reset re-triggers it.
+	meta, err = store.GetMeta(pid)
+	if err != nil {
+		t.Fatalf("GetMeta after: %v", err)
+	}
+	if meta.EmbedTextVersion != "0-older-than-anything" {
+		t.Errorf("EmbedTextVersion = %q after an incremental run, want %q left alone: the "+
+			"run added vectors beside the old ones and rebuilt none of them, so stamping "+
+			"%q would silence the warning permanently with the old corpus still in place",
+			meta.EmbedTextVersion, "0-older-than-anything", embedTextVersion)
+	}
+}
+
+// The full-rebuild path is the one that may claim the current recipe — and the
+// only thing that resolves a mismatch.
+//
+// Without this, "never stamp anything" would satisfy every other test here
+// while leaving `kg embed --reset` unable to clear the warning it tells the
+// user to run.
+func TestFullRebuildStampsTheCurrentRecipe(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+	const pid = "proj-full-rebuild"
+
+	if _, err := store.CreateEntity("alreadyEmbedded", "function", pid); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	emb := &capturingEmbedder{dim: embeddingDim, model: "m1"}
+	if err := store.BatchEmbed(context.Background(), pid, emb); err != nil {
+		t.Fatalf("first BatchEmbed: %v", err)
+	}
+	meta, err := store.GetMeta(pid)
+	if err != nil {
+		t.Fatalf("GetMeta: %v", err)
+	}
+	meta.EmbedTextVersion = "0-older-than-anything"
+	if err := store.SetMeta(*meta); err != nil {
+		t.Fatalf("SetMeta: %v", err)
+	}
+
+	// What `kg embed --reset` does: clear every vector, then embed.
+	if err := store.ClearEmbeddings(pid); err != nil {
+		t.Fatalf("ClearEmbeddings: %v", err)
+	}
+	if err := store.BatchEmbed(context.Background(), pid, emb); err != nil {
+		t.Fatalf("BatchEmbed after reset: %v", err)
+	}
+
 	meta, err = store.GetMeta(pid)
 	if err != nil {
 		t.Fatalf("GetMeta after: %v", err)
 	}
 	if meta.EmbedTextVersion != embedTextVersion {
-		t.Errorf("EmbedTextVersion = %q after embedding, want %q",
+		t.Errorf("EmbedTextVersion = %q after a full rebuild, want %q: every vector in the "+
+			"graph was written by this run, so the current recipe describes all of them "+
+			"and --reset must clear the mismatch it is advertised to clear",
 			meta.EmbedTextVersion, embedTextVersion)
+	}
+}
+
+// A stamp-less graph that already has entity vectors gets the legacy recipe
+// backfilled, and the warning then arrives.
+//
+// This is the common upgrade state: vectors written before the stamp existed,
+// so the field is empty while the vectors are demonstrably recipe 1. Leaving it
+// empty is silent forever — checkEmbedTextVersion reads empty as "unknown" and
+// says nothing, and no ordinary run would ever fill it.
+func TestIncrementalEmbedBackfillsTheLegacyRecipe(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+	const pid = "proj-legacy-backfill"
+
+	if _, err := store.CreateEntity("alreadyEmbedded", "function", pid); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	emb := &capturingEmbedder{dim: embeddingDim, model: "m1"}
+	if err := store.BatchEmbed(context.Background(), pid, emb); err != nil {
+		t.Fatalf("first BatchEmbed: %v", err)
+	}
+
+	// Vectors present, recipe unknown: a graph embedded before the stamp.
+	meta, err := store.GetMeta(pid)
+	if err != nil {
+		t.Fatalf("GetMeta: %v", err)
+	}
+	meta.EmbedTextVersion = ""
+	if err := store.SetMeta(*meta); err != nil {
+		t.Fatalf("SetMeta: %v", err)
+	}
+	if has, err := store.hasEntityEmbeddings(pid); err != nil || !has {
+		t.Fatalf("fixture invalid: hasEntityEmbeddings = %v, %v; the backfill is gated on "+
+			"entity vectors existing, so without them this test would pass for the wrong "+
+			"reason", has, err)
+	}
+
+	// A new entity, so the run is incremental rather than a no-op.
+	if _, err := store.CreateEntity("newlyAdded", "function", pid); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	if err := store.BatchEmbed(context.Background(), pid, emb); err != nil {
+		t.Fatalf("second BatchEmbed: %v", err)
+	}
+
+	meta, err = store.GetMeta(pid)
+	if err != nil {
+		t.Fatalf("GetMeta after: %v", err)
+	}
+	if meta.EmbedTextVersion != embedTextVersionLegacy {
+		t.Errorf("EmbedTextVersion = %q, want %q: entity vectors with no stamp can only "+
+			"predate the stamp, and this build writes the stamp before its first vector, "+
+			"so that state is knowable rather than guessed",
+			meta.EmbedTextVersion, embedTextVersionLegacy)
+	}
+
+	// The backfill is only worth having if it makes the state reportable, so
+	// assert the report. A third entity, so the next run has work to do.
+	if _, err := store.CreateEntity("thirdEntity", "function", pid); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	var logged strings.Builder
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logged)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
+	}()
+	if err := store.BatchEmbed(context.Background(), pid, emb); err != nil {
+		t.Fatalf("third BatchEmbed: %v", err)
+	}
+	if got := logged.String(); !strings.Contains(got, embedTextVersionLegacy) ||
+		!strings.Contains(got, "--reset") {
+		t.Errorf("the run after the backfill logged %q; it must name recipe %q and the "+
+			"command that rebuilds the vectors, or the backfill changed a field nobody "+
+			"ever reports", got, embedTextVersionLegacy)
 	}
 }

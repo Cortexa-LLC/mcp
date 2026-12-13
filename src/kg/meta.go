@@ -15,8 +15,9 @@ var metaCmd = &cobra.Command{
 	Use:   "meta",
 	Short: "Show the provenance stamp of an indexed database",
 	Long: `Show the provenance stamp recorded by kg index: which repository and
-commit the database was built from, when, and with which embedding model
-configured — plus a staleness check against the local HEAD.
+commit the database was built from, when, with which embedding model
+configured, and which entity-embed-text recipe the stored entity vectors were
+built from — plus a staleness check against the local HEAD.
 
 By default, shows the default scope. Use --scope to specify a different scope.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -83,22 +84,34 @@ By default, shows the default scope. Use --scope to specify a different scope.`,
 		if embedModel == "" {
 			embedModel = "(not set)"
 		}
+		// Printed because the recipe is the one piece of embedding provenance
+		// that otherwise has no read surface at all: it is recorded so the
+		// state is reportable, and until now the only place it surfaced was a
+		// log line during an embed run — which a graph in the steady state
+		// never produces. An empty stamp is "unknown", not "version 1"; what
+		// the vectors were built from genuinely is not recorded on a graph
+		// written before the stamp existed.
+		embedRecipe := meta.EmbedTextVersion
+		if embedRecipe == "" {
+			embedRecipe = "(unknown)"
+		}
 
-		fmt.Printf("Project:     %s\n", meta.ProjectID)
-		fmt.Printf("Database:    %s\n", dbPath)
-		fmt.Printf("Repo:        %s\n", repo)
-		fmt.Printf("Commit:      %s\n", commit)
-		fmt.Printf("Indexed at:  %s\n", meta.IndexedAt.Local().Format("2006-01-02 15:04:05 MST"))
-		fmt.Printf("Embed model: %s\n", embedModel)
-		fmt.Printf("kg version:  %s\n", meta.KGVersion)
+		fmt.Printf("Project:            %s\n", meta.ProjectID)
+		fmt.Printf("Database:           %s\n", dbPath)
+		fmt.Printf("Repo:               %s\n", repo)
+		fmt.Printf("Commit:             %s\n", commit)
+		fmt.Printf("Indexed at:         %s\n", meta.IndexedAt.Local().Format("2006-01-02 15:04:05 MST"))
+		fmt.Printf("Embed model:        %s\n", embedModel)
+		fmt.Printf("Embed text recipe:  %s\n", embedRecipe)
+		fmt.Printf("kg version:         %s\n", meta.KGVersion)
 
 		if meta.Commit != "" {
 			if n, err := knowledge.GitAheadCount(root, meta.Commit); err != nil {
-				fmt.Println("Staleness:   indexed commit not found in local history")
+				fmt.Println("Staleness:          indexed commit not found in local history")
 			} else if n == 0 {
-				fmt.Println("Staleness:   up to date with local HEAD")
+				fmt.Println("Staleness:          up to date with local HEAD")
 			} else {
-				fmt.Printf("Staleness:   local HEAD is %d commit(s) ahead of the indexed commit\n", n)
+				fmt.Printf("Staleness:          local HEAD is %d commit(s) ahead of the indexed commit\n", n)
 			}
 		}
 

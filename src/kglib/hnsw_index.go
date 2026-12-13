@@ -51,18 +51,28 @@ func (p *vectorPopulation) add(nodes []hnsw.Node[string]) {
 // VectorSearch does.
 //
 // They live in TWO graphs rather than one, and that separation is load-bearing.
-// An entity vector is the embedding of "<type>: <name>" — two to five tokens.
-// An observation vector is the embedding of a markdown section, a PDF page or a
-// hand-written note — hundreds. Cosine similarity against a short query is not
-// comparable between those populations: a short text sits in a compressed,
-// low-information region of the space and scores HIGHER against a short query
-// than a long passage that actually answers it. Measured on this repository's
-// own graph with qwen3-embedding:0.6b, for the query "wiping hand-written
-// knowledge":
+// An entity vector is the embedding of entityEmbedText — an identity line plus
+// the name's identifier split into words, so a handful of tokens and tens at
+// the outside. An observation vector is the embedding of a markdown section, a
+// PDF page or a hand-written note — hundreds. Cosine similarity against a short
+// query is not comparable between those populations: a short text sits in a
+// compressed, low-information region of the space and scores HIGHER against a
+// short query than a long passage that actually answers it. Measured on this
+// repository's own graph with qwen3-embedding:0.6b, for the query "wiping
+// hand-written knowledge":
 //
 //	0.5556  the Durability section's prose, which is the correct answer
 //	0.7195  the entity name "topic: The Personal Knowledge Store"
 //	0.6619  the entity name "topic: The Shared Knowledge Hub"
+//
+// Those three numbers were measured under entity-embed-text recipe 1, when an
+// entity vector was the embedding of "<type>: <name>" and nothing else. Recipe
+// 2 appends the split identifier words, which lengthens the text without
+// changing its kind — still a name, still orders of magnitude shorter than a
+// passage — so the gap between the populations narrows by some unmeasured
+// amount but does not close. Treat the figures as the recipe-1 evidence that
+// motivated the split, not as the current margin; re-measure before leaning on
+// the magnitudes for anything new.
 //
 // One graph ranked by raw cosine therefore puts three irrelevant names above
 // the passage that answers the query, and no similarity floor can separate
@@ -175,10 +185,11 @@ func (c *vectorIndexCache) get(projectID string, build func() (*projectIndex, er
 // or invalidation.
 //
 // Observation vectors are what make semantic search useful. An entity vector
-// is the embedding of "<type>: <name>" (see BatchEmbed), so a graph indexing
-// only those can match a query against a symbol name and nothing else; the
-// prose — a PDF's text, a markdown section's body, a hand-written review
-// finding — lives in observations. They were embedded and stored from the
+// is the embedding of entityEmbedText (see BatchEmbed) — the entity's type and
+// name, plus that name split into words — so a graph indexing only those can
+// match a query against a symbol name and nothing else; the prose — a PDF's
+// text, a markdown section's body, a hand-written review finding — lives in
+// observations. They were embedded and stored from the
 // start, and until this query existed nothing ever read them.
 //
 // Why they are kept apart rather than indexed together is on projectIndex.
