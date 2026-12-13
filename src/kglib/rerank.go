@@ -45,27 +45,40 @@ type Reranker interface {
 // a constant, and it is deliberately not tuned here against a corpus of one.
 const rerankPoolDefault = 5
 
-// rerankPoolMax caps the pool however large the limit is, because the cost is
-// one model forward pass per candidate and a caller asking for 200 results
-// should not silently buy 1000 of them.
+// rerankPoolMax caps how many candidates get a forward pass, however large the
+// limit is, because the cost is one model pass per candidate and a caller
+// asking for 200 results should not silently buy 1000 of them.
+//
+// It does NOT bound how many results come back. The page size is the caller's
+// limit; this is only the budget for scoring it. Conflating the two meant a
+// caller asking for 200 results with a reranker configured got 100.
 const rerankPoolMax = 100
 
 // fetchDepth is how deep each search leg should fetch.
 //
-// It is the rerank pool, not the page, and that distinction is the difference
-// between the feature working and the feature being inert. A reranker can only
-// promote a candidate it is given; the legs decide which candidates exist. With
-// the legs fetching at page depth, asking BM25 for 1 hit and then "reranking a
-// pool of 5" reranks the 1 hit that exists — measured while building this: a
-// 5-entity fixture produced 2 candidates for a pool of 5, and the answer was
-// never among them.
+// It is at least the rerank pool, not just the page, and that distinction is
+// the difference between the feature working and the feature being inert. A
+// reranker can only promote a candidate it is given; the legs decide which
+// candidates exist. With the legs fetching at page depth, asking BM25 for 1 hit
+// and then "reranking a pool of 5" reranks the 1 hit that exists — measured
+// while building this: a 5-entity fixture produced 2 candidates for a pool of
+// 5, and the answer was never among them.
 //
 // With no reranker this is the page, so nothing is over-fetched.
 func (c SearchConfig) fetchDepth(limit int) int {
 	if c.Reranker == nil {
 		return limit
 	}
-	return c.rerankPool(limit)
+	// The pool is the forward-pass budget, capped at rerankPoolMax. That cap
+	// is a cost bound, not a page size: fetching only the pool meant a caller
+	// asking for 200 results with a reranker configured got 100, silently.
+	// Fetch the deeper of the two — the page still needs filling whether or
+	// not every candidate in it can afford a model pass.
+	depth := c.rerankPool(limit)
+	if limit > depth {
+		depth = limit
+	}
+	return depth
 }
 
 // rerankPool is how many candidates to rerank for a given request.

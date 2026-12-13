@@ -234,6 +234,61 @@ func TestWordPieceEncodePairTruncatesTheDocumentNotTheQuery(t *testing.T) {
 	}
 }
 
+// A query that alone exceeds the window is itself truncated, and then there is
+// no room for a document at all.
+//
+// This is the edge the "document, never the query" rule cannot honour: the
+// layout is fixed-width and EncodePair has no error to return, so an enormous
+// query has to be cut. What must still hold is the shape — exactly maxLen
+// tokens, [CLS] opening, [SEP] closing, and the query cut to the budget rather
+// than overflowing it or crowding a partial document in.
+func TestWordPieceEncodePairTruncatesAnOversizedQuery(t *testing.T) {
+	wp := loadTestWordPiece(t, true,
+		"[PAD]", "[UNK]", "[CLS]", "[SEP]", "q", "d")
+
+	const maxLen = 8
+	const budget = maxLen - 3 // [CLS] q [SEP] d [SEP]
+	query := strings.TrimSpace(strings.Repeat("q ", 30))
+	doc := "d d d"
+
+	ids, mask, types := wp.EncodePair(query, doc, maxLen)
+
+	for name, got := range map[string][]int32{"ids": ids, "mask": mask, "types": types} {
+		if len(got) != maxLen {
+			t.Errorf("%s has length %d, want exactly maxLen %d", name, len(got), maxLen)
+		}
+	}
+	if ids[0] != wp.cls {
+		t.Errorf("ids[0] = %d, want [CLS] (%d)", ids[0], wp.cls)
+	}
+	// [CLS] + budget query tokens + [SEP] + [SEP] fills maxLen exactly, so the
+	// closing [SEP] is the last token and nothing is padded.
+	if ids[maxLen-1] != wp.sep {
+		t.Errorf("ids[%d] = %d, want the closing [SEP] (%d); ids = %v",
+			maxLen-1, ids[maxLen-1], wp.sep, ids)
+	}
+
+	qID, dID := wp.vocab["q"], wp.vocab["d"]
+	var queryTokens, docTokens int
+	for _, id := range ids {
+		switch id {
+		case qID:
+			queryTokens++
+		case dID:
+			docTokens++
+		}
+	}
+	if queryTokens != budget {
+		t.Errorf("%d query tokens survived, want the whole budget of %d; a query longer "+
+			"than the window must be cut to it, not overflow it or lose more than it must",
+			queryTokens, budget)
+	}
+	if docTokens != 0 {
+		t.Errorf("%d document tokens survived; a query that fills the window leaves no "+
+			"room for any of the document", docTokens)
+	}
+}
+
 // bertBaseUncasedFixture lays out a vocabulary with bert-base-uncased's real
 // special-token ids: [PAD]=0, [unused0]..[unused98]=1..99, [UNK]=100,
 // [CLS]=101, [SEP]=102, [MASK]=103 — the opening of that model's vocab.txt,

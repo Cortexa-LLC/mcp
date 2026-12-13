@@ -680,7 +680,6 @@ func cosineSimilarity32(a, b []float32) float64 {
 	return dot / (math.Sqrt(normA) * math.Sqrt(normB))
 }
 
-// HybridSearch combines keyword and vector search with configurable weights
 // HybridSearch combines the lexical and semantic legs.
 //
 // By default the lexical order comes from BM25 and the legs are combined by

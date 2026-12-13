@@ -194,9 +194,14 @@ func (wp *WordPiece) wordToIDs(word string) []int32 {
 //
 //	[CLS] query [SEP] document [SEP]
 //
-// The document is truncated, never the query. A truncated query changes what
-// is being asked; a truncated document loses some of the answer, which is the
-// lesser harm and the choice the reference implementations make.
+// The document is truncated in preference to the query. A truncated query
+// changes what is being asked; a truncated document loses some of the answer,
+// which is the lesser harm and the choice the reference implementations make.
+//
+// The query is truncated only when it alone exceeds the window — a query of
+// more than maxLen-3 tokens, which leaves no room for a document at all, so
+// nothing of the document survives either. There is no better answer available
+// here: the layout is fixed-width and this function has no error to return.
 //
 // Returns ids, mask and type ids of exactly maxLen, padded with [PAD].
 func (wp *WordPiece) EncodePair(query, document string, maxLen int) (ids, mask, types []int32) {

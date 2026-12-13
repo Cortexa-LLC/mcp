@@ -3,6 +3,7 @@ package kglib
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -285,6 +286,90 @@ func TestRerankRunsForASingleResult(t *testing.T) {
 	}
 	if !strings.Contains(got[0].MatchType, "rerank") {
 		t.Errorf("MatchType = %q, want it to record that a reranker ran", got[0].MatchType)
+	}
+}
+
+// The forward-pass budget must not cap the page.
+//
+// rerankPoolMax bounds how many candidates can afford a model pass. It is a
+// cost bound, and for a while it doubled as a page bound: a caller asking for
+// 150 results with a reranker configured got 100, silently, with more than 150
+// matching entities in the graph. Both halves have to hold at once —
+//
+//  1. the page is filled to the requested limit; and
+//  2. the reranker is still asked to score only rerankPool(limit) documents.
+//
+// Asserting (1) alone would pass for a fix that just reranks everything, which
+// is the cost bound removed rather than decoupled.
+func TestRerankPoolDoesNotCapThePage(t *testing.T) {
+	store := bm25Store(t)
+	if err := store.EnsureFTSIndexes(); err != nil {
+		t.Fatalf("EnsureFTSIndexes: %v", err)
+	}
+	const pid = "p"
+
+	// More matching entities than the page, and a page larger than the cap.
+	const entities = rerankPoolMax + 60 // 160
+	const limit = rerankPoolMax + 50    // 150
+	for i := 0; i < entities; i++ {
+		addTopic(t, store, fmt.Sprintf("marmalade %03d", i), "body text", pid)
+	}
+
+	stub := &stubReranker{prefer: "body"}
+	cfg := DefaultSearchConfig()
+	cfg.Limit = limit
+	cfg.Reranker = stub
+
+	got, err := store.HybridSearch(pid, "marmalade", nil, cfg)
+	if err != nil {
+		t.Fatalf("HybridSearch: %v", err)
+	}
+
+	if len(got) != limit {
+		t.Errorf("got %d results for a limit of %d; %d entities match. The rerank pool's "+
+			"cost cap (%d) must not bound the page — a caller asking for %d results and "+
+			"getting %d has no way to tell that happened",
+			len(got), limit, entities, rerankPoolMax, limit, len(got))
+	}
+
+	if len(stub.calls) != 1 {
+		t.Fatalf("the reranker ran %d times, want 1", len(stub.calls))
+	}
+	wantScored := cfg.rerankPool(limit)
+	if wantScored != rerankPoolMax {
+		t.Fatalf("fixture invalid: rerankPool(%d) = %d, want the cap %d so this test "+
+			"exercises a page wider than the pool", limit, wantScored, rerankPoolMax)
+	}
+	if n := len(stub.calls[0]); n != wantScored {
+		t.Errorf("the reranker was asked to score %d documents, want exactly the pool's "+
+			"%d. Filling the page by paying for a forward pass on every candidate removes "+
+			"the cost bound instead of decoupling it from the page", n, wantScored)
+	}
+
+	// The scored head sits above the unscored tail, and no result is repeated —
+	// the merge must not drop or duplicate a candidate when it stitches the two
+	// back together.
+	seen := make(map[string]bool, len(got))
+	for _, r := range got {
+		if seen[r.Entity.ID] {
+			t.Fatalf("entity %s appears twice in %d results; the head/tail merge "+
+				"duplicated a candidate", r.Entity.ID, len(got))
+		}
+		seen[r.Entity.ID] = true
+	}
+	for i, r := range got[:wantScored] {
+		if !strings.Contains(r.MatchType, "rerank") {
+			t.Errorf("result %d has MatchType %q; the first %d results are the reranked "+
+				"head and should record that a reranker ran", i, r.MatchType, wantScored)
+			break
+		}
+	}
+	for i, r := range got[wantScored:] {
+		if strings.Contains(r.MatchType, "rerank") {
+			t.Errorf("result %d has MatchType %q; results past the pool kept their fused "+
+				"order and were never scored", wantScored+i, r.MatchType)
+			break
+		}
 	}
 }
 
