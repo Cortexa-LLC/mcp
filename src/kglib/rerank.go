@@ -186,12 +186,19 @@ func utf8RuneStart(b byte) bool { return b&0xC0 != 0x80 }
 // not be reached — the same reasoning that makes a missing full-text index fall
 // back rather than error. The error is returned alongside the results so the
 // caller can report it once; callers that ignore it get the fused order.
+//
+// `scored` reports whether the returned Scores came from the model. It is not
+// the negation of err: the no-op paths below return no error and no scores, so
+// a caller deciding whether the list is on the model's scale cannot read that
+// from err alone. rescoreTail needs exactly that distinction — anchoring a
+// tail to a head that was never scored would move an already-consistent fused
+// scale onto a scale that does not exist.
 func rerank(
 	ctx context.Context,
 	reranker Reranker,
 	query string,
 	results []*SearchResult,
-) ([]*SearchResult, error) {
+) ([]*SearchResult, bool, error) {
 	if reranker == nil || query == "" || len(results) == 0 {
 		// With no query text there is nothing for a cross-encoder to judge
 		// against, and an empty page has nothing to judge.
@@ -203,7 +210,7 @@ func rerank(
 		// Score's meaning depend on how many results came back, and MatchType
 		// would stop saying "rerank" exactly when a caller was looking at one
 		// result closely. One forward pass is cheap next to the search.
-		return results, nil
+		return results, false, nil
 	}
 
 	docs := make([]string, len(results))
@@ -213,14 +220,14 @@ func rerank(
 
 	scores, err := reranker.Rerank(ctx, query, docs)
 	if err != nil {
-		return results, fmt.Errorf("rerank with %s: %w", reranker.Model(), err)
+		return results, false, fmt.Errorf("rerank with %s: %w", reranker.Model(), err)
 	}
 	if len(scores) != len(docs) {
 		// A score list of the wrong length cannot be matched to documents.
 		// Guessing an alignment would silently attach one candidate's score to
 		// another, which is indistinguishable from a working reranker that
 		// ranks badly.
-		return results, fmt.Errorf(
+		return results, false, fmt.Errorf(
 			"rerank with %s: got %d scores for %d documents",
 			reranker.Model(), len(scores), len(docs))
 	}
@@ -242,14 +249,67 @@ func rerank(
 		return order[entityIDOf(reranked[a])] < order[entityIDOf(reranked[b])]
 	})
 
-	for i, r := range reranked {
+	for _, r := range reranked {
 		r.Score = scores[order[entityIDOf(r)]]
 		if r.MatchType != "" {
 			r.MatchType += "+rerank"
 		} else {
 			r.MatchType = "rerank"
 		}
-		_ = i
 	}
-	return reranked, nil
+	return reranked, true, nil
 }
+
+// rescoreTail puts the candidates below the rerank pool onto the head's scale,
+// derived from their rank.
+//
+// Without this, one page carries two incompatible score scales. The head holds
+// cross-encoder logits; the tail keeps the fused RRF sums it arrived with,
+// which peak near 0.03. That is not merely untidy. Cross-encoder logits are
+// routinely NEGATIVE for a weak match while an RRF sum is always positive, so
+// a tail row can show a HIGHER Score than the head rows ranked above it — and
+// Score is the field every consumer sees and the field this package itself
+// sorts by elsewhere. Anyone re-sorting a returned page by Score would
+// scramble it, with the worst candidates on top.
+//
+// The tail is anchored BELOW the head rather than the head being lowered onto
+// the tail's scale, because rerank-top-K has already committed to that
+// ordering: a candidate that could not afford a forward pass cannot be
+// promoted above one that could. The score only agrees with an ordering the
+// page already has. Lowering the head instead would discard the model's own
+// estimate for every row that earned one, on every request — including the
+// overwhelming majority where no tail exists at all.
+//
+// The shape is reciprocal rank, as the fusion above uses: the tail descends
+// through the interval one gap below headMin, approaching but never reaching
+// it. The magnitude of rerankTailGap carries no meaning and is not claimed to
+// — what is load-bearing is only that it is positive and finite, which makes
+// the whole page monotone non-increasing and every tail score strictly below
+// every head score.
+//
+// A head that was never scored by the model is not an anchor, so callers must
+// not call this unless rerank reported scored: on the failure and no-op paths
+// head and tail are both still on the fused scale, which is already one scale
+// and already monotone.
+func rescoreTail(head, tail []*SearchResult) {
+	if len(head) == 0 || len(tail) == 0 {
+		return
+	}
+	// Computed over the head rather than read off its last element: that would
+	// silently depend on the head still being sorted descending, which is true
+	// today and is not this function's business to assume.
+	headMin := head[0].Score
+	for _, r := range head[1:] {
+		if r.Score < headMin {
+			headMin = r.Score
+		}
+	}
+	for i, r := range tail {
+		r.Score = headMin - rerankTailGap*(1-1/float64(i+2))
+	}
+}
+
+// rerankTailGap is the interval below the reranked head that the unscored tail
+// descends through. Its size is arbitrary; that it is positive and finite is
+// not. See rescoreTail.
+const rerankTailGap = 1.0
