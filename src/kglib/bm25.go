@@ -432,9 +432,11 @@ func (s *Store) fuseAndAttach(legs []rrfLeg, entities map[string]*Entity, projec
 // is promoting a candidate from below the page into it — truncating first
 // would leave it reordering rows the user was already going to see.
 //
-// So the fetch widens to the rerank pool and narrows again, and with no
-// reranker configured it collapses to exactly the old behaviour: pool == limit,
-// one truncation, no model call.
+// So the fetch widens to the rerank pool and narrows again — but only the
+// SCORING is bounded by the pool, never the page: the reranked head and the
+// unscored tail are both kept, and the page is cut to the limit afterwards.
+// With no reranker configured it collapses to exactly the old behaviour:
+// pool == limit, one truncation, no model call.
 func (s *Store) fuseAttachAndRerank(
 	legs []rrfLeg,
 	entities map[string]*Entity,
@@ -451,13 +453,24 @@ func (s *Store) fuseAttachAndRerank(
 		return []*SearchResult{}, nil
 	}
 
-	// Fetch enough to rerank, which is the page itself when nothing will.
+	// Two different quantities, deliberately kept apart. `pool` is the
+	// forward-pass budget — how many candidates can afford a model pass, capped
+	// at rerankPoolMax. `limit` is the page. Keeping only `pool` conflated them
+	// and silently truncated the page to the cap, so a caller asking for 200
+	// results with a reranker configured got 100. Keep the deeper of the two;
+	// observations are then attached to everything kept, because the page needs
+	// them whether or not its rows were reranked. For every request where
+	// limit <= pool — which is all of them below the cap — this is unchanged.
 	pool := limit
 	if config.Reranker != nil {
 		pool = config.rerankPool(limit)
 	}
-	if len(results) > pool {
-		results = results[:pool]
+	keep := limit
+	if pool > keep {
+		keep = pool
+	}
+	if len(results) > keep {
+		results = results[:keep]
 	}
 
 	ids := make([]string, 0, len(results))
@@ -488,7 +501,16 @@ func (s *Store) fuseAttachAndRerank(
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		reranked, rerankErr := rerank(ctx, config.Reranker, query, results)
+		// Only the head gets a forward pass — that is what rerankPoolMax
+		// bounds. The tail keeps its fused order and sits below the reranked
+		// head, which is the standard rerank-top-K shape: a candidate that
+		// could not afford a model pass cannot be promoted above one that
+		// could, but it must still be available to fill the page.
+		head, tail := results, []*SearchResult(nil)
+		if len(results) > pool {
+			head, tail = results[:pool], results[pool:]
+		}
+		reranked, rerankErr := rerank(ctx, config.Reranker, query, head)
 		if rerankErr != nil {
 			// The fused order is a real ranking. Failing the search because an
 			// optional model was unreachable would be worse than returning it,
@@ -498,7 +520,15 @@ func (s *Store) fuseAttachAndRerank(
 			// look like one that is working.
 			log.Printf("search (project %s): %v; returning the fused order", projectID, rerankErr)
 		}
-		results = reranked
+		// Built fresh rather than append(reranked, tail...): head and tail
+		// alias one backing array, so appending into head's spare capacity
+		// would write over the tail it is copying from. rerank returns its
+		// input unchanged on the error path, which makes `reranked` literally
+		// be `head` exactly when that aliasing bites.
+		merged := make([]*SearchResult, 0, len(reranked)+len(tail))
+		merged = append(merged, reranked...)
+		merged = append(merged, tail...)
+		results = merged
 		if len(results) > limit {
 			results = results[:limit]
 		}
