@@ -7,6 +7,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/kuzudb/go-kuzu v0.11.3
 	github.com/openai/openai-go v1.12.0
+	github.com/yalue/onnxruntime_go v1.38.0
 )
 
 require (

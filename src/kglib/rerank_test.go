@@ -1,0 +1,398 @@
+package kglib
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+)
+
+// stubReranker scores by a substring the caller nominates, so a test can say
+// "this document should win" without running a model.
+type stubReranker struct {
+	// prefer scores a document higher the earlier this string appears in it;
+	// documents not containing it score 0.
+	prefer string
+	// calls records every document list it was handed, so a test can assert
+	// what the reranker was actually asked to judge.
+	calls [][]string
+	err   error
+	// scoreCount, when non-zero, overrides how many scores are returned.
+	scoreCount int
+}
+
+func (s *stubReranker) Model() string { return "stub" }
+
+func (s *stubReranker) Rerank(_ context.Context, _ string, docs []string) ([]float64, error) {
+	s.calls = append(s.calls, docs)
+	if s.err != nil {
+		return nil, s.err
+	}
+	out := make([]float64, len(docs))
+	for i, d := range docs {
+		if strings.Contains(d, s.prefer) {
+			out[i] = 1.0
+		}
+	}
+	if s.scoreCount != 0 {
+		if s.scoreCount <= len(out) {
+			return out[:s.scoreCount], nil
+		}
+		return append(out, make([]float64, s.scoreCount-len(out))...), nil
+	}
+	return out, nil
+}
+
+// The property that justifies the whole feature: a reranker can promote a
+// result from BELOW the requested page into it.
+//
+// If the page were truncated before reranking, a reranker could only reorder
+// rows the user was already going to see — which is a cosmetic change, not a
+// relevance one. The fixture puts the answer outside the page on purpose.
+func TestRerankPromotesACandidateFromBelowThePage(t *testing.T) {
+	store := bm25Store(t)
+	if err := store.EnsureFTSIndexes(); err != nil {
+		t.Fatalf("EnsureFTSIndexes: %v", err)
+	}
+	const pid = "p"
+
+	// Six entities all matching the query lexically. The one whose prose holds
+	// the answer is created FIRST and is therefore the oldest, so the recency
+	// tiebreak pushes it to the back of the fused order rather than leaving its
+	// position to chance.
+	// Five candidates against a default pool of limit*5 = 5, so every one is
+	// inside the pool and the only thing keeping the answer out of the page is
+	// its position in the fused order.
+	//
+	// The answer is reachable only by SUBSTRING: "xmarmaladex" is one token, so
+	// BM25 never matches it, and the substring leg places every entity it alone
+	// found at one uniform rank BEHIND the whole BM25 list. That is what makes
+	// "outside the page" deterministic. Naming the candidates alike instead
+	// does not work: BM25 scores them identically and its query then orders the
+	// tie by entity id, which is a UUID, so the answer landed at rank 1 or rank
+	// 5 depending on the run.
+	//
+	// It is also the realistic case for a reranker — a substring-only hit that
+	// no lexical score can rank, whose prose is the actual answer.
+	answer := addTopic(t, store, "xmarmaladex", "the needle is in this prose", pid)
+	for i := 0; i < 4; i++ {
+		addTopic(t, store, "marmalade "+string(rune('b'+i)), "unrelated body text", pid)
+	}
+
+	cfg := DefaultSearchConfig()
+	cfg.Limit = 1
+
+	plain, err := store.HybridSearch(pid, "marmalade", nil, cfg)
+	if err != nil {
+		t.Fatalf("HybridSearch: %v", err)
+	}
+	for _, r := range plain {
+		if r.Entity.ID == answer.ID {
+			t.Fatalf("fixture invalid: the answer is already inside the top %d (%v), so "+
+				"this test cannot show a promotion from below the page", cfg.Limit, names(plain))
+		}
+	}
+
+	cfg.Reranker = &stubReranker{prefer: "needle"}
+	got, err := store.HybridSearch(pid, "marmalade", nil, cfg)
+	if err != nil {
+		t.Fatalf("HybridSearch with reranker: %v", err)
+	}
+	if len(got) != cfg.Limit {
+		t.Fatalf("got %d results %v, want %d", len(got), names(got), cfg.Limit)
+	}
+	if got[0].Entity.ID != answer.ID {
+		t.Errorf("order is %v; want the entity whose prose the reranker preferred first. "+
+			"It was outside the top %d of the fused order, so it can only appear here if "+
+			"the pool is fetched wider than the page and truncated after reranking",
+			names(got), cfg.Limit)
+	}
+
+	// The reranker's score replaces the fused one. Unlike a fused rank, a
+	// cross-encoder score means something on its own, and a caller reading
+	// Score after reranking must get the reranker's number — a stale fused
+	// score peaks near 0.03 and would silently misreport relevance.
+	if got[0].Score != 1.0 {
+		t.Errorf("Score = %v, want the reranker's 1.0; the result still carries its "+
+			"fused score", got[0].Score)
+	}
+	if !strings.Contains(got[0].MatchType, "rerank") {
+		t.Errorf("MatchType = %q, want it to record that a reranker ran", got[0].MatchType)
+	}
+}
+
+// Observations reach the reranker.
+//
+// A cross-encoder judging bare entity names adds nothing over the name
+// embedding that already exists; the prose is the reason to pay for a forward
+// pass. If observations were attached after reranking — the order the code had
+// before — every document would be a name and the feature would be inert while
+// appearing to work.
+func TestRerankSeesObservationProse(t *testing.T) {
+	store := bm25Store(t)
+	if err := store.EnsureFTSIndexes(); err != nil {
+		t.Fatalf("EnsureFTSIndexes: %v", err)
+	}
+	const pid = "p"
+
+	addTopic(t, store, "marmalade", "a sentence that appears nowhere in the name", pid)
+	// A second candidate, so the list being reranked is one a reordering could
+	// act on — and so this test cannot pass through a single-result shortcut.
+	addTopic(t, store, "marmalade jam", "other body", pid)
+
+	stub := &stubReranker{prefer: "nowhere"}
+	cfg := DefaultSearchConfig()
+	cfg.Reranker = stub
+
+	if _, err := store.HybridSearch(pid, "marmalade", nil, cfg); err != nil {
+		t.Fatalf("HybridSearch: %v", err)
+	}
+	if len(stub.calls) != 1 {
+		t.Fatalf("reranker was called %d times, want 1", len(stub.calls))
+	}
+	joined := strings.Join(stub.calls[0], "\n---\n")
+	if !strings.Contains(joined, "a sentence that appears nowhere in the name") {
+		t.Errorf("the reranker was handed %q, which does not include the observation "+
+			"prose. A cross-encoder reading only entity names cannot do anything the "+
+			"name embedding does not already do", joined)
+	}
+}
+
+// A reranker failure returns the fused order instead of failing the search.
+//
+// The fused ranking is a real ranking. Failing a search because an optional
+// model was unreachable would be a worse outcome than ignoring it, which is the
+// same judgement the missing-full-text-index fallback makes.
+func TestRerankFailureFallsBackToTheFusedOrder(t *testing.T) {
+	store := bm25Store(t)
+	if err := store.EnsureFTSIndexes(); err != nil {
+		t.Fatalf("EnsureFTSIndexes: %v", err)
+	}
+	const pid = "p"
+
+	addTopic(t, store, "marmalade", "first", pid)
+	addTopic(t, store, "marmalade jam", "second", pid)
+
+	cfg := DefaultSearchConfig()
+	want, err := store.HybridSearch(pid, "marmalade", nil, cfg)
+	if err != nil {
+		t.Fatalf("HybridSearch: %v", err)
+	}
+
+	cfg.Reranker = &stubReranker{err: errors.New("model unreachable")}
+	got, err := store.HybridSearch(pid, "marmalade", nil, cfg)
+	if err != nil {
+		t.Fatalf("a failing reranker failed the whole search: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d results, want the %d of the fused order", len(got), len(want))
+	}
+	for i := range got {
+		if got[i].Entity.ID != want[i].Entity.ID {
+			t.Errorf("order is %v, want the fused order %v", names(got), names(want))
+			break
+		}
+	}
+}
+
+// A score list of the wrong length is refused, not realigned.
+//
+// Matching n documents to m scores by position attaches one candidate's score
+// to another. That is indistinguishable from a working reranker that ranks
+// badly, which is the worst possible failure mode for a relevance change.
+func TestRerankRefusesAMismatchedScoreCount(t *testing.T) {
+	results := []*SearchResult{
+		{Entity: &Entity{ID: "a", Name: "a"}},
+		{Entity: &Entity{ID: "b", Name: "b"}},
+		{Entity: &Entity{ID: "c", Name: "c"}},
+	}
+	stub := &stubReranker{prefer: "a", scoreCount: 2}
+
+	got, err := rerank(context.Background(), stub, "query", results)
+	if err == nil {
+		t.Fatal("expected an error for 2 scores against 3 documents")
+	}
+	if !strings.Contains(err.Error(), "2 scores for 3 documents") {
+		t.Errorf("error %q should say how many scores arrived for how many documents", err)
+	}
+	for i := range got {
+		if got[i].Entity.ID != results[i].Entity.ID {
+			t.Errorf("order changed to %v on a refused rerank; the input order must stand",
+				names(got))
+			break
+		}
+	}
+}
+
+// With no reranker the pool equals the page, so nothing extra is fetched and
+// the result is exactly what it was before the feature existed.
+func TestNoRerankerChangesNothing(t *testing.T) {
+	store := bm25Store(t)
+	if err := store.EnsureFTSIndexes(); err != nil {
+		t.Fatalf("EnsureFTSIndexes: %v", err)
+	}
+	const pid = "p"
+	for i := 0; i < 6; i++ {
+		addTopic(t, store, "marmalade "+string(rune('a'+i)), "body", pid)
+	}
+
+	cfg := DefaultSearchConfig()
+	cfg.Limit = 3
+	got, err := store.HybridSearch(pid, "marmalade", nil, cfg)
+	if err != nil {
+		t.Fatalf("HybridSearch: %v", err)
+	}
+	if len(got) != 3 {
+		t.Errorf("got %d results %v, want exactly the limit of 3 — a widened rerank pool "+
+			"must not leak into a search with no reranker", len(got), names(got))
+	}
+}
+
+// A single result is still reranked.
+//
+// Reranking one candidate cannot reorder anything, so short-circuiting it looks
+// free. It is not: the reranker replaces Score with its own, which unlike a
+// fused rank is a relevance estimate meaningful on its own. Skipping the call
+// would make Score's meaning depend on how many results came back, and
+// MatchType would stop saying "rerank" exactly when someone is looking at one
+// result closely.
+func TestRerankRunsForASingleResult(t *testing.T) {
+	store := bm25Store(t)
+	if err := store.EnsureFTSIndexes(); err != nil {
+		t.Fatalf("EnsureFTSIndexes: %v", err)
+	}
+	const pid = "p"
+	addTopic(t, store, "marmalade", "the only candidate", pid)
+
+	stub := &stubReranker{prefer: "only"}
+	cfg := DefaultSearchConfig()
+	cfg.Reranker = stub
+
+	got, err := store.HybridSearch(pid, "marmalade", nil, cfg)
+	if err != nil {
+		t.Fatalf("HybridSearch: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d results, want 1", len(got))
+	}
+	if len(stub.calls) != 1 {
+		t.Fatalf("the reranker ran %d times for a single result, want 1", len(stub.calls))
+	}
+	if got[0].Score != 1.0 {
+		t.Errorf("Score = %v, want the reranker's 1.0 — a single result still carries its "+
+			"fused score, so Score means different things at different result counts",
+			got[0].Score)
+	}
+	if !strings.Contains(got[0].MatchType, "rerank") {
+		t.Errorf("MatchType = %q, want it to record that a reranker ran", got[0].MatchType)
+	}
+}
+
+// The pool is bounded, and bounded above the page.
+func TestRerankPoolBounds(t *testing.T) {
+	cases := []struct {
+		name  string
+		cfg   SearchConfig
+		limit int
+		want  int
+	}{
+		{"unset multiplies the limit", SearchConfig{}, 10, 50},
+		{"explicit value is honoured", SearchConfig{RerankPool: 12}, 10, 12},
+		{"below the page is raised to it", SearchConfig{RerankPool: 3}, 10, 10},
+		{"above the cap is capped", SearchConfig{RerankPool: 10000}, 10, rerankPoolMax},
+		{"a large limit is capped too", SearchConfig{}, 200, rerankPoolMax},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := c.cfg.rerankPool(c.limit); got != c.want {
+				t.Errorf("rerankPool(%d) = %d, want %d", c.limit, got, c.want)
+			}
+		})
+	}
+}
+
+// A document is bounded, and the bound cuts on a rune boundary.
+//
+// The string goes straight into a cross-encoder's tokenizer. A half-written
+// rune becomes a replacement character inside the model, where nothing can
+// report it.
+func TestRerankDocumentBoundsOnRuneBoundaries(t *testing.T) {
+	const max = 100
+
+	// Three-byte runes, so a byte-wise cut lands mid-rune unless guarded — but
+	// only for the right budget. "topic: " is 7 bytes and the runes are 3, so a
+	// budget of 100 cuts at exactly 7+93 and lands ON a boundary by luck; the
+	// rune guard could be deleted and a single-value test would still pass
+	// (mutation-confirmed). Sweeping consecutive budgets guarantees at least
+	// one off-boundary cut and keeps it that way if the prefix ever changes
+	// length.
+	for _, budget := range []int{98, 99, 100, 101, 102, 103} {
+		long := &SearchResult{
+			Entity: &Entity{ID: "e", Name: strings.Repeat("日", 200), Type: "topic"},
+		}
+		doc := rerankDocument(long, budget)
+		if len(doc) > budget {
+			t.Errorf("budget %d: document is %d bytes", budget, len(doc))
+		}
+		if !utf8Valid(doc) {
+			t.Errorf("budget %d: document %q is not valid UTF-8; the cut split a rune",
+				budget, doc)
+		}
+	}
+
+	// The observation loop never appends past the budget, so the FINAL cut is
+	// reachable only through the part written unconditionally: the entity's
+	// type and name.
+	r := &SearchResult{
+		Entity: &Entity{ID: "e", Name: strings.Repeat("日", 200), Type: "topic"},
+	}
+	doc := rerankDocument(r, max)
+
+	// Several observations that fit all land, newest-first. This is the case
+	// that the `break`-on-overflow version got wrong: it stopped at the first
+	// observation it could not fit and discarded everything behind it.
+	multi := &SearchResult{
+		Entity: &Entity{ID: "e", Name: "name", Type: "topic"},
+		Observations: []*Observation{
+			{Content: "newest note"},
+			{Content: "older note"},
+		},
+	}
+	doc = rerankDocument(multi, max)
+	for _, want := range []string{"name", "newest note", "older note"} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("document %q is missing %q; every observation that fits in the "+
+				"budget should reach the model", doc, want)
+		}
+	}
+
+	// An observation too long for the remaining budget contributes its prefix
+	// rather than being dropped, and the budget is actually used. Dropping it
+	// would waste the rest of the window; skipping it to fit a later, shorter
+	// observation would order the material by size, so the model would read an
+	// old short note instead of the newest long one.
+	overflowing := &SearchResult{
+		Entity:       &Entity{ID: "e", Name: "name", Type: "topic"},
+		Observations: []*Observation{{Content: strings.Repeat("x", max*3)}},
+	}
+	doc = rerankDocument(overflowing, max)
+	if len(doc) > max {
+		t.Errorf("document is %d bytes, want at most %d", len(doc), max)
+	}
+	if len(doc) < max-1 {
+		t.Errorf("document is only %d of %d bytes; an oversized observation should fill "+
+			"the remaining budget with its prefix, not be dropped", len(doc), max)
+	}
+	if !strings.Contains(doc, "xxx") {
+		t.Errorf("document %q contains none of the oversized observation", doc)
+	}
+}
+
+func utf8Valid(s string) bool {
+	for _, r := range s {
+		if r == '�' {
+			return false
+		}
+	}
+	return true
+}

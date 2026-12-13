@@ -1,6 +1,7 @@
 package kglib
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -38,6 +39,29 @@ type SearchConfig struct {
 	// fused ranking uses recency only to break ties, where there is nothing to
 	// scale, so this is read only on the RankingSummed path.
 	RecencyWeight float64
+
+	// Reranker, when set, re-scores the fused candidates by reading their text
+	// instead of comparing vectors. Nil means no reranking, which is the
+	// default: a cross-encoder is a model the caller has to supply and pay a
+	// forward pass per candidate for, so it is opt-in per search rather than
+	// something a Store carries.
+	//
+	// A reranker that fails does not fail the search. See rerank.
+	Reranker Reranker
+
+	// RerankPool is how many fused candidates to rerank. Zero means
+	// Limit*rerankPoolDefault, bounded by rerankPoolMax. It is read only when
+	// Reranker is set.
+	//
+	// The pool is where a reranker's value comes from: it can only promote a
+	// candidate that was fused into the pool in the first place, so a pool
+	// equal to Limit buys nothing but a reordering of the page the user would
+	// have seen anyway.
+	RerankPool int
+
+	// Context carries cancellation into the reranker, which is the only part
+	// of a search that calls out to a model. Nil means context.Background().
+	Context context.Context
 
 	Limit int // maximum results to return, default 20
 }
@@ -695,11 +719,15 @@ func (s *Store) fusedHybridSearch(projectID, query string, queryEmbedding []floa
 	entities := map[string]*Entity{}
 	var legs []rrfLeg
 
+	// Every leg fetches to the rerank pool's depth, not the page's: a reranker
+	// can only promote a candidate some leg produced. See fetchDepth.
+	fetch := config.fetchDepth(config.Limit)
+
 	if query != "" {
-		if _, err := s.prepareLexicalSearch(query, config.Limit); err != nil {
+		if _, err := s.prepareLexicalSearch(query, fetch); err != nil {
 			return nil, err
 		}
-		lexical, err := s.lexicalLegs(projectID, query, config.Limit, config.Filter,
+		lexical, err := s.lexicalLegs(projectID, query, fetch, config.Filter,
 			config.keywordWeight(), entities)
 		if err != nil {
 			return nil, err
@@ -713,7 +741,7 @@ func (s *Store) fusedHybridSearch(projectID, query string, queryEmbedding []floa
 		// each is ranked within itself and fused by rank. See projectIndex for
 		// the measurement that forced this, and fuseRRF's doc comment for why
 		// rank fusion is right ACROSS sources and wrong within one.
-		nameIDs, proseIDs, err := s.vectorOrders(projectID, queryEmbedding, config.Limit, config.Filter, entities)
+		nameIDs, proseIDs, err := s.vectorOrders(projectID, queryEmbedding, fetch, config.Filter, entities)
 		if err != nil {
 			return nil, fmt.Errorf("vector search: %w", err)
 		}
@@ -723,7 +751,7 @@ func (s *Store) fusedHybridSearch(projectID, query string, queryEmbedding []floa
 		)
 	}
 
-	return s.fuseAndAttach(legs, entities, projectID, config.Limit)
+	return s.fuseAttachAndRerank(legs, entities, projectID, query, config)
 }
 
 // vectorOrders returns each vector population's entities in its own similarity

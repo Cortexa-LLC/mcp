@@ -1,8 +1,10 @@
 package kglib
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"unicode"
 )
@@ -410,17 +412,51 @@ func (s *Store) containsOnlyLeg(projectID, query string, limit int, filter Searc
 	return ids, nil
 }
 
-// fuseAndAttach scores the legs, truncates, and fills in observations.
+// fuseAndAttach scores the legs, truncates, fills in observations, and — when
+// a reranker is configured — re-scores the page from the text.
 //
 // Observations are fetched after truncation rather than before: only the rows
 // being returned need them.
 func (s *Store) fuseAndAttach(legs []rrfLeg, entities map[string]*Entity, projectID string, limit int) ([]*SearchResult, error) {
+	return s.fuseAttachAndRerank(legs, entities, projectID, "", SearchConfig{Limit: limit})
+}
+
+// fuseAttachAndRerank is fuseAndAttach with the query text and config a
+// reranker needs.
+//
+// The order of the stages is the whole design. Observations are attached
+// BEFORE reranking, because the prose is what a cross-encoder reads and
+// judging bare entity names against the query is the one thing it adds nothing
+// to. The page is truncated AFTER reranking, because a reranker's entire value
+// is promoting a candidate from below the page into it — truncating first
+// would leave it reordering rows the user was already going to see.
+//
+// So the fetch widens to the rerank pool and narrows again, and with no
+// reranker configured it collapses to exactly the old behaviour: pool == limit,
+// one truncation, no model call.
+func (s *Store) fuseAttachAndRerank(
+	legs []rrfLeg,
+	entities map[string]*Entity,
+	projectID, query string,
+	config SearchConfig,
+) ([]*SearchResult, error) {
+	limit := config.Limit
+	if limit <= 0 {
+		limit = DefaultSearchConfig().Limit
+	}
+
 	results := fuseRRF(legs, entities)
 	if len(results) == 0 {
 		return []*SearchResult{}, nil
 	}
-	if len(results) > limit {
-		results = results[:limit]
+
+	// Fetch enough to rerank, which is the page itself when nothing will.
+	pool := limit
+	if config.Reranker != nil {
+		pool = config.rerankPool(limit)
+	}
+	if len(results) > pool {
+		results = results[:pool]
 	}
 
 	ids := make([]string, 0, len(results))
@@ -441,6 +477,28 @@ func (s *Store) fuseAndAttach(legs []rrfLeg, entities map[string]*Entity, projec
 		}
 		r.Observations = obs
 	}
+
+	if config.Reranker != nil {
+		ctx := config.Context
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		reranked, rerankErr := rerank(ctx, config.Reranker, query, results)
+		if rerankErr != nil {
+			// The fused order is a real ranking. Failing the search because an
+			// optional model was unreachable would be worse than returning it,
+			// for the same reason a missing full-text index falls back rather
+			// than erroring — but it is reported once rather than swallowed, so
+			// a reranker that is configured and silently never running cannot
+			// look like one that is working.
+			log.Printf("search (project %s): %v; returning the fused order", projectID, rerankErr)
+		}
+		results = reranked
+		if len(results) > limit {
+			results = results[:limit]
+		}
+	}
+
 	return results, nil
 }
 
