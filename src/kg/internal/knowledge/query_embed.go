@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/cortexa-llc/mcp/kglib"
@@ -66,7 +67,15 @@ func SearchEmbedding(store embedModelSource, projectID, query string) []float32 
 		}
 	}
 
-	embedder, err := newEmbedderForModel(resolveEmbedModel(store, projectID))
+	model := resolveEmbedModel(store, projectID)
+	if model == "" {
+		// Nothing says which model these vectors are in, so there is no model
+		// a query vector could be built in. Returning nil degrades to keyword
+		// rather than picking a provider, which would both cost a request and
+		// send the query text somewhere nobody chose.
+		return nil
+	}
+	embedder, err := newEmbedderForModel(model)
 	if err != nil {
 		// No provider configured (the usual case: no OPENAI_API_KEY).
 		return nil
@@ -93,14 +102,22 @@ func SearchEmbedding(store embedModelSource, projectID, query string) []float32 
 // function because that precedence is the part worth asserting directly: from
 // the outside, both choices fail the same way when neither provider answers.
 func resolveEmbedModel(store embedModelSource, projectID string) string {
-	env := os.Getenv("KNOWLEDGE_EMBED_MODEL")
-	if store == nil {
+	if store != nil {
+		if meta, err := store.GetMeta(projectID); err == nil && meta != nil && meta.EmbedModel != "" {
+			return meta.EmbedModel
+		}
+	}
+	// Below the stamp, the same sources the write path uses, in the same order
+	// — shell first, then the user's standing choice. A repository is not among
+	// them here either; see embed_model.go.
+	if env := strings.TrimSpace(os.Getenv(embedModelEnv)); env != "" {
 		return env
 	}
-	if meta, err := store.GetMeta(projectID); err == nil && meta != nil && meta.EmbedModel != "" {
-		return meta.EmbedModel
+	model, err := UserEmbedModel()
+	if err != nil {
+		return ""
 	}
-	return env
+	return model
 }
 
 // newEmbedderForModel builds an embedder for an explicit model name, falling

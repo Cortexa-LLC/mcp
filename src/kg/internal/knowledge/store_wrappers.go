@@ -35,8 +35,5 @@ func OpenStoreReadOnly(dbPath string) (*kglib.Store, error) {
 // not resolve.
 var PK = kglib.PK
 
-// NewEmbedderFromEnv creates an embedder from environment variables
-var NewEmbedderFromEnv = kglib.NewEmbedderFromEnv
-
 // DefaultSearchConfig returns the default search configuration
 var DefaultSearchConfig = kglib.DefaultSearchConfig

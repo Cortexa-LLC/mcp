@@ -9,6 +9,48 @@ everything below it is unreleased.
 
 ## [Unreleased]
 
+### Changed
+
+- **The embedding model is now configured, never assumed — and a repository cannot
+  choose it.** `kg embed` resolves the model from `--model`, then
+  `KNOWLEDGE_EMBED_MODEL`, then the new `kg config set-embed-model`, then the model
+  the graph's existing vectors were already built with. With none of those it stops
+  and names both ways to proceed, rather than picking a provider.
+  - **Why this is not a preference.** The model decides *where the graph's text
+    goes*: a `text-embedding-*` or `openai:*` name uploads every entity name and
+    observation body to OpenAI under `OPENAI_API_KEY`; anything else goes to Ollama
+    on the local machine. An unset `KNOWLEDGE_EMBED_MODEL` used to mean
+    `text-embedding-3-small`, so a graph whose 2,452 vectors had been built locally
+    was rebuilt through the hosted API by a `kg embed --reset` that named no model —
+    observed, not hypothetical — and nothing in the output said the provider had
+    changed. The stamp had to be read back afterwards to find out.
+  - Inheriting the graph's own stored model is what keeps an ordinary re-embed
+    working with nothing configured. A graph with no vectors has nothing to inherit,
+    which is the only case that now asks.
+  - `kg embed --reset` **announces a model switch** before clearing anything. It is
+    the only path that can change models at all — the mixing guard refuses otherwise
+    — so it is the only path where the change needed announcing.
+  - The summary line now names the source as well as the model
+    (`... with qwen3-embedding:0.6b (from $KNOWLEDGE_EMBED_MODEL)...`), because
+    "which thing do I change?" is the question a surprising model raises.
+  - **A model named in a repository's `.ai/config.json` is reported but never used.**
+    This is the hub-URL doctrine applied to a second ambient credential: a repository
+    travels with a checkout, so honouring that key would let a repo aim the user's
+    `OPENAI_API_KEY` at a destination it chose, and send the user's graph text there.
+    `kg config show-embed-model` surfaces the suggestion so it can be adopted
+    deliberately.
+  - Query-side resolution gains the same user-level fallback below the stamp, and an
+    unresolvable model now degrades to keyword search instead of constructing a
+    default provider.
+
+- **`kglib.NewEmbedder("")` is an error rather than `text-embedding-3-small`**, and
+  `kglib.NewEmbedderFromEnv` is **removed** (breaking, library-level). The empty
+  model was the mechanism of the behaviour above: a default that read as a
+  configuration gap but acted as an instruction to upload. `kglib.ProviderFor` is
+  new and exported, so a caller can tell a user whether a model name means local or
+  hosted using the same dispatch the embedder performs — one rule, not two that can
+  drift.
+
 ### Added
 
 - **Cross-encoder reranking, opt-in and in-process.** A `Reranker` re-scores the top
