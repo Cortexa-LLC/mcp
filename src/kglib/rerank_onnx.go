@@ -13,6 +13,7 @@ package kglib
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -299,6 +300,14 @@ func widenInt32(in []int32) []int64 {
 }
 
 // Close releases the session.
+// An ONNX session is native memory, and the only callers that can release it
+// are the ones that type-assert a Reranker for io.Closer — Reranker itself does
+// not require Close, since a reranker reached over HTTP holds nothing. Those
+// assertions are invisible to the compiler, so renaming this method would turn
+// every one of them into a silent no-op that leaks the session. This pins the
+// name so the rename breaks the build instead.
+var _ io.Closer = (*ONNXReranker)(nil)
+
 func (r *ONNXReranker) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

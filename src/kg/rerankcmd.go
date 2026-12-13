@@ -2,7 +2,7 @@ package main
 
 import (
 	"fmt"
-
+	"io"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -74,7 +74,13 @@ switch reranking off without deleting anything.`,
 			return nil
 		}
 		fmt.Fprintf(out, "Status:       ready (%s)\n", reranker.Model())
-		if closer, ok := reranker.(interface{ Close() error }); ok {
+		// Asserted rather than called directly: kglib.Reranker deliberately
+		// does not require Close, because a reranker reached over HTTP holds
+		// nothing to close. Only a session-holding one does, and kglib pins
+		// that its Close keeps this name — the assertion itself is invisible
+		// to the compiler, so a rename would quietly make every close here a
+		// no-op and leak the native session.
+		if closer, ok := reranker.(io.Closer); ok {
 			_ = closer.Close()
 		}
 		fmt.Fprintf(out, "Pool:         %s\n", poolDescription())

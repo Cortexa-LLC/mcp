@@ -16,6 +16,16 @@ import (
 // entities than this could not be embedded at all — 2115 entities was enough
 // to make `kg embed` a no-op that reported an error and wrote nothing. The
 // Ollama embedder sends one text per request and is unaffected either way.
+//
+// 512 rather than 2048 because the array length is not the constraint that
+// binds first. The same endpoint caps a request at 300,000 tokens summed over
+// every input, and the indexer sizes its chunks at ~2000 bytes — about 512
+// tokens of dense prose, which is what that size was chosen for. 2048 of those
+// is roughly 1,050,000 tokens, over the token cap by more than 3x, so a
+// 2048-text batch would be rejected for its token count long before it ever
+// reached the array ceiling. 512 chunks is ~262,000 tokens, which fits with
+// room for prose denser than the estimate. The smaller batch also bounds the
+// re-work when one fails, since embedInBatches writes each batch as it returns.
 const maxEmbedBatch = 512
 
 // BatchEmbed processes all un-embedded entities and observations in a project.
