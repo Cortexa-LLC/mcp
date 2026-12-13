@@ -162,8 +162,11 @@ func TestStampMetaPreservesTheEmbedTextRecipe(t *testing.T) {
 	if meta.EmbedTextVersion != "2" {
 		t.Errorf("EmbedTextVersion = %q after an index run, want %q preserved. An index "+
 			"does not rebuild vectors, so it cannot know their recipe and must not "+
-			"overwrite the record of it; blanking it makes the next embed run backfill "+
-			"the legacy recipe and warn about a graph that is already current",
+			"overwrite the record of it. Nothing re-derives this field -- an embed run "+
+			"records it only for a graph that held no entity vectors to begin with -- so "+
+			"blanking it makes a graph that is already current report its recipe as "+
+			"unknown and recommend a rebuild it does not need, and leaves the next "+
+			"recipe change unreported entirely",
 			meta.EmbedTextVersion, "2")
 	}
 	// The fields StampMeta does own must still be written.

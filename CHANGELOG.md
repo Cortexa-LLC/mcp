@@ -247,13 +247,29 @@ everything below it is unreleased.
   run *after* the one that wrote it (`checkEmbedTextVersion` reads the graph before the
   current run's stamp), and a graph re-embedded in the meantime simply stops reporting
   instead of carrying a stale inference.
+
+  This is a trade, not a free win, and the cost falls on exactly the graphs the v1→v2
+  bump affects — every graph indexed before the stamp existed, none of which carry one.
+  For those, the diagnosis is now something you have to **ask for**: `kg embed` stays
+  silent, because `checkEmbedTextVersion` reports only a recorded mismatch and the
+  stamp is never written for a graph that already holds entity vectors, so the state is
+  reported by `kg meta` and nowhere else. The earlier build warned on the next ordinary
+  `kg embed` without being asked. What it warned with was an inferred value it had
+  written into the provenance row, which then outlived the condition that justified it:
+  re-embedding the graph did not clear it, and `kg index` blanking the field turned the
+  same inference into a false alarm on a current graph. Recording only what was observed
+  and deriving the rest where it is read is the trade taken deliberately; run `kg meta`
+  after upgrading.
 - **`kg index` no longer erases the embed-text recipe stamp.** `SetMeta` replaces the
   whole provenance row, and the index run rebuilt it from scratch — so a field only the
-  embed path owns was dropped on every index. That inverted the diagnostic reading it: a
-  graph correctly re-embedded under the current recipe and then re-indexed came back
-  stamped with the *older* recipe and warned, on every later `kg embed`, to run a
-  `--reset` it did not need. `index → embed → index → embed` is the ordinary workflow,
-  so this was reachable immediately rather than at an edge.
+  embed path owns was dropped on every index. Nothing re-derives it: an embed run
+  records the recipe only for a graph that held no entity vectors to begin with, so once
+  a graph is embedded a blanked stamp stays blank until the next `kg embed --reset`. A
+  graph correctly embedded under the current recipe therefore forgot that it was,
+  `kg meta` reported its recipe as unknown and recommended a rebuild it did not need,
+  and the next recipe change would have gone unreported entirely.
+  `index → embed → index → embed` is the ordinary workflow, so this was reachable
+  immediately rather than at an edge.
 - **Windows builds.** Both servers now build, install, and run on Windows, which had
   never been built there before. Four things were in the way:
   - `github.com/coder/hnsw` calls `renameio.TempFile`, but `github.com/google/renameio`

@@ -898,6 +898,12 @@ describes are actually gone — and it leaves an unrecorded one unrecorded, sinc
 it knows no recipe that describes vectors it did not build. `kg meta` is what
 reports that second state.
 
+So after upgrading a graph that was embedded before the recipe stamp existed —
+which is every graph indexed before it — `kg embed` will not tell you the
+vectors are on an older recipe, because there is no recorded recipe for it to
+find a mismatch against. **Run `kg meta` once after upgrading**: it reads the
+stamp and the graph together, and says so there.
+
 ---
 
 ### `kg server --stdio`
