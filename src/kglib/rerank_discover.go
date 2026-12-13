@@ -62,10 +62,17 @@ func FindONNXLibrary() string {
 // reports a missing library by a name the machine never had, on a machine
 // where ONNX Runtime is correctly installed.
 func onnxLibraryNames(goos string) []string {
-	if goos == "darwin" {
+	switch goos {
+	case "darwin":
 		return []string{"libonnxruntime.dylib", "onnxruntime.dylib"}
+	case "windows":
+		// onnxruntime.dll is the name the official release ships, and the one
+		// onnxruntime_go's own Windows default uses. Probing for .so names here
+		// would report "not installed" on every Windows machine that has it.
+		return []string{"onnxruntime.dll"}
+	default:
+		return []string{"libonnxruntime.so", "onnxruntime.so"}
 	}
-	return []string{"libonnxruntime.so", "onnxruntime.so"}
 }
 
 // findONNXLibraryIn returns the first name found in the first directory that
