@@ -9,28 +9,31 @@ import (
 )
 
 // StampMeta records index provenance into the store: the git commit and origin
-// URL of root, whether the working tree was dirty, the configured embedding
-// model, and the kg version. Non-git roots stamp with an empty commit rather
-// than failing — provenance is best-effort, never a reason to fail an index.
+// URL of root, whether the working tree was dirty, the embedding model, and the
+// kg version. Non-git roots stamp with an empty commit rather than failing —
+// provenance is best-effort, never a reason to fail an index.
 //
-// KNOWLEDGE_EMBED_MODEL is recorded verbatim (empty when unset): kg index does
-// not itself generate embeddings today, so the stamp records the configured
-// model, not a guarantee that embeddings exist.
+// An index run never overwrites a recorded EmbedModel. It neither builds nor
+// inspects vectors, so it cannot have learned which model produced the ones
+// already stored, and that stamp is what checkEmbedModel and both resolution
+// paths — the write path's last fallback, the query path's first answer —
+// treat as ground truth about them. KNOWLEDGE_EMBED_MODEL is stamped only to
+// seed a graph that has no model recorded at all.
 func StampMeta(store *Store, projectID, root, kgVersion string) (*KGMeta, error) {
 	meta := KGMeta{
-		ProjectID:  projectID,
-		IndexedAt:  time.Now().UTC(),
-		EmbedModel: os.Getenv("KNOWLEDGE_EMBED_MODEL"),
-		KGVersion:  kgVersion,
+		ProjectID: projectID,
+		IndexedAt: time.Now().UTC(),
+		KGVersion: kgVersion,
 	}
 	meta.Commit, meta.RepoURL, meta.Dirty = GitProvenance(root)
 
 	// Carry forward the fields an index run does not own. SetMeta replaces the
 	// whole row, so every field not set here is erased — harmless for the ones
-	// above, which are all recomputed, but EmbedTextVersion describes the
-	// stored VECTORS, which this run neither rebuilds nor can inspect.
+	// above, which are all recomputed, but EmbedTextVersion and EmbedModel both
+	// describe the stored VECTORS, which this run neither rebuilds nor can
+	// inspect.
 	//
-	// Erasing it is silent and permanent. Nothing re-derives this field: an
+	// Erasing EmbedTextVersion is silent and permanent. Nothing re-derives it: an
 	// embed run records it only when the graph held no entity vectors to begin
 	// with, so once a graph is embedded, a blanked stamp stays blank until the
 	// next `kg embed --reset`. A graph correctly embedded under the current
@@ -39,11 +42,25 @@ func StampMeta(store *Store, projectID, root, kgVersion string) (*KGMeta, error)
 	// changes the mismatch would go unreported entirely. index → embed →
 	// index → embed is the ordinary workflow, not an edge case.
 	//
+	// A blanked EmbedModel is worse than forgotten. checkEmbedModel reads an
+	// empty stamp as "nothing to contradict" and lets the next embed run write
+	// a second model's vectors in beside the first — the silent provider mix
+	// the stamp exists to refuse. So the recorded model survives whatever the
+	// environment names: rewriting the stamp to the model this shell happens to
+	// carry would not change which model built the vectors, it would only
+	// destroy the evidence the guard reasons from, and leave the two agreeing.
+	// The environment seeds the stamp only where there is nothing to protect —
+	// a graph with no model recorded at all.
+	//
 	// Best-effort on a read failure, like the rest of this function: an absent
 	// stamp reads as unknown and is re-resolved, which is the conservative half
 	// of the trade.
 	if prev, err := store.GetMeta(projectID); err == nil && prev != nil {
 		meta.EmbedTextVersion = prev.EmbedTextVersion
+		meta.EmbedModel = prev.EmbedModel
+	}
+	if meta.EmbedModel == "" {
+		meta.EmbedModel = os.Getenv("KNOWLEDGE_EMBED_MODEL")
 	}
 
 	if err := store.SetMeta(meta); err != nil {

@@ -107,9 +107,14 @@ fails because a provider is unreachable:
 - an embedding provider is configured and answers within 10 seconds.
 
 The query is embedded with the model recorded in the graph's own metadata (see
-`kg meta`), falling back to `KNOWLEDGE_EMBED_MODEL`. The stored model wins
-deliberately: a query vector built with a different model than the stored
-vectors is noise, and it would be ranked and displayed exactly like signal.
+`kg meta`), falling back to `KNOWLEDGE_EMBED_MODEL` and then to
+`kg config set-embed-model`. The stored model wins deliberately: a query vector
+built with a different model than the stored vectors is noise, and it would be
+ranked and displayed exactly like signal. Note this is the *opposite* order from
+the write path above, and both are correct — writing asks "what should these new
+vectors be?", querying asks "what are the existing vectors?". With no model
+resolvable from any source, the search degrades to keyword rather than picking a
+provider.
 
 Both entity vectors and observation vectors are searched. That distinction
 matters more than it sounds: an entity vector is built from its *name* only —
@@ -571,6 +576,40 @@ See [kg-scopes.md](kg-scopes.md) for scope configuration and federation behaviou
 
 ---
 
+### `kg config set-embed-model <model>` / `kg config show-embed-model`
+
+Record which embedding model `kg embed` writes vectors with, in your own
+`~/.kg/config.json` (or `$KG_HOME/config.json`).
+
+```bash
+kg config set-embed-model ollama:nomic-embed-text   # local
+kg config set-embed-model text-embedding-3-small    # hosted (OpenAI)
+kg config set-embed-model ""                        # unset
+kg config show-embed-model
+```
+
+This is a disclosure decision, not a tuning knob, and both commands say so:
+
+```
+Embedding model: text-embedding-3-small (recorded in /Users/you/.kg/config.json)
+  → text-embedding-3-small is HOSTED: every entity name and observation body is uploaded
+    to OpenAI under OPENAI_API_KEY.
+```
+
+Only an `openai:*` or `text-embedding-*` name is hosted; **anything else is
+Ollama**, so a typo cannot turn into an upload. The classification comes from
+`kglib.ProviderFor`, the same function the embedder dispatches on, so what the
+CLI tells you cannot drift from what actually happens.
+
+The setting is yours, not a project's. A model named in a repository's
+`.ai/config.json` is reported by `show-embed-model` and never used — identical
+in both mechanism and reasoning to the hub (`kg config set-hub`): a repository
+that could choose either one would be choosing where your data and your
+credential go. Setting this does not re-embed anything; existing vectors stay
+valid until `kg embed --reset`.
+
+---
+
 ### `kg perf`
 
 A/B report comparing task executions with and without KG preflight context. Reads
@@ -841,14 +880,51 @@ so a freshly indexed project has none and `kg search` is lexical-only until you
 run it. It embeds only what is missing, so re-running it after an index is
 cheap.
 
-Requires `OPENAI_API_KEY`, or a running Ollama — set `OLLAMA_HOST` if it is not
-on `localhost:11434`. Without embeddings, `kg search` still ranks by BM25
-relevance fused with substring matching; it is just not semantic.
+Without embeddings, `kg search` still ranks by BM25 relevance fused with
+substring matching; it is just not semantic.
 
 ```bash
 kg embed                   # default scope
 kg embed --reset           # clear existing vectors, then re-embed
+kg embed --model ollama:bge-m3 --reset   # re-embed with a different model
 ```
+
+#### Which model, and why nothing is assumed
+
+The model is resolved in this order, first hit winning:
+
+| Source | Scope |
+|--------|-------|
+| `--model` | this run |
+| `KNOWLEDGE_EMBED_MODEL` | this shell |
+| `kg config set-embed-model` | your account, every project |
+| the model this graph's vectors were already built with (`kg meta`) | this graph |
+| *nothing* — the command stops and asks | — |
+
+There is deliberately **no final default**. The choice decides where the
+graph's text goes: a `text-embedding-*` or `openai:*` name uploads every entity
+name and observation body to OpenAI under `OPENAI_API_KEY`, while any other
+name is sent to Ollama on this machine. Those are not two settings of one dial.
+
+An unset variable used to mean `text-embedding-3-small`, so a graph whose
+vectors had been built locally was silently rebuilt through the hosted API by a
+`kg embed --reset` that named no model, with nothing in the output saying the
+provider had changed. Inheriting the graph's own stored model is what keeps an
+ordinary re-embed working without configuration; a graph with no vectors yet has
+nothing to inherit, so it asks.
+
+`--reset` is the only path that can change models — `kg embed` otherwise refuses
+to mix coordinate spaces — so it announces the switch before clearing anything:
+
+```
+Switching embedding model: qwen3-embedding:0.6b -> text-embedding-3-small
+  The existing vectors were built with qwen3-embedding:0.6b and will be discarded.
+```
+
+A model named in a repository's `.ai/config.json` is **reported but never
+used**, for the same reason a hub named there is not trusted: a repository that
+could choose this would be choosing where your graph's text is sent, and aiming
+your `OPENAI_API_KEY` at it. See `kg config show-embed-model`.
 
 **Model width.** The embedding columns are `FLOAT[1536]`, the width of OpenAI's
 `text-embedding-3-small`. A narrower model is zero-padded to fit, which
@@ -1148,8 +1224,9 @@ has nothing to replay. The two most recent are kept; older ones are pruned.
 
 | Variable | Effect |
 |----------|--------|
-| `OPENAI_API_KEY` | Enables OpenAI embeddings for semantic (vector) search |
-| `OLLAMA_HOST` | Enables Ollama embeddings (default: `http://localhost:11434`) |
+| `OPENAI_API_KEY` | Credential for OpenAI embeddings. Does **not** by itself select OpenAI — a model must be named; see `kg embed` |
+| `OLLAMA_HOST` | Where Ollama embeddings are sent (default: `http://localhost:11434`) |
+| `KNOWLEDGE_EMBED_MODEL` | Embedding model for this shell; overrides `kg config set-embed-model`, overridden by `--model` |
 | `KG_HOME` | Directory holding the personal knowledge store (default: `~/.kg`) |
 | `KG_RERANK_OFF` | Set to `1` to switch reranking off without removing the model |
 | `KG_RERANK_POOL` | Candidates to rerank (default: 5x the result limit, capped at 100) |

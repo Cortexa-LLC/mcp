@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/cortexa-llc/mcp/kglib"
@@ -236,5 +237,57 @@ func TestResolveEmbedModel_FallsBackToEnv(t *testing.T) {
 
 	if got := resolveEmbedModel(nil, "p"); got != "ollama:nomic-embed-text" {
 		t.Errorf("nil store: resolved %q; want the environment's model", got)
+	}
+}
+
+// TestResolveEmbedModelFallsBackToTheUserConfig covers the query side of the
+// "assume nothing" rule. Below the stamp, the query path consults the same
+// user-level setting the write path does — so a graph whose stamp predates the
+// model being recorded still resolves to something the user actually chose,
+// rather than to whatever a hosted default would have been.
+func TestResolveEmbedModelFallsBackToTheUserConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("KG_HOME", home)
+	t.Setenv("KNOWLEDGE_EMBED_MODEL", "")
+	if err := os.WriteFile(filepath.Join(home, "config.json"),
+		[]byte(`{"embedModel": "ollama:from-user-config"}`), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	if got := resolveEmbedModel(&stubEmbedSource{has: true, meta: nil}, "p"); got != "ollama:from-user-config" {
+		t.Errorf("resolved %q; want the user's configured model", got)
+	}
+
+	// The stamp still outranks it: only the stored model can produce a query
+	// vector in the coordinate space the stored vectors occupy.
+	stamped := &stubEmbedSource{has: true, meta: &kglib.KGMeta{EmbedModel: "qwen3-embedding:0.6b"}}
+	if got := resolveEmbedModel(stamped, "p"); got != "qwen3-embedding:0.6b" {
+		t.Errorf("resolved %q; the user config overrode the graph's own stamp", got)
+	}
+}
+
+// TestSearchEmbeddingNeverInventsAProvider pins that an unresolvable model
+// degrades to keyword instead of reaching for a default.
+//
+// It asserts the provider is never CONSTRUCTED, not merely that nil came back:
+// nil is also what a failed network call returns, so a test asserting only the
+// nil would pass while the query text was being uploaded to a provider nobody
+// configured.
+func TestSearchEmbeddingNeverInventsAProvider(t *testing.T) {
+	t.Setenv("KG_HOME", t.TempDir())
+	t.Setenv("KNOWLEDGE_EMBED_MODEL", "")
+	t.Setenv("OPENAI_API_KEY", "sk-test-key")
+
+	original := newEmbedderForModel
+	newEmbedderForModel = func(model string) (Embedder, error) {
+		t.Errorf("built an embedder for %q with no model configured", model)
+		return nil, os.ErrInvalid
+	}
+	t.Cleanup(func() { newEmbedderForModel = original })
+
+	// A graph that HAS vectors but no recorded model: the probe passes, so the
+	// only thing standing between this and a provider call is the empty model.
+	if got := SearchEmbedding(&stubEmbedSource{has: true, meta: nil}, "p", "a query"); got != nil {
+		t.Errorf("SearchEmbedding() = %v, want nil (keyword only)", got)
 	}
 }

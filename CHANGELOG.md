@@ -9,6 +9,48 @@ everything below it is unreleased.
 
 ## [Unreleased]
 
+### Changed
+
+- **The embedding model is now configured, never assumed — and a repository cannot
+  choose it.** `kg embed` resolves the model from `--model`, then
+  `KNOWLEDGE_EMBED_MODEL`, then the new `kg config set-embed-model`, then the model
+  the graph's existing vectors were already built with. With none of those it stops
+  and names both ways to proceed, rather than picking a provider.
+  - **Why this is not a preference.** The model decides *where the graph's text
+    goes*: a `text-embedding-*` or `openai:*` name uploads every entity name and
+    observation body to OpenAI under `OPENAI_API_KEY`; anything else goes to Ollama
+    on the local machine. An unset `KNOWLEDGE_EMBED_MODEL` used to mean
+    `text-embedding-3-small`, so a graph whose 2,452 vectors had been built locally
+    was rebuilt through the hosted API by a `kg embed --reset` that named no model —
+    observed, not hypothetical — and nothing in the output said the provider had
+    changed. The stamp had to be read back afterwards to find out.
+  - Inheriting the graph's own stored model is what keeps an ordinary re-embed
+    working with nothing configured. A graph with no vectors has nothing to inherit,
+    which is the only case that now asks.
+  - `kg embed --reset` **announces a model switch** before clearing anything. It is
+    the only path that can change models at all — the mixing guard refuses otherwise
+    — so it is the only path where the change needed announcing.
+  - The summary line now names the source as well as the model
+    (`... with qwen3-embedding:0.6b (from $KNOWLEDGE_EMBED_MODEL)...`), because
+    "which thing do I change?" is the question a surprising model raises.
+  - **A model named in a repository's `.ai/config.json` is reported but never used.**
+    This is the hub-URL doctrine applied to a second ambient credential: a repository
+    travels with a checkout, so honouring that key would let a repo aim the user's
+    `OPENAI_API_KEY` at a destination it chose, and send the user's graph text there.
+    `kg config show-embed-model` surfaces the suggestion so it can be adopted
+    deliberately.
+  - Query-side resolution gains the same user-level fallback below the stamp, and an
+    unresolvable model now degrades to keyword search instead of constructing a
+    default provider.
+
+- **`kglib.NewEmbedder("")` is an error rather than `text-embedding-3-small`**, and
+  `kglib.NewEmbedderFromEnv` is **removed** (breaking, library-level). The empty
+  model was the mechanism of the behaviour above: a default that read as a
+  configuration gap but acted as an instruction to upload. `kglib.ProviderFor` is
+  new and exported, so a caller can tell a user whether a model name means local or
+  hosted using the same dispatch the embedder performs — one rule, not two that can
+  drift.
+
 ### Added
 
 - **Cross-encoder reranking, opt-in and in-process.** A `Reranker` re-scores the top
@@ -260,6 +302,40 @@ everything below it is unreleased.
   same inference into a false alarm on a current graph. Recording only what was observed
   and deriving the rest where it is read is the trade taken deliberately; run `kg meta`
   after upgrading.
+- **`kg index` no longer erases the record of which model a graph's vectors were built
+  with.** The sibling of the recipe bug below, in the same full-row replace, and a worse
+  one: `KGMeta.EmbedModel` is what the mixing guard reasons from, and it reads an empty
+  stamp as "nothing to contradict" without even asking whether the graph holds vectors.
+  So an ordinary `kg index` with `KNOWLEDGE_EMBED_MODEL` unset — the expected steady
+  state now that the model is configured persistently — blanked the stamp, and the next
+  `kg embed` wrote a second model's vectors in beside the first with no warning and no
+  refusal. That is the exact failure this release exists to close, reached through the
+  index path instead of the embed one. An index run now keeps whatever model is
+  recorded, whatever the environment says: it neither builds nor inspects vectors, so it
+  cannot have learned otherwise, and rewriting the stamp to the model the shell happens
+  to name would only destroy the evidence the guard runs on while leaving the two to
+  agree. The environment still seeds the stamp for a graph with no model recorded at
+  all, which is the one case with nothing to protect.
+- **`kg embed --reset` no longer announces a model switch that is not happening.** The
+  stamp holds the embedder's own model name, with the provider prefix already stripped,
+  while the resolved side holds the string the user configured — so a graph embedded
+  under `kg config set-embed-model ollama:qwen3-embedding:0.6b` reported
+  `Switching embedding model: qwen3-embedding:0.6b -> ollama:qwen3-embedding:0.6b`, with
+  its warning that the existing vectors would be discarded, over a pure difference in
+  spelling. Both sides are now compared as a resolved provider and model name, and still
+  displayed as written. A warning worth anything here is one that fires only on a real
+  switch.
+- **The mixing guard no longer refuses a graph over that same spelling difference.** The
+  two sides of `checkEmbedModel` are normally both trimmed, but a legacy graph — vectors
+  and no stamp, the state the check was written for — gets its stamp seeded from
+  `KNOWLEDGE_EMBED_MODEL` verbatim by the next `kg index`. A prefixed spelling there made
+  the following `kg embed` refuse with "this graph was embedded with X and you are using
+  Y" naming the same Ollama model twice, and recommend a `kg embed --reset` that would
+  have discarded good vectors.
+- **`kg config show-embed-model` no longer reports an override of nothing.** With a model
+  in `$KNOWLEDGE_EMBED_MODEL` and none configured, the report printed "Overridden in this
+  shell by ..." directly under "none configured". It now says the shell *supplied* the
+  model, and that nothing persists beyond it.
 - **`kg index` no longer erases the embed-text recipe stamp.** `SetMeta` replaces the
   whole provenance row, and the index run rebuilt it from scratch — so a field only the
   embed path owns was dropped on every index. Nothing re-derives it: an embed run

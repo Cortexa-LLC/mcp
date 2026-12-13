@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/cortexa-llc/mcp/kglib"
@@ -66,7 +67,15 @@ func SearchEmbedding(store embedModelSource, projectID, query string) []float32 
 		}
 	}
 
-	embedder, err := newEmbedderForModel(resolveEmbedModel(store, projectID))
+	model := resolveEmbedModel(store, projectID)
+	if model == "" {
+		// Nothing says which model these vectors are in, so there is no model
+		// a query vector could be built in. Returning nil degrades to keyword
+		// rather than picking a provider, which would both cost a request and
+		// send the query text somewhere nobody chose.
+		return nil
+	}
+	embedder, err := newEmbedderForModel(model)
 	if err != nil {
 		// No provider configured (the usual case: no OPENAI_API_KEY).
 		return nil
@@ -83,31 +92,51 @@ func SearchEmbedding(store embedModelSource, projectID, query string) []float32 
 }
 
 // resolveEmbedModel returns the model a query vector must be built with: the
-// one recorded in the graph's meta when there is one, and the environment's
-// otherwise.
+// one recorded in the graph's meta when there is one, then $KNOWLEDGE_EMBED_MODEL,
+// then the user's configured model, and "" when nothing names one.
 //
 // The stored model wins deliberately. Cosine distance between vectors from two
 // different models is meaningless, and their widths need not even match, so a
 // stale KNOWLEDGE_EMBED_MODEL in the shell would quietly turn semantic search
 // into noise — ranked and presented exactly like signal. Resolution is its own
 // function because that precedence is the part worth asserting directly: from
-// the outside, both choices fail the same way when neither provider answers.
+// the outside, every choice fails the same way when no provider answers.
+//
+// Below the stamp this is the write path's chain minus its two ends: no
+// --model, because a query has no flag to carry one, and no final error,
+// because an unresolvable model here degrades to keyword search rather than
+// failing — SearchEmbedding returns nil, which is the behaviour every caller
+// had before query embedding existed. The stamp sits FIRST here and last
+// there, which is not an inconsistency: writing asks what these new vectors
+// should be, querying asks what the existing ones already are. See
+// ResolveEmbedModelForWrite in embed_model.go.
 func resolveEmbedModel(store embedModelSource, projectID string) string {
-	env := os.Getenv("KNOWLEDGE_EMBED_MODEL")
-	if store == nil {
+	if store != nil {
+		if meta, err := store.GetMeta(projectID); err == nil && meta != nil && meta.EmbedModel != "" {
+			return meta.EmbedModel
+		}
+	}
+	// Below the stamp, the same sources the write path uses, in the same order
+	// — shell first, then the user's standing choice. A repository is not among
+	// them here either; see embed_model.go.
+	if env := strings.TrimSpace(os.Getenv(embedModelEnv)); env != "" {
 		return env
 	}
-	if meta, err := store.GetMeta(projectID); err == nil && meta != nil && meta.EmbedModel != "" {
-		return meta.EmbedModel
+	model, err := UserEmbedModel()
+	if err != nil {
+		return ""
 	}
-	return env
+	return model
 }
 
-// newEmbedderForModel builds an embedder for an explicit model name, falling
-// back to kglib's default when it is empty. Kept apart from
-// NewEmbedderFromEnv, which reads the model from the environment, because the
-// model a database was built with is not necessarily the one the environment
-// names — and for a query vector only the former is usable.
+// newEmbedderForModel builds an embedder for an explicit model name. An empty
+// name never reaches it: SearchEmbedding resolves the model first and returns
+// when nothing resolved, because there is no default to fall back to — kglib
+// refuses an empty model rather than choosing a provider.
+//
+// Still its own seam rather than resolution and construction in one, because
+// the model a database was built with is not necessarily the one the
+// environment names — and for a query vector only the former is usable.
 //
 // A var, not a func, so tests can substitute a provider. Every property worth
 // asserting here — that an unembedded graph is never embedded against, that

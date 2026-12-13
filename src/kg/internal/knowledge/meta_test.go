@@ -177,3 +177,115 @@ func TestStampMetaPreservesTheEmbedTextRecipe(t *testing.T) {
 		t.Error("IndexedAt is zero; StampMeta must still record the index time")
 	}
 }
+
+// `kg index` must not erase — or rewrite — the record of which model built a
+// graph's vectors.
+//
+// The same full-row replace as above, on the field the mixing guard reasons
+// from. checkEmbedModel reads an empty EmbedModel as "nothing to contradict"
+// and returns nil without even asking whether the graph holds vectors, so a
+// blanked stamp lets the next `kg embed` write a second model's vectors in
+// beside the first — silently, which is the failure the stamp exists to
+// prevent.
+//
+// Rewriting it from the environment is the same hole with one more step: a
+// stamp overwritten to match the model about to run makes the guard see two
+// values that agree, and it mixes just as silently while the evidence of what
+// actually built the vectors is gone. An index run neither builds nor inspects
+// vectors, so it has learned nothing that could justify either write. The
+// environment seeds the stamp only for a graph with no model recorded at all.
+func TestStampMetaPreservesTheEmbedModel(t *testing.T) {
+	const stamped = "ollama:bge-m3"
+
+	// A recorded model survives an index run with nothing in the environment.
+	t.Run("with no model in the environment", func(t *testing.T) {
+		store := newMetaTestStore(t)
+		repo := newTestGitRepo(t)
+		const pid = "proj-model-unset"
+		t.Setenv("KNOWLEDGE_EMBED_MODEL", "")
+
+		if err := store.SetMeta(KGMeta{ProjectID: pid, EmbedModel: stamped}); err != nil {
+			t.Fatalf("SetMeta: %v", err)
+		}
+		if _, err := StampMeta(store, pid, repo, "1.2.3"); err != nil {
+			t.Fatalf("StampMeta: %v", err)
+		}
+
+		meta := readBackMeta(t, store, pid)
+		if meta.EmbedModel != stamped {
+			t.Errorf("EmbedModel = %q after an index run, want %q preserved. An index "+
+				"does not build or inspect vectors, so it cannot know which model made "+
+				"them and must not drop the record of it. checkEmbedModel reads an empty "+
+				"stamp as nothing to contradict and returns nil without checking whether "+
+				"the graph holds vectors at all, so the next `kg embed` writes a second "+
+				"model's vectors in beside the first with no warning and no refusal",
+				meta.EmbedModel, stamped)
+		}
+		// The fields StampMeta does own must still be written.
+		if meta.KGVersion != "1.2.3" {
+			t.Errorf("KGVersion = %q, want %q", meta.KGVersion, "1.2.3")
+		}
+		if meta.IndexedAt.IsZero() {
+			t.Error("IndexedAt is zero; StampMeta must still record the index time")
+		}
+	})
+
+	// And survives one with a DIFFERENT model in the environment, which is the
+	// half a "only write when the env var is set" fix would miss.
+	t.Run("with a different model in the environment", func(t *testing.T) {
+		store := newMetaTestStore(t)
+		repo := newTestGitRepo(t)
+		const pid = "proj-model-env"
+		t.Setenv("KNOWLEDGE_EMBED_MODEL", "text-embedding-3-small")
+
+		if err := store.SetMeta(KGMeta{ProjectID: pid, EmbedModel: stamped}); err != nil {
+			t.Fatalf("SetMeta: %v", err)
+		}
+		if _, err := StampMeta(store, pid, repo, "1.2.3"); err != nil {
+			t.Fatalf("StampMeta: %v", err)
+		}
+
+		meta := readBackMeta(t, store, pid)
+		if meta.EmbedModel != stamped {
+			t.Errorf("EmbedModel = %q after an index run, want %q kept. The environment "+
+				"says nothing about which model built the vectors already stored, and "+
+				"overwriting the stamp with the one about to run is worse than blanking "+
+				"it: checkEmbedModel then compares a stamp that matches the new model, "+
+				"stops refusing, and mixes two models' vectors silently -- having "+
+				"destroyed the only evidence of what the first model was",
+				meta.EmbedModel, stamped)
+		}
+	})
+
+	// The seeding case, which is what the environment is still read for: a
+	// graph with no model recorded has nothing to protect.
+	t.Run("seeds a graph with no model recorded", func(t *testing.T) {
+		store := newMetaTestStore(t)
+		repo := newTestGitRepo(t)
+		const pid = "proj-model-seed"
+		t.Setenv("KNOWLEDGE_EMBED_MODEL", "text-embedding-3-small")
+
+		if _, err := StampMeta(store, pid, repo, "1.2.3"); err != nil {
+			t.Fatalf("StampMeta: %v", err)
+		}
+
+		meta := readBackMeta(t, store, pid)
+		if meta.EmbedModel != "text-embedding-3-small" {
+			t.Errorf("EmbedModel = %q, want the environment's %q stamped. Protecting a "+
+				"recorded model must not stop a graph that has none from recording one",
+				meta.EmbedModel, "text-embedding-3-small")
+		}
+	})
+}
+
+func readBackMeta(t *testing.T, store *Store, projectID string) *KGMeta {
+	t.Helper()
+	meta, err := store.GetMeta(projectID)
+	if err != nil {
+		t.Fatalf("GetMeta: %v", err)
+	}
+	if meta == nil {
+		t.Fatal("GetMeta returned no stamp after StampMeta")
+	}
+	return meta
+}

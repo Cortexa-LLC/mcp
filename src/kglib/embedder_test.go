@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 )
@@ -19,11 +18,20 @@ func TestNewEmbedder(t *testing.T) {
 		wantModel string
 	}{
 		{
-			name:      "default to OpenAI",
-			apiKey:    "test-key",
-			model:     "",
-			wantErr:   false,
-			wantModel: "text-embedding-3-small",
+			// An empty model is refused rather than defaulting to OpenAI.
+			// It defaulted once, and that default was a silent instruction to
+			// upload the caller's text whenever OPENAI_API_KEY happened to be
+			// set — see NewEmbedder's doc comment.
+			name:    "empty model is an error, not a default",
+			apiKey:  "test-key",
+			model:   "",
+			wantErr: true,
+		},
+		{
+			name:    "blank model is an error too",
+			apiKey:  "test-key",
+			model:   "   ",
+			wantErr: true,
 		},
 		{
 			name:      "explicit OpenAI model",
@@ -268,58 +276,58 @@ func TestOllamaEmbedder(t *testing.T) {
 	})
 }
 
-func TestNewEmbedderFromEnv(t *testing.T) {
+func TestProviderFor(t *testing.T) {
+	// The direction that matters is hosted-vs-local. A name the UI calls local
+	// being dispatched as hosted is an upload that cannot be taken back, so
+	// each case asserts the provider, not just the trimmed name.
 	tests := []struct {
-		name      string
-		envModel  string
-		envAPIKey string
-		wantModel string
-		wantErr   bool
+		model        string
+		wantProvider EmbedProvider
+		wantName     string
 	}{
-		{
-			name:      "default with API key",
-			envModel:  "",
-			envAPIKey: "test-key",
-			wantModel: "text-embedding-3-small",
-			wantErr:   false,
-		},
-		{
-			name:      "custom OpenAI model",
-			envModel:  "text-embedding-3-large",
-			envAPIKey: "test-key",
-			wantModel: "text-embedding-3-large",
-			wantErr:   false,
-		},
-		{
-			name:      "Ollama model",
-			envModel:  "ollama:nomic-embed-text",
-			envAPIKey: "",
-			wantModel: "nomic-embed-text",
-			wantErr:   false,
-		},
+		{"text-embedding-3-small", ProviderOpenAI, "text-embedding-3-small"},
+		{"text-embedding-3-large", ProviderOpenAI, "text-embedding-3-large"},
+		{"openai:anything", ProviderOpenAI, "anything"},
+		{"ollama:nomic-embed-text", ProviderOllama, "nomic-embed-text"},
+		{"nomic-embed-text", ProviderOllama, "nomic-embed-text"},
+		{"bge-m3", ProviderOllama, "bge-m3"},
+		{"qwen3-embedding:0.6b", ProviderOllama, "qwen3-embedding:0.6b"},
+		// A typo must not become an upload: anything unrecognised is local.
+		{"text-embeddings-3-small", ProviderOllama, "text-embeddings-3-small"},
+		{"custom-model", ProviderOllama, "custom-model"},
 	}
-
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Set environment variables
-			if tt.envModel != "" {
-				os.Setenv("KNOWLEDGE_EMBED_MODEL", tt.envModel)
-				defer os.Unsetenv("KNOWLEDGE_EMBED_MODEL")
+		t.Run(tt.model, func(t *testing.T) {
+			provider, name := ProviderFor(tt.model)
+			if provider != tt.wantProvider {
+				t.Errorf("ProviderFor(%q) provider = %q, want %q", tt.model, provider, tt.wantProvider)
 			}
-			if tt.envAPIKey != "" {
-				os.Setenv("OPENAI_API_KEY", tt.envAPIKey)
-				defer os.Unsetenv("OPENAI_API_KEY")
+			if name != tt.wantName {
+				t.Errorf("ProviderFor(%q) name = %q, want %q", tt.model, name, tt.wantName)
 			}
-
-			embedder, err := NewEmbedderFromEnv()
-			if (err != nil) != tt.wantErr {
-				t.Errorf("NewEmbedderFromEnv() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-
-			if err == nil && embedder.Model() != tt.wantModel {
-				t.Errorf("NewEmbedderFromEnv() model = %v, want %v", embedder.Model(), tt.wantModel)
+			if got := provider.Hosted(); got != (tt.wantProvider == ProviderOpenAI) {
+				t.Errorf("ProviderFor(%q).Hosted() = %v", tt.model, got)
 			}
 		})
+	}
+}
+
+// TestProviderForAgreesWithNewEmbedder pins the two together. ProviderFor is
+// exported so a CLI can TELL the user where their text will go; if it ever
+// disagreed with the dispatch NewEmbedder actually performs, the CLI would be
+// confidently wrong about exactly the thing that cannot be undone.
+func TestProviderForAgreesWithNewEmbedder(t *testing.T) {
+	for _, model := range []string{
+		"text-embedding-3-small", "openai:x", "ollama:y", "bge-m3", "custom-model",
+	} {
+		provider, _ := ProviderFor(model)
+		// An OpenAI dispatch is observable without a network call: it is the
+		// only one that requires an API key.
+		_, err := NewEmbedder("", model)
+		gotHosted := err != nil
+		if gotHosted != provider.Hosted() {
+			t.Errorf("model %q: ProviderFor says hosted=%v, but NewEmbedder with no key err=%v",
+				model, provider.Hosted(), err)
+		}
 	}
 }
