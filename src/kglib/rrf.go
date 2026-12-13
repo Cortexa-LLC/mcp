@@ -109,11 +109,25 @@ func fuseRRF(legs []rrfLeg, entities map[string]*Entity) []*SearchResult {
 	matchedBy := make(map[string][]string, len(entities))
 
 	for _, leg := range legs {
+		// One placement per ID per leg. A leg that repeats a row would
+		// otherwise be scored twice, at two different ranks, manufacturing the
+		// cross-leg agreement signal that is the whole output of RRF — from a
+		// single leg agreeing with itself. The first occurrence is kept because
+		// it is the leg's own best placement for that row.
+		//
+		// Scoped to the leg, not to the fusion: an ID found by several legs
+		// must still accumulate, since that agreement is the signal.
+		placed := make(map[string]bool, len(leg.ids))
+
 		for i, id := range leg.ids {
 			entity, ok := entities[id]
 			if !ok || entity == nil {
 				continue
 			}
+			if placed[id] {
+				continue
+			}
+			placed[id] = true
 
 			rank := leg.uniformRank
 			if rank == 0 {
@@ -205,6 +219,10 @@ type RankedList struct {
 // should pass their highest-priority source first. Observations travel with
 // that copy rather than being refetched, since this package cannot know which
 // database to refetch them from.
+//
+// A limit of zero or less means no limit: every fused result is returned. That
+// is this codebase's convention for a limit, and it is the useful reading here
+// — a caller that wants nothing does not call a fusion.
 func FuseRankedLists(lists []RankedList, limit int) []*SearchResult {
 	entities := map[string]*Entity{}
 	originals := map[string]*SearchResult{}

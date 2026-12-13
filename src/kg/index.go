@@ -221,12 +221,16 @@ func indexScopeDB(root, aiDir, scopeName string, missingPKHint *bool) error {
 	// read-write open can create it, and `kg search` opens read-only, so this
 	// is the only place it can happen without a separate command.
 	//
-	// Non-fatal: BM25 is an opt-in search leg (`kg search --bm25`), so a
-	// failure here must not fail an otherwise good index. Kuzu maintains the
-	// index across the COPY bulk loads above, so creating it once is enough —
-	// it does not need dropping and rebuilding per run.
+	// Non-fatal, though BM25 is no longer optional: it is one of `kg search`'s
+	// fused ranking legs and is always on. A graph without the full-text index
+	// falls back to the legacy summed ranking, so a failure here degrades
+	// search rather than breaking it, and must not fail an otherwise good
+	// index. Kuzu maintains the index across the COPY bulk loads above, so
+	// creating it once is enough — it does not need dropping and rebuilding
+	// per run.
 	if err := store.EnsureFTSIndexes(); err != nil {
-		fmt.Printf("Warning: building the BM25 full-text index failed (kg search --bm25 will be unavailable): %v\n", err)
+		fmt.Printf("Warning: building the BM25 full-text index failed (kg search "+
+			"will fall back to its legacy ranking for this graph): %v\n", err)
 	}
 
 	// Stamp provenance so the database records which commit it reflects

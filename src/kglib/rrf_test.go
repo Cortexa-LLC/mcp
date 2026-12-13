@@ -317,3 +317,44 @@ func TestFuseRankedListsCountsAnEntityOncePerSource(t *testing.T) {
 			"value means the repeated row was scored twice", got[0].Score, want)
 	}
 }
+
+// The same invariant one level down, in fuseRRF itself.
+//
+// FuseRankedLists dedups before it builds its legs, but it is not fuseRRF's
+// only caller: the BM25 fusion and the federated fusion build legs of their
+// own. A leg that repeats a row would be scored twice, at two different ranks,
+// which manufactures a cross-leg agreement signal out of one leg agreeing with
+// itself — so the guard belongs where every caller gets it.
+func TestFuseRRFCountsAnIDOncePerLeg(t *testing.T) {
+	entities := reg(pub("dup"), pub("other"))
+	results := fuseRRF([]rrfLeg{
+		{name: "repeats", ids: []string{"dup", "other", "dup"}},
+	}, entities)
+
+	if len(results) != 2 {
+		t.Fatalf("got %d results, want 2 — the repeated ID must appear once", len(results))
+	}
+
+	// Only the best (first) placement counts: rank 1, not rank 1 plus rank 3.
+	// Computed from rrfK rather than written out, so the test pins the rule and
+	// not the constant's current value.
+	want := 1.0 / (rrfK + 1)
+	if got := scoreOf(t, results, "dup"); got != want {
+		t.Errorf("dup scored %v, want exactly %v — its first placement alone. The "+
+			"double-counted score would be %v", got, want, want+1.0/(rrfK+3))
+	}
+}
+
+// A limit of zero or less means no limit, which is the documented contract and
+// the opposite of what "limit" suggests to a reader who has not read it.
+func TestFuseRankedListsTreatsANonPositiveLimitAsNoLimit(t *testing.T) {
+	results := []*SearchResult{{Entity: pub("a")}, {Entity: pub("b")}, {Entity: pub("c")}}
+
+	for _, limit := range []int{0, -1} {
+		got := FuseRankedLists([]RankedList{{Name: "only", Results: results}}, limit)
+		if len(got) != len(results) {
+			t.Errorf("FuseRankedLists(..., %d) returned %d results, want all %d — a "+
+				"non-positive limit means unlimited, not empty", limit, len(got), len(results))
+		}
+	}
+}

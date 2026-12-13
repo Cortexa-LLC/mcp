@@ -20,9 +20,10 @@ import (
 // be worse on every query tried. The cost of finding that out was an hour; with
 // this it would have been a minute.
 //
-// It deliberately calls the kglib functions rather than shelling out to
-// `kg search --bm25`, so it keeps working when those flags are removed and the
-// fused ranking becomes the default.
+// It deliberately calls the kglib functions directly rather than shelling out
+// to `kg search` with a flag per ranking, which is why it still works now that
+// those flags are gone and the fused ranking is the default: a variant here is
+// a function call, not a command line.
 
 var (
 	cmpQueriesFile string
