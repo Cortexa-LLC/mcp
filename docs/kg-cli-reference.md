@@ -1109,6 +1109,7 @@ has nothing to replay. The two most recent are kept; older ones are pruned.
 | `KG_RERANK_POOL` | Candidates to rerank (default: 5x the result limit, capped at 100) |
 | `KG_RERANK_MODEL` / `KG_RERANK_VOCAB` | Use a model from an explicit path instead of discovery; both or neither |
 | `KG_RERANK_LOWERCASE` | Case folding for the explicit path only; discovery reads it from the model |
+| `KG_RERANK_LIB` | ONNX Runtime library for the explicit path only; overrides `ONNXRUNTIME_LIB` and the standard-location search. Ignored on the discovery path |
 | `ONNXRUNTIME_LIB` | Path to the ONNX Runtime shared library, if it is not in a standard location |
 | `KG_HUB_HOME` | Data directory for `kg hub serve` (default: `~/.kg-hub`) |
 | `KG_HUB_READ_TOKEN` | Read token: required by `kg hub serve` clients, sent by `kg hub list` |

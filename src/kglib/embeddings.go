@@ -20,17 +20,53 @@ const maxEmbedBatch = 512
 
 // BatchEmbed processes all un-embedded entities and observations in a project.
 //
-// Three guards run before any text is sent, because each failure they prevent
-// is one that would otherwise surface late, after work has been paid for:
-// the embedder's width must fit the column, the model must match whatever
-// already embedded this graph, and the returned vectors must line up with the
-// texts that produced them.
+// Three guards stand between an embedder and the graph, because each failure
+// they prevent is one that would otherwise surface late, after work has been
+// paid for: the embedder's width must fit the column and the model must match
+// whatever already embedded this graph — both checked before any text is sent —
+// and the returned vectors must line up with the texts that produced them,
+// which can only be checked as each batch comes back.
 func (s *Store) BatchEmbed(ctx context.Context, projectID string, embedder Embedder) error {
 	if err := checkEmbedderDimensions(embedder); err != nil {
 		return err
 	}
 	if err := s.checkEmbedModel(projectID, embedder.Model()); err != nil {
 		return err
+	}
+
+	// Stamp the model before the FIRST vector of this run reaches the graph,
+	// not after the last one. embedInBatches writes each batch as it returns,
+	// so a run that fails partway leaves model A's vectors behind; stamping
+	// afterwards would leave them with no stamp at all, and checkEmbedModel
+	// reads a missing stamp as "nothing to contradict" -- so a retry with a
+	// different model would be allowed to embed the remainder into the same
+	// graph and then stamp it as model B. That graph mixes two coordinate
+	// spaces with no trace of having done so, which is the exact failure the
+	// stamp exists to prevent.
+	//
+	// Stamping first is safe in the other direction: if the run then writes
+	// nothing at all, the stamp describes no vectors, and checkEmbedModel
+	// already handles that case by consulting HasEmbeddings rather than
+	// trusting the stamp alone.
+	//
+	// What is recorded is the model that actually produced these vectors. The
+	// stamp written at index time comes from KNOWLEDGE_EMBED_MODEL in the
+	// environment, which is an intention rather than a fact: it is set before
+	// anything is embedded and stays whatever it was even if `kg embed` then
+	// ran with a different model. Search resolves the query model from this
+	// field, so a stamp that does not describe the stored vectors silently
+	// produces query vectors from the wrong model — noise, ranked and displayed
+	// exactly like signal.
+	stamped := false
+	stampModel := func() error {
+		if stamped {
+			return nil
+		}
+		if err := s.recordEmbedModel(projectID, embedder.Model()); err != nil {
+			return fmt.Errorf("record embedding model: %w", err)
+		}
+		stamped = true
+		return nil
 	}
 
 	entities, err := s.GetUnembeddedEntities(projectID)
@@ -43,6 +79,12 @@ func (s *Store) BatchEmbed(ctx context.Context, projectID string, embedder Embed
 			texts[i] = fmt.Sprintf("%s: %s", entity.Type, entity.Name)
 		}
 		if err := s.embedInBatches(ctx, embedder, texts, func(i int, vec []float32) error {
+			// Stamp, then write: the order is load-bearing. A failed stamp
+			// writes nothing, while a failed write leaves a stamp describing
+			// no vectors, which HasEmbeddings makes harmless.
+			if err := stampModel(); err != nil {
+				return err
+			}
 			// entity.ProjectID equals the projectID being embedded
 			// (GetUnembeddedEntities filters on it); passing it keeps
 			// SetEmbedding on this project's node and invalidates this
@@ -63,6 +105,11 @@ func (s *Store) BatchEmbed(ctx context.Context, projectID string, embedder Embed
 			obsTexts[i] = obs.Content
 		}
 		if err := s.embedInBatches(ctx, embedder, obsTexts, func(i int, vec []float32) error {
+			// Stamp before the write, as above: the entity leg may have had
+			// nothing to embed, so this can be the first vector of the run.
+			if err := stampModel(); err != nil {
+				return err
+			}
 			// projectID is the project BatchEmbed is embedding
 			// (GetUnembeddedObservations filtered on it), so it scopes the
 			// write to this project's observation rows.
@@ -72,18 +119,6 @@ func (s *Store) BatchEmbed(ctx context.Context, projectID string, embedder Embed
 		}
 	}
 
-	// Record which model actually produced these vectors. The stamp written at
-	// index time comes from KNOWLEDGE_EMBED_MODEL in the environment, which is
-	// an intention rather than a fact: it is set before anything is embedded
-	// and stays whatever it was even if `kg embed` then ran with a different
-	// model. Search resolves the query model from this field, so a stamp that
-	// does not describe the stored vectors silently produces query vectors from
-	// the wrong model — noise, ranked and displayed exactly like signal.
-	if len(entities) > 0 || len(observations) > 0 {
-		if err := s.recordEmbedModel(projectID, embedder.Model()); err != nil {
-			return fmt.Errorf("record embedding model: %w", err)
-		}
-	}
 	return nil
 }
 

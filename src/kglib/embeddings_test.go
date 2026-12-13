@@ -2,6 +2,9 @@ package kglib
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -225,5 +228,99 @@ func TestSetObservationEmbedding_ProjectScoped(t *testing.T) {
 	}
 	if len(unembedded) != 0 {
 		t.Errorf("correct-project write did not set the embedding: got %d un-embedded, want 0", len(unembedded))
+	}
+}
+
+// failAfterFirstBatch embeds one batch successfully and then fails, which is
+// what a network blip or a provider error looks like partway through a
+// multi-batch run.
+type failAfterFirstBatch struct {
+	name  string
+	dim   int
+	calls int
+}
+
+func (f *failAfterFirstBatch) Embed(_ context.Context, texts []string) ([][]float32, error) {
+	f.calls++
+	if f.calls > 1 {
+		return nil, errors.New("provider went away")
+	}
+	out := make([][]float32, len(texts))
+	for i := range out {
+		out[i] = make([]float32, f.dim)
+		for j := range out[i] {
+			out[i][j] = 0.01
+		}
+	}
+	return out, nil
+}
+
+func (f *failAfterFirstBatch) Dimensions() int { return f.dim }
+func (f *failAfterFirstBatch) Model() string   { return f.name }
+
+// A run that fails partway still leaves a stamp naming the model that wrote
+// the vectors it did write — and that stamp is what stops a retry with a
+// different model from mixing two coordinate spaces in one graph.
+//
+// The mechanics are the stamp's position relative to the first write; the
+// property is the refusal, so that is what is asserted. Stamping only after
+// the last batch leaves the partial vectors unstamped, and checkEmbedModel
+// reads a missing stamp as "nothing to contradict", so the retry is waved
+// through and the graph silently ends up holding both models' vectors.
+func TestBatchEmbedStampsTheModelBeforeAPartialRunCanLeaveVectorsUnstamped(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+
+	const projectID = "partial-embed-run"
+	// More than maxEmbedBatch, so embedInBatches makes a second call that the
+	// embedder fails — with the first batch already written to the graph.
+	for i := 0; i < maxEmbedBatch+64; i++ {
+		if _, err := store.CreateEntity(fmt.Sprintf("entity-%04d.go", i), "file", projectID); err != nil {
+			t.Fatalf("CreateEntity %d: %v", i, err)
+		}
+	}
+
+	first := &failAfterFirstBatch{name: "model-a", dim: 768}
+	if err := store.BatchEmbed(context.Background(), projectID, first); err == nil {
+		t.Fatal("BatchEmbed returned nil for a run whose second batch failed")
+	}
+	if first.calls < 2 {
+		t.Fatalf("the embedder was called %d times; the test needs a multi-batch run "+
+			"for the partial-failure window to exist at all", first.calls)
+	}
+
+	// The vectors from the first batch are in the graph, so the graph must say
+	// which model produced them.
+	hasVectors, err := store.HasEmbeddings(projectID)
+	if err != nil {
+		t.Fatalf("HasEmbeddings: %v", err)
+	}
+	if !hasVectors {
+		t.Fatal("the failed run wrote no vectors at all; there is nothing for a stamp " +
+			"to describe and this test proves nothing")
+	}
+	meta, err := store.GetMeta(projectID)
+	if err != nil || meta == nil {
+		t.Fatalf("GetMeta: %v, %v", meta, err)
+	}
+	if meta.EmbedModel != "model-a" {
+		t.Errorf("recorded model is %q, want model-a — vectors are in the graph, so "+
+			"the model that wrote them must be stamped even though the run failed",
+			meta.EmbedModel)
+	}
+
+	// The property that stamp exists for: a retry with a different model is
+	// refused rather than quietly embedding the remainder into the same graph.
+	second := &failAfterFirstBatch{name: "model-b", dim: 1024}
+	err = store.BatchEmbed(context.Background(), projectID, second)
+	if err == nil {
+		t.Fatal("a retry with a second model was allowed; the graph now mixes two " +
+			"embedding spaces with no trace of it")
+	}
+	for _, want := range []string{"model-a", "model-b"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal %q should name %q, so the operator can see which two "+
+				"models are involved", err, want)
+		}
 	}
 }

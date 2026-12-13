@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"sync"
 	"unicode"
 )
 
@@ -466,7 +467,11 @@ func (s *Store) fuseAttachAndRerank(
 	obsMap, err := s.batchGetObservations(ids, projectID, 3)
 	if err != nil {
 		// Degrade gracefully — empty observations rather than failing the
-		// search, as the keyword path does.
+		// search, as the keyword path does. Reported for the same reason the
+		// reranker fallback below is: results that silently arrive with no
+		// prose look like entities that have none.
+		log.Printf("search (project %s): fetching observations failed: %v; "+
+			"returning results without them", projectID, err)
 		obsMap = map[string][]*Observation{}
 	}
 
@@ -559,9 +564,22 @@ func (s *Store) collectBM25(query string, params map[string]any, entities map[st
 	return hits, nil
 }
 
+// unexpectedScoreType reports a score cell of an unhandled type once per
+// process.
+//
+// floatOrZero runs once per result row, so an unconditional log line would
+// turn a driver change into one message per hit of every query — thousands of
+// identical lines, which is its own kind of silence. One line names the type
+// and the problem; the rest add nothing.
+var unexpectedScoreType sync.Once
+
 // floatOrZero reads a BM25 score cell. Kuzu returns DOUBLE for score, but a
 // driver change to float32 should not silently zero every score, which is what
 // a bare type assertion would do.
+//
+// Any other type still degrades to zero — the fused ranking survives it,
+// falling back to the ID tiebreak — but it says so, because a BM25 leg scoring
+// every row zero looks exactly like a BM25 leg that found nothing.
 func floatOrZero(v any) float64 {
 	switch f := v.(type) {
 	case float64:
@@ -569,6 +587,10 @@ func floatOrZero(v any) float64 {
 	case float32:
 		return float64(f)
 	default:
+		unexpectedScoreType.Do(func() {
+			log.Printf("bm25: score cell has unexpected type %T; scoring every "+
+				"row 0, so ranking falls back to the id tiebreak", v)
+		})
 		return 0
 	}
 }

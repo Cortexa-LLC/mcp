@@ -63,11 +63,13 @@ type ONNXReranker struct {
 	tokenizer *WordPiece
 	maxLen    int
 	model     string
-	// inputCount is how many input tensors the loaded model declares. Read
-	// from the model rather than assumed: some cross-encoder exports take
-	// token_type_ids and some do not, and passing a tensor the model has no
-	// input for fails at Run with an error that does not name it.
-	inputCount int
+	// inputNames is the model's declared input names, in the order the session
+	// expects them. Order matters as much as count: an export whose graph
+	// inputs are ordered differently from BERT's canonical
+	// input_ids/attention_mask/token_type_ids would otherwise get each tensor
+	// bound to the wrong role and return confident, wrong scores rather than
+	// an error.
+	inputNames []string
 }
 
 // ortInit guards process-wide ONNX Runtime initialisation, which must happen
@@ -130,7 +132,7 @@ func NewONNXReranker(cfg ONNXRerankerConfig) (*ONNXReranker, error) {
 		tokenizer:  tokenizer,
 		maxLen:     maxLen,
 		model:      filepath.Base(cfg.ModelPath),
-		inputCount: len(inputs),
+		inputNames: inputs,
 	}, nil
 }
 
@@ -188,9 +190,16 @@ func (r *ONNXReranker) Rerank(ctx context.Context, query string, documents []str
 		types = append(types, widenInt32(t)...)
 	}
 
+	// Ordered before any tensor is allocated, so a model this tokenizer cannot
+	// feed fails without paying for the allocation first.
+	ordered, orderErr := orderBERTInputs(r.inputNames, ids, mask, types)
+	if orderErr != nil {
+		return nil, orderErr
+	}
+
 	shape := ort.NewShape(int64(batch), int64(r.maxLen))
-	inputs := make([]ort.Value, 0, 3)
-	for _, data := range [][]int64{ids, mask, types} {
+	inputs := make([]ort.Value, 0, len(ordered))
+	for _, data := range ordered {
 		tensor, err := ort.NewTensor(shape, data)
 		if err != nil {
 			return nil, fmt.Errorf("rerank: build input tensor: %w", err)
@@ -198,15 +207,6 @@ func (r *ONNXReranker) Rerank(ctx context.Context, query string, documents []str
 		defer tensor.Destroy()
 		inputs = append(inputs, tensor)
 	}
-
-	// The session reports how many inputs it wants; an export without
-	// token_type_ids gets the first two.
-	wanted := r.sessionInputCount()
-	if wanted > len(inputs) {
-		return nil, fmt.Errorf(
-			"rerank: model wants %d inputs, this tokenizer produces %d", wanted, len(inputs))
-	}
-	inputs = inputs[:wanted]
 
 	outputs := []ort.Value{nil}
 	r.mu.Lock()
@@ -244,8 +244,49 @@ func (r *ONNXReranker) Rerank(ctx context.Context, query string, documents []str
 	return scores, nil
 }
 
-// sessionInputCount is how many input tensors the loaded model takes.
-func (r *ONNXReranker) sessionInputCount() int { return r.inputCount }
+// orderBERTInputs maps the inputs a BERT-family cross-encoder declares onto
+// the tokenizer output that satisfies each one, in the order it declares them.
+//
+// Names, not positions: onnxIONames reports what the model declares, and an
+// export is free to order its graph inputs however it likes (alphabetical
+// ordering puts attention_mask first). Binding by position would then feed the
+// attention mask to input_ids, which is not an error any runtime can catch —
+// the shapes and dtypes all match, so the model returns plausible scores for
+// nonsense.
+func orderBERTInputs(names []string, ids, mask, types []int64) ([][]int64, error) {
+	if len(names) == 0 {
+		return nil, fmt.Errorf(
+			"rerank: model declares no inputs; a BERT-family cross-encoder declares " +
+				"input_ids, attention_mask and optionally token_type_ids")
+	}
+
+	byName := map[string][]int64{
+		"input_ids":      ids,
+		"attention_mask": mask,
+		"token_type_ids": types,
+	}
+
+	ordered := make([][]int64, 0, len(names))
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		data, ok := byName[name]
+		if !ok {
+			return nil, fmt.Errorf(
+				"rerank: model declares input %q, which this tokenizer does not produce "+
+					"(a BERT-family cross-encoder declares input_ids, attention_mask and "+
+					"optionally token_type_ids)", name)
+		}
+		if seen[name] {
+			// A model cannot legitimately declare the same input twice. Binding
+			// the same tensor to both would run and score, hiding a corrupt
+			// export behind plausible numbers.
+			return nil, fmt.Errorf("rerank: model declares input %q more than once", name)
+		}
+		seen[name] = true
+		ordered = append(ordered, data)
+	}
+	return ordered, nil
+}
 
 // widenInt32 converts tokenizer output to the int64 tensors ONNX Runtime
 // expects for BERT inputs.

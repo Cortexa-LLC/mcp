@@ -1,6 +1,7 @@
 package kglib
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -230,6 +231,104 @@ func TestWordPieceEncodePairTruncatesTheDocumentNotTheQuery(t *testing.T) {
 	if docTokens >= 20 {
 		t.Errorf("%d document tokens fit in a %d-token window; it was not truncated",
 			docTokens, maxLen)
+	}
+}
+
+// bertBaseUncasedFixture lays out a vocabulary with bert-base-uncased's real
+// special-token ids: [PAD]=0, [unused0]..[unused98]=1..99, [UNK]=100,
+// [CLS]=101, [SEP]=102, [MASK]=103 — the opening of that model's vocab.txt,
+// line for line, because the line number IS the id.
+//
+// Content tokens follow at 104. "embed", "embedding" and "embeddings" are
+// absent, exactly as they are in the real file; that absence is the whole
+// reason greedy longest-match segments "embeddings" into four pieces.
+//
+// The single letters are there for the same fidelity reason, and they are what
+// makes the segmentation assertion load-bearing: bert-base-uncased really does
+// contain "e" and "##m"/"##b"/"##d"/…, so a shortest-match scan would cover
+// "embeddings" perfectly well as e ##m ##b ##e ##d ##d ##i ##n ##g ##s — ten
+// tokens the model associates with nothing. Without these entries the four
+// pieces are the only possible covering and the test passes either way
+// (mutation-confirmed).
+func bertBaseUncasedFixture(t *testing.T) *WordPiece {
+	t.Helper()
+
+	tokens := make([]string, 0, 128)
+	tokens = append(tokens, "[PAD]")
+	for i := 0; i < 99; i++ {
+		tokens = append(tokens, fmt.Sprintf("[unused%d]", i))
+	}
+	tokens = append(tokens, "[UNK]", "[CLS]", "[SEP]", "[MASK]")
+	for _, letter := range []string{"b", "d", "e", "g", "i", "m", "n", "s"} {
+		tokens = append(tokens, letter, wordPieceContinuation+letter)
+	}
+	tokens = append(tokens, "em", "##bed", "##ding", "search")
+	return loadTestWordPiece(t, true, tokens...)
+}
+
+// The two things the PR body claims about bert-base-uncased, pinned.
+//
+// This is a REDUCED fixture: it carries bert-base-uncased's real special-token
+// ids and the handful of vocabulary entries this one documented example needs,
+// not the full 30522-entry vocab.txt (which is not committed — no model
+// weights or vocabularies belong in this repo). It therefore pins the special
+// ids and the "embeddings" segmentation the PR describes; it is NOT a
+// side-by-side run against HuggingFace `transformers`, and does not claim to
+// be one.
+func TestWordPieceBERTBaseUncasedFixture(t *testing.T) {
+	wp := bertBaseUncasedFixture(t)
+
+	// Resolved from the vocabulary, not guessed. A wrong [CLS] puts the wrong
+	// token at position 0, which is exactly where a cross-encoder reads its
+	// score.
+	for _, spec := range []struct {
+		token string
+		got   int32
+		want  int32
+	}{
+		{"[PAD]", wp.pad, 0},
+		{"[UNK]", wp.unk, 100},
+		{"[CLS]", wp.cls, 101},
+		{"[SEP]", wp.sep, 102},
+	} {
+		if spec.got != spec.want {
+			t.Errorf("%s resolved to id %d, want bert-base-uncased's %d",
+				spec.token, spec.got, spec.want)
+		}
+	}
+
+	// "embeddings" → em ##bed ##ding ##s, the segmentation the PR documents.
+	// The vocabulary has no "embed"/"embedding"/"embeddings", so each piece is
+	// the longest entry that matches at its position.
+	gotIDs := wp.Tokenize("embeddings")
+	wantIDs := []int32{
+		wp.vocab["em"], wp.vocab["##bed"], wp.vocab["##ding"], wp.vocab["##s"],
+	}
+	if !reflect.DeepEqual(gotIDs, wantIDs) {
+		t.Errorf("Tokenize(%q) = %v, want %v (em ##bed ##ding ##s) — a shortest-match "+
+			"scan or a missing %q prefix changes every subword id the model sees",
+			"embeddings", gotIDs, wantIDs, wordPieceContinuation)
+	}
+
+	// [CLS] query [SEP] document [SEP], with 101 and 102 in the real
+	// positions.
+	const maxLen = 10
+	ids, mask, types := wp.EncodePair("search", "embeddings", maxLen)
+	wantPair := []int32{
+		101, wp.vocab["search"], 102,
+		wp.vocab["em"], wp.vocab["##bed"], wp.vocab["##ding"], wp.vocab["##s"], 102,
+		0, 0,
+	}
+	if !reflect.DeepEqual(ids, wantPair) {
+		t.Errorf("EncodePair ids = %v, want %v — [CLS]=101 at position 0 and [SEP]=102 "+
+			"around the document are what the cross-encoder was trained on",
+			ids, wantPair)
+	}
+	if want := []int32{1, 1, 1, 1, 1, 1, 1, 1, 0, 0}; !reflect.DeepEqual(mask, want) {
+		t.Errorf("EncodePair mask = %v, want %v", mask, want)
+	}
+	if want := []int32{0, 0, 0, 1, 1, 1, 1, 1, 0, 0}; !reflect.DeepEqual(types, want) {
+		t.Errorf("EncodePair token types = %v, want %v", types, want)
 	}
 }
 
