@@ -233,6 +233,13 @@ everything below it is unreleased.
 
 ### Fixed
 
+- **`kg index` no longer erases the embed-text recipe stamp.** `SetMeta` replaces the
+  whole provenance row, and the index run rebuilt it from scratch — so a field only the
+  embed path owns was dropped on every index. That inverted the diagnostic reading it: a
+  graph correctly re-embedded under the current recipe and then re-indexed came back
+  stamped with the *older* recipe and warned, on every later `kg embed`, to run a
+  `--reset` it did not need. `index → embed → index → embed` is the ordinary workflow,
+  so this was reachable immediately rather than at an edge.
 - **Windows builds.** Both servers now build, install, and run on Windows, which had
   never been built there before. Four things were in the way:
   - `github.com/coder/hnsw` calls `renameio.TempFile`, but `github.com/google/renameio`
