@@ -85,16 +85,16 @@ By default, shows the default scope. Use --scope to specify a different scope.`,
 			embedModel = "(not set)"
 		}
 		// Printed because the recipe is the one piece of embedding provenance
-		// that otherwise has no read surface at all: it is recorded so the
-		// state is reportable, and until now the only place it surfaced was a
-		// log line during an embed run — which a graph in the steady state
-		// never produces. An empty stamp is "unknown", not "version 1"; what
-		// the vectors were built from genuinely is not recorded on a graph
-		// written before the stamp existed.
-		embedRecipe := meta.EmbedTextVersion
-		if embedRecipe == "" {
-			embedRecipe = "(unknown)"
-		}
+		// that otherwise has no read surface at all: the only other place it
+		// surfaces is a log line during an embed run, which a graph in the
+		// steady state never produces.
+		//
+		// The probe is what makes an empty stamp diagnosable rather than just
+		// unknown — see embedRecipeDescription, which is also where the probe's
+		// failure is decided, so that decision sits in a function a test can
+		// reach rather than in this command's wiring.
+		hasEntityVectors, probeErr := store.HasEntityEmbeddings(projectID)
+		embedRecipe := embedRecipeDescription(meta.EmbedTextVersion, hasEntityVectors, probeErr)
 
 		fmt.Printf("Project:            %s\n", meta.ProjectID)
 		fmt.Printf("Database:           %s\n", dbPath)
@@ -122,4 +122,40 @@ By default, shows the default scope. Use --scope to specify a different scope.`,
 func init() {
 	rootCmd.AddCommand(metaCmd)
 	metaCmd.Flags().StringVar(&metaScopeName, "scope", "", "Show the stamp for a specific scope")
+}
+
+// embedRecipeDescription renders the embed-text recipe stamp for `kg meta`.
+//
+// An empty stamp means two different things, and the difference is the whole
+// reason this is a function. A graph with no entity vectors has no recipe to
+// report and never did — "(unknown)" is the complete answer. A graph that HAS
+// entity vectors and no stamp is a graph embedded before the stamp existed:
+// its vectors were built from an older recipe, they will rank below entities
+// embedded since for reasons unrelated to relevance, and `kg embed --reset` is
+// what fixes it. Printing the same "(unknown)" for both hides the second case
+// behind the first.
+//
+// This is the same inference that was briefly made by writing the legacy
+// recipe into KGMeta on the next embed run. Deriving it at read time instead
+// is better in three ways: the stamp keeps describing only what was observed,
+// the report is immediate rather than arriving one run later (a stored value
+// can only be read by the run after the one that wrote it), and a graph that
+// is re-embedded in the meantime simply stops reporting instead of carrying a
+// stale inference.
+//
+// A failed probe is not a reason to fail the command — the stamp alone is
+// still worth printing — so it is handled here as "cannot tell" rather than
+// propagated.
+func embedRecipeDescription(stamp string, hasEntityVectors bool, probeErr error) string {
+	if stamp != "" {
+		return stamp
+	}
+	if probeErr != nil || !hasEntityVectors {
+		// A probe that could not be answered is not evidence of anything.
+		// Recommending a rebuild on it would be advice this command cannot
+		// justify, so it falls back to the plain unknown.
+		return "(unknown)"
+	}
+	return "(unknown — entity vectors predate the recipe stamp; " +
+		"run `kg embed --reset` to rebuild them under the current recipe)"
 }

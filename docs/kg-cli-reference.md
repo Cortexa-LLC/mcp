@@ -229,11 +229,21 @@ index time. Databases indexed before this stamp existed print a hint to re-run
 `kg index`.
 
 `Embed text recipe` is the recipe the stored *entity* vectors were built from —
-see `kg embed` below. `(unknown)` means the graph predates the stamp, which is
-not the same as recipe 1: what those vectors were built from genuinely was not
-recorded. `kg embed` resolves it to `1` the first time it runs over such a
-graph, since a graph holding entity vectors with no stamp can only be holding
-pre-stamp ones.
+see `kg embed` below. An unrecorded recipe reads one of two ways, and the
+difference is the point:
+
+```
+Embed text recipe:  (unknown)
+Embed text recipe:  (unknown — entity vectors predate the recipe stamp; run `kg embed --reset` to rebuild them under the current recipe)
+```
+
+The first is a graph with no entity vectors, which has no recipe to report. The
+second is a graph that has them and no stamp, which can only be holding
+pre-stamp ones — they were built from an older recipe and will rank below
+entities embedded since, for reasons unrelated to relevance. Nothing writes
+that conclusion into the stamp: it is derived here, each time, from the stamp
+and the graph together, so the field itself only ever holds a recipe some run
+actually used.
 
 ---
 
@@ -880,10 +890,13 @@ mismatch logs a warning naming both recipes and pointing at `kg embed --reset`,
 rather than refusing the way a model mismatch does; refusing would stop
 `kg embed` on every existing graph the moment the recipe is bumped.
 
-Only `--reset` clears a mismatch. An ordinary run embeds just the rows that
-lack a vector, so it rebuilds none of the old ones and leaves the recorded
-recipe describing them alone — the warning keeps arriving until the vectors it
-describes are actually gone.
+Only `--reset` clears a mismatch, and only `--reset` (or a graph with nothing
+embedded yet) records a recipe at all. An ordinary run embeds just the rows that
+lack a vector, so it rebuilds none of the old ones: it leaves a recorded recipe
+describing them alone — the warning keeps arriving until the vectors it
+describes are actually gone — and it leaves an unrecorded one unrecorded, since
+it knows no recipe that describes vectors it did not build. `kg meta` is what
+reports that second state.
 
 ---
 

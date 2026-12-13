@@ -131,12 +131,13 @@ func TestGitAheadCount(t *testing.T) {
 // describes the stored vectors, which an index run knows nothing about and
 // does not touch.
 //
-// Erasing it is not merely lossy, it inverts the diagnostic that reads it:
-// kglib infers "entity vectors present, recipe stamp empty" to mean the
-// vectors predate the stamp, and backfills the legacy recipe. So a correct,
-// freshly re-embedded graph that is then re-indexed gets stamped with the OLD
-// recipe and warns, on every later embed run, that it needs a `--reset` it
-// does not need. index → embed → index → embed is the ordinary workflow.
+// Erasing it is silent and permanent: an embed run records the recipe only
+// when the graph held no entity vectors to begin with, so a blanked stamp on
+// an embedded graph stays blank until the next `kg embed --reset`. A graph
+// correctly embedded under the current recipe would forget it, `kg meta` would
+// report "unknown" and recommend a rebuild it does not need, and the next
+// recipe change would go unreported. index → embed → index → embed is the
+// ordinary workflow.
 func TestStampMetaPreservesTheEmbedTextRecipe(t *testing.T) {
 	store := newMetaTestStore(t)
 	defer store.Close()
