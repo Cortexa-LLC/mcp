@@ -20,6 +20,10 @@ type stubReranker struct {
 	err   error
 	// scoreCount, when non-zero, overrides how many scores are returned.
 	scoreCount int
+	// offset is added to every score. A real cross-encoder emits logits, which
+	// are negative for a weak match; set this to put the whole head below zero,
+	// where a fused RRF sum would outrank it.
+	offset float64
 }
 
 func (s *stubReranker) Model() string { return "stub" }
@@ -31,8 +35,9 @@ func (s *stubReranker) Rerank(_ context.Context, _ string, docs []string) ([]flo
 	}
 	out := make([]float64, len(docs))
 	for i, d := range docs {
+		out[i] = s.offset
 		if strings.Contains(d, s.prefer) {
-			out[i] = 1.0
+			out[i] = 1.0 + s.offset
 		}
 	}
 	if s.scoreCount != 0 {
@@ -209,9 +214,13 @@ func TestRerankRefusesAMismatchedScoreCount(t *testing.T) {
 	}
 	stub := &stubReranker{prefer: "a", scoreCount: 2}
 
-	got, err := rerank(context.Background(), stub, "query", results)
+	got, scored, err := rerank(context.Background(), stub, "query", results)
 	if err == nil {
 		t.Fatal("expected an error for 2 scores against 3 documents")
+	}
+	if scored {
+		t.Error("rerank reported scored on a refused score list; a caller reading that " +
+			"would anchor a tail to scores that were never applied")
 	}
 	if !strings.Contains(err.Error(), "2 scores for 3 documents") {
 		t.Errorf("error %q should say how many scores arrived for how many documents", err)
@@ -480,4 +489,187 @@ func utf8Valid(s string) bool {
 		}
 	}
 	return true
+}
+
+// One page, one scale.
+//
+// Reranking only the head leaves the tail holding fused RRF sums while the head
+// holds cross-encoder logits. Those are not comparable, and the failure is not
+// cosmetic: logits are routinely negative for a weak match and an RRF sum is
+// always positive, so the tail can report a HIGHER Score than the head ranked
+// above it. Score is the field every consumer sees and the field this package
+// sorts by elsewhere, so a caller re-sorting the page it was handed would put
+// the worst candidates on top.
+//
+// The stub's offset puts the entire head below zero, which is what makes the
+// inversion reachable rather than theoretical.
+func TestRerankTailSharesTheHeadsScale(t *testing.T) {
+	store := bm25Store(t)
+	if err := store.EnsureFTSIndexes(); err != nil {
+		t.Fatalf("EnsureFTSIndexes: %v", err)
+	}
+	const pid = "p"
+
+	const entities = rerankPoolMax + 60 // 160
+	const limit = rerankPoolMax + 50    // 150
+	for i := 0; i < entities; i++ {
+		addTopic(t, store, fmt.Sprintf("marmalade %03d", i), "body text", pid)
+	}
+
+	cfg := DefaultSearchConfig()
+	cfg.Limit = limit
+	cfg.Reranker = &stubReranker{prefer: "body", offset: -5}
+
+	got, err := store.HybridSearch(pid, "marmalade", nil, cfg)
+	if err != nil {
+		t.Fatalf("HybridSearch: %v", err)
+	}
+	pool := cfg.rerankPool(limit)
+	if len(got) <= pool {
+		t.Fatalf("fixture invalid: %d results for a pool of %d — this test needs a page "+
+			"wider than the pool to have a tail at all", len(got), pool)
+	}
+
+	for i := 1; i < len(got); i++ {
+		if got[i].Score > got[i-1].Score {
+			t.Fatalf("Score rises from %g at rank %d to %g at rank %d. One page must carry "+
+				"one scale: anything re-sorting this page by Score would reorder it",
+				got[i-1].Score, i-1, got[i].Score, i)
+		}
+	}
+
+	// Stated as a separate property, because monotonicity alone would hold for
+	// a tail that merely happened to sort low. Every tail score must be below
+	// every head score, which is the ordering rerank-top-K already committed
+	// to when it decided the tail could not be promoted.
+	headMin := got[0].Score
+	for _, r := range got[:pool] {
+		if r.Score < headMin {
+			headMin = r.Score
+		}
+	}
+	for i, r := range got[pool:] {
+		if r.Score >= headMin {
+			t.Fatalf("tail result %d scores %g, at or above the head's lowest %g; the tail "+
+				"was never scored by the model and cannot outrank a row that was",
+				pool+i, r.Score, headMin)
+		}
+	}
+
+	// The scale is now shared, so MatchType is the only thing left that says
+	// which rows a model actually read. It must still say it.
+	if !strings.Contains(got[0].MatchType, "rerank") {
+		t.Errorf("head MatchType = %q, want it to record that a reranker ran", got[0].MatchType)
+	}
+	if mt := got[pool].MatchType; strings.Contains(mt, "rerank") {
+		t.Errorf("tail MatchType = %q; sharing the head's scale must not claim the tail "+
+			"was scored by the model", mt)
+	}
+}
+
+// A rerank that FAILS must not have its tail anchored.
+//
+// On the failure and no-op paths the head is handed back untouched, so head and
+// tail are both still on the fused RRF scale — which is already one scale and
+// already monotone. Anchoring the tail below a head that holds RRF sums would
+// take a consistent page and push the tail onto a scale nothing produced,
+// turning a degraded search into a wrong one. This is why rescoreTail is gated
+// on rerank's `scored` and not on its error being nil: the no-op paths return
+// neither scores nor an error.
+func TestRerankFailureLeavesOnePageOnTheFusedScale(t *testing.T) {
+	store := bm25Store(t)
+	if err := store.EnsureFTSIndexes(); err != nil {
+		t.Fatalf("EnsureFTSIndexes: %v", err)
+	}
+	const pid = "p"
+
+	const entities = rerankPoolMax + 60
+	const limit = rerankPoolMax + 50
+	for i := 0; i < entities; i++ {
+		addTopic(t, store, fmt.Sprintf("marmalade %03d", i), "body text", pid)
+	}
+
+	cfg := DefaultSearchConfig()
+	cfg.Limit = limit
+	cfg.Reranker = &stubReranker{prefer: "body", err: errors.New("model unreachable")}
+
+	got, err := store.HybridSearch(pid, "marmalade", nil, cfg)
+	if err != nil {
+		t.Fatalf("HybridSearch: %v; a reranker failure must degrade to the fused order", err)
+	}
+	pool := cfg.rerankPool(limit)
+	if len(got) <= pool {
+		t.Fatalf("fixture invalid: %d results for a pool of %d", len(got), pool)
+	}
+
+	for i, r := range got {
+		if r.Score <= 0 {
+			t.Fatalf("result %d scores %g; every row should still carry its positive fused "+
+				"RRF sum, so a non-positive score means the tail was anchored to a head "+
+				"the model never scored", i, r.Score)
+		}
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i].Score > got[i-1].Score {
+			t.Fatalf("Score rises from %g at rank %d to %g at rank %d on the fallback path",
+				got[i-1].Score, i-1, got[i].Score, i)
+		}
+	}
+}
+
+// rescoreTail's three properties, pinned directly.
+func TestRescoreTail(t *testing.T) {
+	// Deliberately NOT sorted, and the minimum is not first. Reading the anchor
+	// off head[0] would put the tail above head[1] — an inversion inside the
+	// page — and would pass a test whose head happened to be sorted.
+	head := []*SearchResult{
+		{Entity: &Entity{ID: "h0"}, Score: 1.0},
+		{Entity: &Entity{ID: "h1"}, Score: -3.0},
+		{Entity: &Entity{ID: "h2"}, Score: 0.5},
+	}
+	tail := make([]*SearchResult, 5)
+	for i := range tail {
+		tail[i] = &SearchResult{Entity: &Entity{ID: fmt.Sprintf("t%d", i)}, Score: 0.03}
+	}
+
+	rescoreTail(head, tail)
+
+	const headMin = -3.0
+	for i, r := range tail {
+		if r.Score >= headMin {
+			t.Errorf("tail[%d] = %g, want strictly below the head's minimum %g",
+				i, r.Score, headMin)
+		}
+		if r.Score <= headMin-rerankTailGap {
+			t.Errorf("tail[%d] = %g, want above headMin-gap (%g); an unbounded tail would "+
+				"run away from the head's scale as the page grows",
+				i, r.Score, headMin-rerankTailGap)
+		}
+		if i > 0 && r.Score >= tail[i-1].Score {
+			t.Errorf("tail[%d] = %g is not below tail[%d] = %g; the tail keeps its fused "+
+				"ORDER, so its scores must descend with it", i, r.Score, i-1, tail[i-1].Score)
+		}
+	}
+
+	// A head that was never scored is not an anchor, and neither is no head.
+	for _, c := range []struct {
+		name       string
+		head, tail []*SearchResult
+	}{
+		{"no head", nil, []*SearchResult{{Entity: &Entity{ID: "t"}, Score: 0.03}}},
+		{"no tail", head, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			before := make([]float64, len(c.tail))
+			for i, r := range c.tail {
+				before[i] = r.Score
+			}
+			rescoreTail(c.head, c.tail)
+			for i, r := range c.tail {
+				if r.Score != before[i] {
+					t.Errorf("tail[%d] moved from %g to %g with %s", i, before[i], r.Score, c.name)
+				}
+			}
+		})
+	}
 }

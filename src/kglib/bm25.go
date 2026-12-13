@@ -434,7 +434,9 @@ func (s *Store) fuseAndAttach(legs []rrfLeg, entities map[string]*Entity, projec
 //
 // So the fetch widens to the rerank pool and narrows again — but only the
 // SCORING is bounded by the pool, never the page: the reranked head and the
-// unscored tail are both kept, and the page is cut to the limit afterwards.
+// tail below it are both kept, and the page is cut to the limit afterwards.
+// The tail is then placed on the head's scale by rank, so one page never
+// carries two incomparable kinds of Score.
 // With no reranker configured it collapses to exactly the old behaviour:
 // pool == limit, one truncation, no model call.
 func (s *Store) fuseAttachAndRerank(
@@ -502,15 +504,17 @@ func (s *Store) fuseAttachAndRerank(
 			ctx = context.Background()
 		}
 		// Only the head gets a forward pass — that is what rerankPoolMax
-		// bounds. The tail keeps its fused order and sits below the reranked
+		// bounds. The tail keeps its fused ORDER and sits below the reranked
 		// head, which is the standard rerank-top-K shape: a candidate that
 		// could not afford a model pass cannot be promoted above one that
-		// could, but it must still be available to fill the page.
+		// could, but it must still be available to fill the page. Its scores
+		// are then rewritten onto the head's scale below; only the order
+		// survives the split.
 		head, tail := results, []*SearchResult(nil)
 		if len(results) > pool {
 			head, tail = results[:pool], results[pool:]
 		}
-		reranked, rerankErr := rerank(ctx, config.Reranker, query, head)
+		reranked, scored, rerankErr := rerank(ctx, config.Reranker, query, head)
 		if rerankErr != nil {
 			// The fused order is a real ranking. Failing the search because an
 			// optional model was unreachable would be worse than returning it,
@@ -519,6 +523,16 @@ func (s *Store) fuseAttachAndRerank(
 			// a reranker that is configured and silently never running cannot
 			// look like one that is working.
 			log.Printf("search (project %s): %v; returning the fused order", projectID, rerankErr)
+		}
+		if scored {
+			// One page, one scale. The head now carries cross-encoder logits
+			// and the tail still carries fused RRF sums, which are not
+			// comparable and can even invert — a negative logit sits below a
+			// positive RRF sum. Gated on `scored` rather than on rerankErr
+			// because the no-op paths return no error and no scores, and there
+			// the two halves are both still on the fused scale, which is
+			// already consistent.
+			rescoreTail(reranked, tail)
 		}
 		// Built fresh rather than append(reranked, tail...): head and tail
 		// alias one backing array, so appending into head's spare capacity
