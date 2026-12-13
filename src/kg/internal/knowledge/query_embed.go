@@ -92,15 +92,24 @@ func SearchEmbedding(store embedModelSource, projectID, query string) []float32 
 }
 
 // resolveEmbedModel returns the model a query vector must be built with: the
-// one recorded in the graph's meta when there is one, and the environment's
-// otherwise.
+// one recorded in the graph's meta when there is one, then $KNOWLEDGE_EMBED_MODEL,
+// then the user's configured model, and "" when nothing names one.
 //
 // The stored model wins deliberately. Cosine distance between vectors from two
 // different models is meaningless, and their widths need not even match, so a
 // stale KNOWLEDGE_EMBED_MODEL in the shell would quietly turn semantic search
 // into noise — ranked and presented exactly like signal. Resolution is its own
 // function because that precedence is the part worth asserting directly: from
-// the outside, both choices fail the same way when neither provider answers.
+// the outside, every choice fails the same way when no provider answers.
+//
+// Below the stamp this is the write path's chain minus its two ends: no
+// --model, because a query has no flag to carry one, and no final error,
+// because an unresolvable model here degrades to keyword search rather than
+// failing — SearchEmbedding returns nil, which is the behaviour every caller
+// had before query embedding existed. The stamp sits FIRST here and last
+// there, which is not an inconsistency: writing asks what these new vectors
+// should be, querying asks what the existing ones already are. See
+// ResolveEmbedModelForWrite in embed_model.go.
 func resolveEmbedModel(store embedModelSource, projectID string) string {
 	if store != nil {
 		if meta, err := store.GetMeta(projectID); err == nil && meta != nil && meta.EmbedModel != "" {
