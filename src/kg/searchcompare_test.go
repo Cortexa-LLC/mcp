@@ -170,7 +170,7 @@ func TestDefaultCompareQueriesCoverTheDistinguishingShapes(t *testing.T) {
 			"shapes that distinguish them", len(defaultCompareQueries))
 	}
 
-	var hasCamelCase, hasMultiWord, hasCorpusCommon bool
+	var hasCamelCase, hasMultiWord, hasCorpusCommon, hasFragment bool
 	for _, q := range defaultCompareQueries {
 		if q != "" && q != lower(q) {
 			hasCamelCase = true
@@ -181,10 +181,23 @@ func TestDefaultCompareQueriesCoverTheDistinguishingShapes(t *testing.T) {
 		if q == "knowledge" || q == "store" || q == "test" {
 			hasCorpusCommon = true
 		}
+		// Named rather than detected, as the corpus-common check is: whether a
+		// string is a fragment of a word this repository uses is not decidable
+		// from the string.
+		switch q {
+		case "journ", "verif", "visib", "dedup", "trunc":
+			hasFragment = true
+		}
 	}
 	if !hasCamelCase {
-		t.Error("no camelCase query: BM25 cannot tokenize those, and it is the one " +
-			"case where the substring leg is the only thing that finds anything")
+		t.Error("no camelCase query: mixed-case identifiers rank differently from the " +
+			"lowercase terms around them, so omitting them hides that")
+	}
+	if !hasFragment {
+		t.Error("no fragment query — one that is part of a token rather than a whole " +
+			"one. That is the only shape the substring leg reaches: measured over the " +
+			"rest of this set it contributed 0 of 95 top-5 results, so without a " +
+			"fragment the report makes a load-bearing leg look like dead weight")
 	}
 	if !hasMultiWord {
 		t.Error("no multi-word query: OR-matching every token is where the CONTAINS " +

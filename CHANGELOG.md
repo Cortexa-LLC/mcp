@@ -31,6 +31,13 @@ everything below it is unreleased.
     refused rather than realigned by position.
   - `kg search-compare` gains a `rerank` variant, skipped unless configured, so the
     change is measured rather than asserted.
+  - The default query set gains five **fragment** queries (`journ`, `verif`, `visib`,
+    `dedup`, `trunc`) — queries that are part of a token rather than a whole one. That
+    is the only shape the substring leg reaches, and without them it contributed 0 of
+    95 top-5 results and read as dead weight. With them it appears in 14 of 120. The
+    comment claiming camelCase identifiers were that shape was wrong: measured,
+    `setEntityVisibility` and `BM25SearchFiltered` both arrive through BM25, because
+    Kuzu's tokenizer splits `embedder_ollama.go` into `embedder`/`ollama`/`go`.
   - Needs no configuration. `KG_RERANK_OFF` switches it off, `KG_RERANK_POOL` sizes
     the pool, and `KG_RERANK_MODEL`/`KG_RERANK_VOCAB` override discovery.
 - **An ONNX cross-encoder backend, with no build tag and no configuration.** It is
