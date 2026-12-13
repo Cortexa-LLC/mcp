@@ -24,6 +24,27 @@ func StampMeta(store *Store, projectID, root, kgVersion string) (*KGMeta, error)
 		KGVersion:  kgVersion,
 	}
 	meta.Commit, meta.RepoURL, meta.Dirty = GitProvenance(root)
+
+	// Carry forward the fields an index run does not own. SetMeta replaces the
+	// whole row, so every field not set here is erased — harmless for the ones
+	// above, which are all recomputed, but EmbedTextVersion describes the
+	// stored VECTORS, which this run neither rebuilds nor can inspect.
+	//
+	// Erasing it does not merely lose information, it inverts the diagnostic
+	// that reads it: kglib treats "entity vectors present, recipe stamp empty"
+	// as vectors older than the stamp and backfills the legacy recipe. So a
+	// graph that was correctly re-embedded and then re-indexed would be stamped
+	// with the OLD recipe and would warn, on every later embed run, that it
+	// needs a `--reset` it does not need — and index → embed → index → embed is
+	// the ordinary workflow, not an edge case.
+	//
+	// Best-effort on a read failure, like the rest of this function: an absent
+	// stamp reads as unknown and is re-resolved, which is the conservative half
+	// of the trade.
+	if prev, err := store.GetMeta(projectID); err == nil && prev != nil {
+		meta.EmbedTextVersion = prev.EmbedTextVersion
+	}
+
 	if err := store.SetMeta(meta); err != nil {
 		return nil, err
 	}

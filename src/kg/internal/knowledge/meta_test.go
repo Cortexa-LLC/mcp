@@ -122,3 +122,54 @@ func TestGitAheadCount(t *testing.T) {
 		t.Error("expected an error for a commit unknown to local history")
 	}
 }
+
+// `kg index` must not erase the embed-text recipe.
+//
+// StampMeta builds a fresh KGMeta and SetMeta is a DELETE followed by a
+// CREATE, so every field StampMeta does not set is dropped. That is harmless
+// for the fields it owns — it recomputes all of them — but EmbedTextVersion
+// describes the stored vectors, which an index run knows nothing about and
+// does not touch.
+//
+// Erasing it is not merely lossy, it inverts the diagnostic that reads it:
+// kglib infers "entity vectors present, recipe stamp empty" to mean the
+// vectors predate the stamp, and backfills the legacy recipe. So a correct,
+// freshly re-embedded graph that is then re-indexed gets stamped with the OLD
+// recipe and warns, on every later embed run, that it needs a `--reset` it
+// does not need. index → embed → index → embed is the ordinary workflow.
+func TestStampMetaPreservesTheEmbedTextRecipe(t *testing.T) {
+	store := newMetaTestStore(t)
+	defer store.Close()
+	repo := newTestGitRepo(t)
+	const pid = "proj-recipe"
+
+	if err := store.SetMeta(KGMeta{ProjectID: pid, EmbedTextVersion: "2"}); err != nil {
+		t.Fatalf("SetMeta: %v", err)
+	}
+
+	if _, err := StampMeta(store, pid, repo, "1.2.3"); err != nil {
+		t.Fatalf("StampMeta: %v", err)
+	}
+
+	meta, err := store.GetMeta(pid)
+	if err != nil {
+		t.Fatalf("GetMeta: %v", err)
+	}
+	if meta == nil {
+		t.Fatal("GetMeta returned no stamp after StampMeta")
+	}
+	if meta.EmbedTextVersion != "2" {
+		t.Errorf("EmbedTextVersion = %q after an index run, want %q preserved. An index "+
+			"does not rebuild vectors, so it cannot know their recipe and must not "+
+			"overwrite the record of it; blanking it makes the next embed run backfill "+
+			"the legacy recipe and warn about a graph that is already current",
+			meta.EmbedTextVersion, "2")
+	}
+	// The fields StampMeta does own must still be written.
+	if meta.KGVersion != "1.2.3" {
+		t.Errorf("KGVersion = %q, want %q", meta.KGVersion, "1.2.3")
+	}
+	if meta.IndexedAt.IsZero() {
+		t.Error("IndexedAt is zero; StampMeta must still record the index time")
+	}
+}

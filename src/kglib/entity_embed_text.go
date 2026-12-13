@@ -28,6 +28,14 @@ const embedTextVersion = "2"
 // stamp empty" is a state no build carrying this constant can leave behind. It
 // can only mean vectors older than the stamp, and the only recipe older than
 // the stamp is version 1.
+//
+// That inference has a precondition, and it is not local to this package:
+// nothing may blank the stamp while leaving entity vectors in place. KGMeta is
+// written by a full-row replace, so any caller that rebuilds the struct from
+// scratch erases this field — knowledge.StampMeta did exactly that, which made
+// `kg index` turn a current graph into one that reported itself stale. It now
+// carries the field forward, and a test pins that. Anything else that writes
+// KGMeta owes the same.
 const embedTextVersionLegacy = "1"
 
 // entityEmbedMaxBytes bounds one entity's embed text. Entity names are short
