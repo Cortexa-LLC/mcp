@@ -137,7 +137,14 @@ var defaultCompareQueries = []string{
 	"store",
 	"test",
 	"search",
-	// Identifiers, including camelCase the tokenizer cannot split.
+	// Whole identifiers. These were added believing BM25 could not tokenize
+	// camelCase and that only the substring leg would reach them. Measured on
+	// this repository, that is wrong: "setEntityVisibility" and
+	// "BM25SearchFiltered" both arrive through the BM25 leg, because Kuzu's
+	// tokenizer splits on more than whitespace — "embedder_ollama.go" becomes
+	// "embedder", "ollama", "go". They are kept because they separate the
+	// rankings anyway, but they do NOT exercise the substring leg; the
+	// fragments below are what does.
 	"embedder",
 	"setEntityVisibility",
 	"BM25SearchFiltered",
@@ -145,6 +152,31 @@ var defaultCompareQueries = []string{
 	// Phrases.
 	"personal knowledge store",
 	"hub authentication",
+	// Fragments: a query that is part of a token rather than a whole one. This
+	// is the shape the substring leg exists for, and until these were added
+	// nothing in the set reached it — the leg contributed 0 of 95 top-5 results
+	// over the queries above, which reads as dead weight and is not.
+	//
+	// Appended at the end, like a new variant, because the report numbers
+	// queries [n/total]: inserting one earlier renumbers every line after it
+	// and makes a before/after diff unreadable.
+	//
+	// Chosen by measurement, not by looking like fragments. Each one below puts
+	// substring-leg candidates in the top 10; the counts are without and with
+	// reranking, since the pool depth decides whether the leg's candidates
+	// survive truncation at all:
+	//
+	//	journ   9/7    verif   6/7    trunc   1/2
+	//	visib   0/3    dedup   0/3
+	//
+	// Fragments that did NOT reach the leg, so they are not here: "embed",
+	// "stale", "padd", "hnsw", "namespac", "migrat", "scope", "wipe",
+	// "cypher", "tokeniz", "rerank".
+	"journ",
+	"verif",
+	"visib",
+	"dedup",
+	"trunc",
 }
 
 var searchCompareCmd = &cobra.Command{
