@@ -291,6 +291,11 @@ func TestONNXLibraryNamesPerPlatform(t *testing.T) {
 	if got := onnxLibraryNames("linux")[0]; got != "libonnxruntime.so" {
 		t.Errorf("linux looks for %q first, want libonnxruntime.so", got)
 	}
+	// CI builds this module on Windows. Probing for .so names there would
+	// report "not installed" on every Windows machine that has it.
+	if got := onnxLibraryNames("windows")[0]; got != "onnxruntime.dll" {
+		t.Errorf("windows looks for %q first, want onnxruntime.dll", got)
+	}
 }
 
 // The probe prefers an earlier directory over a more canonical name, which is
