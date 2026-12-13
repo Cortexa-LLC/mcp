@@ -23,12 +23,12 @@ type KGMeta struct {
 	// which is not the same as "version 1" — it is "unknown", and the read
 	// paths must not guess.
 	//
-	// The embed path is the one place that may resolve "unknown", because it
-	// alone also knows whether the graph holds any entity vector at all: a
-	// stamp-less graph WITH entity vectors can only have been written before
-	// the stamp existed, so recipeToRecord backfills the legacy recipe there.
-	// Nothing that merely reads this field has that second fact, so for a
-	// reader empty still means unknown.
+	// Nothing infers a value for it. A stamp-less graph WITH entity vectors can
+	// only have been written before the stamp existed, which is a real and
+	// useful inference — but it is made where it is reported (`kg meta`, which
+	// reads this field and the presence of entity vectors together) rather than
+	// written back here. This field therefore only ever holds a recipe some run
+	// actually used.
 	EmbedTextVersion string
 }
 

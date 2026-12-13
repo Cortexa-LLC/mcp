@@ -236,13 +236,16 @@ func (s *Store) checkEmbedModel(projectID, model string) error {
 // with no old vectors to warn about — every freshly indexed project, which has
 // a stamp from the environment and nothing embedded yet.
 //
-// It no longer stays empty forever, though. recipeToRecord backfills
-// embedTextVersionLegacy on the first incremental run over a graph that already
-// has entity vectors, so the state becomes reportable and this check fires on
-// the run after. One run late rather than immediate is inherent: the check
-// reads the graph as it stands, before the run's own stamp is written, which is
-// the same ordering that makes the warning describe the stored vectors rather
-// than the ones this run is about to add.
+// So this check stays quiet on the state that matters most right now: a graph
+// embedded before the stamp existed, whose vectors are demonstrably an older
+// recipe but whose field is empty. That is reported by `kg meta` instead, which
+// reads the stamp and the presence of entity vectors together and can therefore
+// tell "no recipe to report" from "a recipe that was never recorded".
+//
+// Reporting it there rather than inferring a value and storing it keeps this
+// field describing only what was observed, and makes the report immediate --
+// a stored inference could only be acted on by the run after the one that
+// wrote it, since this check reads the graph before the run's own stamp.
 func (s *Store) checkEmbedTextVersion(projectID string) error {
 	meta, err := s.GetMeta(projectID)
 	if err != nil {
@@ -286,35 +289,18 @@ func (s *Store) checkEmbedTextVersion(projectID string) error {
 // the report short of --reset. The stamp has to describe the vectors in the
 // graph, not the recipe the binary happens to implement.
 func (s *Store) recipeToRecord(projectID string) string {
-	hasEntityVectors, err := s.hasEntityEmbeddings(projectID)
-	if err != nil {
-		// The probe behind a diagnostic could not be answered. Recording
-		// nothing is the conservative half of the trade: an absent stamp reads
-		// as "unknown" and is re-resolved by the next run, while a wrong one
-		// reads as fact forever.
+	hasEntityVectors, err := s.HasEntityEmbeddings(projectID)
+	if err != nil || hasEntityVectors {
+		// Either the probe behind the stamp could not be answered, or this run
+		// is adding vectors beside ones it did not build. Both leave the
+		// recorded recipe alone: an absent stamp reads as "unknown" and is
+		// re-resolved, while a wrong one reads as fact forever.
 		return ""
 	}
-	if !hasEntityVectors {
-		// Every entity vector in the graph after this run is one this run
-		// wrote, so the current recipe describes all of them. This is the
-		// --reset path (ClearEmbeddings runs first) and the fresh-graph path.
-		return embedTextVersion
-	}
-
-	meta, err := s.GetMeta(projectID)
-	if err != nil || meta == nil {
-		return ""
-	}
-	if meta.EmbedTextVersion != "" {
-		// Incremental over a stamped graph: the recorded recipe still
-		// describes the vectors that were there first, which this run does not
-		// rebuild. Leave it, so the mismatch keeps being reported until a
-		// --reset actually resolves it.
-		return ""
-	}
-	// Incremental over a graph whose vectors predate the stamp. See
-	// embedTextVersionLegacy for why that is knowable rather than guessed.
-	return embedTextVersionLegacy
+	// Every entity vector in the graph after this run is one this run wrote, so
+	// the current recipe describes all of them. This is the --reset path
+	// (ClearEmbeddings runs first) and the fresh-graph path.
+	return embedTextVersion
 }
 
 // recordEmbedStamp stores the model and the text recipe that produced this
@@ -548,12 +534,17 @@ func (s *Store) HasEmbeddings(projectID string) (bool, error) {
 	return false, nil
 }
 
-// hasEntityEmbeddings reports whether this project has any ENTITY vector.
+// HasEntityEmbeddings reports whether this project has any ENTITY vector.
 //
 // Distinct from HasEmbeddings, which also counts observation vectors: the
 // recipe stamp describes entityEmbedText's output and nothing else, so a graph
 // with observation vectors and no entity vectors has no recipe to preserve.
-func (s *Store) hasEntityEmbeddings(projectID string) (bool, error) {
+//
+// Exported because the recipe's only read surface needs it. An empty stamp
+// means two different things -- a graph with no entity vectors has no recipe to
+// report, while a graph that has them has one that was never recorded -- and
+// nothing can tell those apart from the stamp alone.
+func (s *Store) HasEntityEmbeddings(projectID string) (bool, error) {
 	result, err := s.QueryParams(`
 		MATCH (e:Entity)
 		 WHERE e.project_id = $project_id AND e.embedding IS NOT NULL

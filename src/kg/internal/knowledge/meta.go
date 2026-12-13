@@ -30,13 +30,14 @@ func StampMeta(store *Store, projectID, root, kgVersion string) (*KGMeta, error)
 	// above, which are all recomputed, but EmbedTextVersion describes the
 	// stored VECTORS, which this run neither rebuilds nor can inspect.
 	//
-	// Erasing it does not merely lose information, it inverts the diagnostic
-	// that reads it: kglib treats "entity vectors present, recipe stamp empty"
-	// as vectors older than the stamp and backfills the legacy recipe. So a
-	// graph that was correctly re-embedded and then re-indexed would be stamped
-	// with the OLD recipe and would warn, on every later embed run, that it
-	// needs a `--reset` it does not need — and index → embed → index → embed is
-	// the ordinary workflow, not an edge case.
+	// Erasing it is silent and permanent. Nothing re-derives this field: an
+	// embed run records it only when the graph held no entity vectors to begin
+	// with, so once a graph is embedded, a blanked stamp stays blank until the
+	// next `kg embed --reset`. A graph correctly embedded under the current
+	// recipe would forget that, `kg meta` would report its recipe as unknown
+	// and recommend a rebuild it does not need, and the next time the recipe
+	// changes the mismatch would go unreported entirely. index → embed →
+	// index → embed is the ordinary workflow, not an edge case.
 	//
 	// Best-effort on a read failure, like the rest of this function: an absent
 	// stamp reads as unknown and is re-resolved, which is the conservative half

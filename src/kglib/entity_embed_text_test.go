@@ -395,17 +395,24 @@ func TestFullRebuildStampsTheCurrentRecipe(t *testing.T) {
 	}
 }
 
-// A stamp-less graph that already has entity vectors gets the legacy recipe
-// backfilled, and the warning then arrives.
+// An unknown recipe stays unknown: no run invents a value for it.
 //
-// This is the common upgrade state: vectors written before the stamp existed,
-// so the field is empty while the vectors are demonstrably recipe 1. Leaving it
-// empty is silent forever — checkEmbedTextVersion reads empty as "unknown" and
-// says nothing, and no ordinary run would ever fill it.
-func TestIncrementalEmbedBackfillsTheLegacyRecipe(t *testing.T) {
+// A graph embedded before the stamp existed has entity vectors and an empty
+// field, and the inference "those vectors predate the stamp, so they are the
+// older recipe" is sound. It is deliberately NOT written back here. Storing it
+// would make this field hold a recipe no run ever used, and could only be
+// acted on by the run AFTER the one that wrote it, since checkEmbedTextVersion
+// reads the graph before the current run's stamp. `kg meta` makes the same
+// inference at read time, where it is immediate and where a graph re-embedded
+// in the meantime simply stops reporting.
+//
+// What this pins is that an incremental run neither invents a recipe nor
+// claims the current one. Claiming the current one is the worse of the two —
+// it is a false all-clear over a corpus that was never rebuilt.
+func TestIncrementalEmbedLeavesAnUnknownRecipeUnknown(t *testing.T) {
 	store := setupTestStore(t)
 	defer store.Close()
-	const pid = "proj-legacy-backfill"
+	const pid = "proj-unknown-recipe"
 
 	if _, err := store.CreateEntity("alreadyEmbedded", "function", pid); err != nil {
 		t.Fatalf("CreateEntity: %v", err)
@@ -424,10 +431,10 @@ func TestIncrementalEmbedBackfillsTheLegacyRecipe(t *testing.T) {
 	if err := store.SetMeta(*meta); err != nil {
 		t.Fatalf("SetMeta: %v", err)
 	}
-	if has, err := store.hasEntityEmbeddings(pid); err != nil || !has {
-		t.Fatalf("fixture invalid: hasEntityEmbeddings = %v, %v; the backfill is gated on "+
-			"entity vectors existing, so without them this test would pass for the wrong "+
-			"reason", has, err)
+	if has, err := store.HasEntityEmbeddings(pid); err != nil || !has {
+		t.Fatalf("fixture invalid: HasEntityEmbeddings = %v, %v; without entity vectors "+
+			"the run would legitimately stamp the current recipe and this test would "+
+			"pass for the wrong reason", has, err)
 	}
 
 	// A new entity, so the run is incremental rather than a no-op.
@@ -442,33 +449,153 @@ func TestIncrementalEmbedBackfillsTheLegacyRecipe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMeta after: %v", err)
 	}
-	if meta.EmbedTextVersion != embedTextVersionLegacy {
-		t.Errorf("EmbedTextVersion = %q, want %q: entity vectors with no stamp can only "+
-			"predate the stamp, and this build writes the stamp before its first vector, "+
-			"so that state is knowable rather than guessed",
-			meta.EmbedTextVersion, embedTextVersionLegacy)
+	if meta.EmbedTextVersion != "" {
+		t.Errorf("EmbedTextVersion = %q after an incremental run, want it still empty. "+
+			"This run rebuilt none of the vectors already stored, so it knows no recipe "+
+			"that describes them -- %q would be a false all-clear and any other value "+
+			"would be a recipe no run ever used",
+			meta.EmbedTextVersion, embedTextVersion)
 	}
+}
 
-	// The backfill is only worth having if it makes the state reportable, so
-	// assert the report. A third entity, so the next run has work to do.
-	if _, err := store.CreateEntity("thirdEntity", "function", pid); err != nil {
+// A --reset run DOES record the recipe, which is what makes the stamp reachable
+// at all. ClearEmbeddings runs first, so every vector afterwards is one that
+// run built.
+func TestResetRecordsTheCurrentRecipe(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+	const pid = "proj-reset-recipe"
+
+	if _, err := store.CreateEntity("alreadyEmbedded", "function", pid); err != nil {
 		t.Fatalf("CreateEntity: %v", err)
 	}
-	var logged strings.Builder
-	prevOut, prevFlags := log.Writer(), log.Flags()
-	log.SetOutput(&logged)
-	log.SetFlags(0)
-	defer func() {
-		log.SetOutput(prevOut)
-		log.SetFlags(prevFlags)
-	}()
+	emb := &capturingEmbedder{dim: embeddingDim, model: "m1"}
 	if err := store.BatchEmbed(context.Background(), pid, emb); err != nil {
-		t.Fatalf("third BatchEmbed: %v", err)
+		t.Fatalf("first BatchEmbed: %v", err)
 	}
-	if got := logged.String(); !strings.Contains(got, embedTextVersionLegacy) ||
-		!strings.Contains(got, "--reset") {
-		t.Errorf("the run after the backfill logged %q; it must name recipe %q and the "+
-			"command that rebuilds the vectors, or the backfill changed a field nobody "+
-			"ever reports", got, embedTextVersionLegacy)
+	meta, err := store.GetMeta(pid)
+	if err != nil {
+		t.Fatalf("GetMeta: %v", err)
+	}
+	meta.EmbedTextVersion = "0-older-than-anything"
+	if err := store.SetMeta(*meta); err != nil {
+		t.Fatalf("SetMeta: %v", err)
+	}
+
+	if err := store.ClearEmbeddings(pid); err != nil {
+		t.Fatalf("ClearEmbeddings: %v", err)
+	}
+	if err := store.BatchEmbed(context.Background(), pid, emb); err != nil {
+		t.Fatalf("BatchEmbed after reset: %v", err)
+	}
+
+	meta, err = store.GetMeta(pid)
+	if err != nil {
+		t.Fatalf("GetMeta after: %v", err)
+	}
+	if meta.EmbedTextVersion != embedTextVersion {
+		t.Errorf("EmbedTextVersion = %q after a reset, want %q. A reset clears every "+
+			"vector first, so this run built all of them and the stamp is the one thing "+
+			"that lets a later recipe change be reported at all",
+			meta.EmbedTextVersion, embedTextVersion)
+	}
+}
+
+// Observation vectors must not block the entity recipe stamp.
+//
+// The probe behind the stamp is entity-only on purpose. The recipe describes
+// entityEmbedText's output and nothing else, so a graph holding observation
+// vectors and no entity vectors has no entity recipe to preserve — every
+// entity vector it ends up with is one the current run built, which is exactly
+// the condition for stamping.
+//
+// Using the broader HasEmbeddings here is silent and permanent: the probe says
+// "vectors exist", the run records nothing, and since no later run re-derives
+// the field, the graph never gets a recipe at all and the next recipe change
+// goes unreported. Measured: that swap passed every other test in this file.
+func TestObservationVectorsDoNotBlockTheRecipeStamp(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+	const pid = "proj-obs-only-vectors"
+
+	e, err := store.CreateEntity("hasAnObservation", "function", pid)
+	if err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	obs, err := store.CreateObservation(e.ID, "some prose about parsing", pid)
+	if err != nil {
+		t.Fatalf("CreateObservation: %v", err)
+	}
+
+	// An observation vector and no entity vector — written directly, because
+	// BatchEmbed would fill both and there is no other way to reach this state.
+	vec := make([]float32, embeddingDim)
+	for i := range vec {
+		vec[i] = 0.01
+	}
+	if err := store.SetObservationEmbedding(obs.ID, pid, vec); err != nil {
+		t.Fatalf("SetObservationEmbedding: %v", err)
+	}
+	if has, err := store.HasEntityEmbeddings(pid); err != nil || has {
+		t.Fatalf("fixture invalid: HasEntityEmbeddings = %v, %v; this test needs a graph "+
+			"with observation vectors and no entity vectors", has, err)
+	}
+	if has, err := store.HasEmbeddings(pid); err != nil || !has {
+		t.Fatalf("fixture invalid: HasEmbeddings = %v, %v; the broader probe must see "+
+			"these vectors or the distinction under test does not exist here", has, err)
+	}
+
+	emb := &capturingEmbedder{dim: embeddingDim, model: "m1"}
+	if err := store.BatchEmbed(context.Background(), pid, emb); err != nil {
+		t.Fatalf("BatchEmbed: %v", err)
+	}
+
+	meta, err := store.GetMeta(pid)
+	if err != nil {
+		t.Fatalf("GetMeta: %v", err)
+	}
+	if meta == nil || meta.EmbedTextVersion != embedTextVersion {
+		t.Errorf("EmbedTextVersion = %v, want %q: every entity vector in this graph was "+
+			"built by this run, so the recipe is known. A probe that counts observation "+
+			"vectors would record nothing, and nothing re-derives the field later",
+			meta, embedTextVersion)
+	}
+}
+
+// A probe that cannot be answered records nothing.
+//
+// recipeToRecord stamps the current recipe when the graph holds no entity
+// vectors, on the reasoning that this run therefore built all of them. That
+// reasoning rests entirely on the probe, so a probe that FAILED must not be
+// read as "none": doing so stamps the current recipe over a corpus nobody
+// inspected, and since nothing re-derives the field, that false all-clear is
+// permanent.
+//
+// The failure is reached by removing the column the probe selects, which
+// leaves the rest of the store working — the same technique the visibility and
+// BM25 tests use to stand in for a pre-migration database.
+func TestAnUnanswerableProbeRecordsNoRecipe(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+	const pid = "proj-probe-failure"
+
+	if _, err := store.CreateEntity("anEntity", "function", pid); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	r, err := store.Query("ALTER TABLE Entity DROP embedding")
+	if err != nil {
+		t.Fatalf("drop embedding column: %v", err)
+	}
+	r.Close()
+
+	if _, err := store.HasEntityEmbeddings(pid); err == nil {
+		t.Fatal("fixture invalid: the probe answered; this test needs it to fail, or it " +
+			"would be asserting the ordinary no-vectors path instead")
+	}
+
+	if got := store.recipeToRecord(pid); got != "" {
+		t.Errorf("recipeToRecord = %q on an unanswerable probe, want empty. An error is "+
+			"not evidence that the graph holds no entity vectors, and stamping %q here "+
+			"is a false all-clear that nothing later undoes", got, embedTextVersion)
 	}
 }

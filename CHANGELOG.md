@@ -170,10 +170,13 @@ everything below it is unreleased.
   a run that rebuilt every entity vector — a fresh graph or `--reset` — because an
   ordinary run embeds only the rows that lack a vector; stamping the current recipe
   there would be a false all-clear that silenced the warning permanently with the
-  whole old corpus still on the old recipe. A graph that holds entity vectors with no
-  recorded recipe is resolved to recipe `1`, which is an inference but not a guess:
-  the stamp is written before the first vector of a run, so "vectors but no stamp"
-  cannot be a state a recipe-aware build left behind.
+  whole old corpus still on the old recipe. Nothing infers a value for the field: a
+  graph holding entity vectors with no recorded recipe can only be holding pre-stamp
+  ones, and that inference is made where it is *reported* — `kg meta`, which reads the
+  stamp and the presence of entity vectors together — rather than written back. So the
+  field only ever holds a recipe some run actually used, the report is immediate
+  instead of arriving a run late, and a graph re-embedded in the meantime stops
+  reporting rather than carrying a stale inference.
 - **A model's width is checked before any text is sent**, so a mismatch is one clear
   message naming the model instead of a Kuzu cast error thousands of rows into a
   backfill.
@@ -233,6 +236,17 @@ everything below it is unreleased.
 
 ### Fixed
 
+- **An unrecorded embed-text recipe is diagnosed rather than inferred into the stamp.**
+  A graph holding entity vectors with no recorded recipe can only be holding pre-stamp
+  ones, and an earlier build wrote that conclusion into `KGMeta` on the next `kg embed`.
+  It is now derived at read time by `kg meta` instead, which holds both the stamp and
+  the graph and so can tell "no entity vectors, no recipe to report" from "entity
+  vectors whose recipe was never recorded" — two states that previously printed the
+  same `(unknown)`. Three things improve: `KGMeta.EmbedTextVersion` only ever holds a
+  recipe some run actually used, the report is immediate rather than arriving on the
+  run *after* the one that wrote it (`checkEmbedTextVersion` reads the graph before the
+  current run's stamp), and a graph re-embedded in the meantime simply stops reporting
+  instead of carrying a stale inference.
 - **`kg index` no longer erases the embed-text recipe stamp.** `SetMeta` replaces the
   whole provenance row, and the index run rebuilt it from scratch — so a field only the
   embed path owns was dropped on every index. That inverted the diagnostic reading it: a
