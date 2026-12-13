@@ -3,6 +3,7 @@ package kglib
 import (
 	"context"
 	"fmt"
+	"log"
 )
 
 // maxEmbedBatch is how many texts go in one call to Embedder.Embed.
@@ -43,6 +44,11 @@ func (s *Store) BatchEmbed(ctx context.Context, projectID string, embedder Embed
 	if err := s.checkEmbedModel(projectID, embedder.Model()); err != nil {
 		return err
 	}
+	// Reported before anything is embedded, because HasEmbeddings has to be
+	// read against the graph as it stands rather than as this run leaves it.
+	if err := s.checkEmbedTextVersion(projectID); err != nil {
+		return err
+	}
 
 	// Stamp the model before the FIRST vector of this run reaches the graph,
 	// not after the last one. embedInBatches writes each batch as it returns,
@@ -72,7 +78,7 @@ func (s *Store) BatchEmbed(ctx context.Context, projectID string, embedder Embed
 		if stamped {
 			return nil
 		}
-		if err := s.recordEmbedModel(projectID, embedder.Model()); err != nil {
+		if err := s.recordEmbedStamp(projectID, embedder.Model(), embedTextVersion); err != nil {
 			return fmt.Errorf("record embedding model: %w", err)
 		}
 		stamped = true
@@ -85,8 +91,8 @@ func (s *Store) BatchEmbed(ctx context.Context, projectID string, embedder Embed
 	}
 	if len(entities) > 0 {
 		texts := make([]string, len(entities))
-		for i, entity := range entities {
-			texts[i] = fmt.Sprintf("%s: %s", entity.Type, entity.Name)
+		for i := range entities {
+			texts[i] = entityEmbedText(&entities[i])
 		}
 		if err := s.embedInBatches(ctx, embedder, texts, func(i int, vec []float32) error {
 			// Stamp, then write: the order is load-bearing. A failed stamp
@@ -204,12 +210,63 @@ func (s *Store) checkEmbedModel(projectID, model string) error {
 		meta.EmbedModel, model, meta.EmbedModel)
 }
 
-// recordEmbedModel stores the model that produced this graph's vectors,
-// preserving the rest of the provenance stamp.
-func (s *Store) recordEmbedModel(projectID, model string) error {
-	if model == "" {
+// checkEmbedTextVersion reports a graph whose entity vectors were built from a
+// different entityEmbedText recipe than this binary writes.
+//
+// It WARNS where checkEmbedModel refuses, and the difference in severity is
+// the difference in what goes wrong. Two models' vectors share no coordinate
+// space at all, so similarity between them is noise that would be ranked and
+// displayed exactly like signal — there is no useful answer to give, so the
+// only honest move is to refuse. Two recipes' vectors share one coordinate
+// space: the model is the same and every similarity is meaningful. They are
+// unevenly informative, which costs ranking quality, not correctness.
+//
+// Refusing would also be the wrong trade in practice. A recipe bump ships with
+// a kg upgrade, so refusing would break `kg embed` for every existing graph
+// until its owner re-embedded from scratch — turning a quality regression on
+// some entities into a hard stop on all of them.
+//
+// A graph with no recorded recipe is not reported. An empty stamp means
+// unknown, and the overwhelmingly common reason for it is a graph written
+// before the stamp existed; saying "your vectors may be inconsistent" to
+// everyone on first upgrade would be noise, and the next full re-embed
+// resolves it either way.
+func (s *Store) checkEmbedTextVersion(projectID string) error {
+	meta, err := s.GetMeta(projectID)
+	if err != nil {
+		return fmt.Errorf("read embedding recipe stamp: %w", err)
+	}
+	if meta == nil || meta.EmbedTextVersion == "" || meta.EmbedTextVersion == embedTextVersion {
 		return nil
 	}
+
+	hasVectors, err := s.HasEmbeddings(projectID)
+	if err != nil {
+		// Not fatal: this is a diagnostic, and failing an embed run because a
+		// probe behind a warning could not be answered would be worse than
+		// not printing the warning.
+		return nil
+	}
+	if !hasVectors {
+		// The stamp describes no vectors, so it describes nothing. This run
+		// will restamp it.
+		return nil
+	}
+
+	log.Printf(
+		"embed (project %s): this graph's entity vectors were built from text recipe %s "+
+			"and this build writes recipe %s. Both use the same model, so search still "+
+			"works -- but entities embedded under the older recipe carry less of their "+
+			"meaning in their vector and will rank below newer ones for reasons unrelated "+
+			"to relevance. Run `kg embed --reset` to rebuild every vector under one recipe.",
+		projectID, meta.EmbedTextVersion, embedTextVersion)
+	return nil
+}
+
+// recordEmbedStamp stores the model and the text recipe that produced this
+// graph's vectors,
+// preserving the rest of the provenance stamp.
+func (s *Store) recordEmbedStamp(projectID, model, textVersion string) error {
 	meta, err := s.GetMeta(projectID)
 	if err != nil {
 		return err
@@ -217,10 +274,25 @@ func (s *Store) recordEmbedModel(projectID, model string) error {
 	if meta == nil {
 		meta = &KGMeta{ProjectID: projectID}
 	}
-	if meta.EmbedModel == model {
+
+	changed := false
+	// An embedder that will not name itself leaves the model stamp alone
+	// rather than erasing a good one.
+	if model != "" && meta.EmbedModel != model {
+		meta.EmbedModel = model
+		changed = true
+	}
+	// Checked independently of the model: a recipe change with the model
+	// unchanged is the ordinary case for a kg upgrade, and folding the two
+	// into one early return meant the recipe went unrecorded in exactly that
+	// case — the only case this stamp exists for.
+	if meta.EmbedTextVersion != textVersion {
+		meta.EmbedTextVersion = textVersion
+		changed = true
+	}
+	if !changed {
 		return nil
 	}
-	meta.EmbedModel = model
 	return s.SetMeta(*meta)
 }
 

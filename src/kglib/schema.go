@@ -121,6 +121,10 @@ func (s *Store) migrateEmbeddings() error {
 		// such concept — read paths must treat empty as "unknown", never as
 		// "private", or a not-yet-reindexed graph looks entirely private.
 		`ALTER TABLE Entity ADD visibility STRING`,
+		// Which entityEmbedText recipe the stored entity vectors came from.
+		// Empty on graphs written before this column existed, which means
+		// "unknown" rather than "version 1" — see KGMeta.EmbedTextVersion.
+		`ALTER TABLE KGMeta ADD embed_text_version STRING`,
 	}
 
 	for _, stmt := range migrations {
