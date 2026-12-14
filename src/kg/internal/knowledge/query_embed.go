@@ -35,12 +35,20 @@ import (
 // the session.
 const queryEmbedTimeout = 10 * time.Second
 
-// embedModelSource is the part of a Store that model resolution needs. Taking
-// the interface rather than *Store lets the federated path pass its primary
-// store, and lets tests substitute a stub without a Kuzu database.
+// embedModelSource is the part of a store that query embedding needs: which
+// model its stored vectors are in, and whether it holds any. Taking the
+// interface rather than *Store lets a federated store answer for its whole
+// federation, and lets tests substitute a stub without a Kuzu database.
+//
+// One method rather than a presence probe and a meta read, because the two
+// answers are only ever useful together and their ORDER is load-bearing — a
+// stamp over a graph with no vectors describes nothing. Keeping them separate
+// here put that ordering in the caller, where a federation got it wrong in
+// both directions at once: it read the primary's stamp whatever the layers
+// held, and it read the primary's presence as the federation's. See
+// kglib.Store.StoredVectorModel.
 type embedModelSource interface {
-	GetMeta(projectID string) (*kglib.KGMeta, error)
-	HasEmbeddings(projectID string) (bool, error)
+	StoredVectorModel(projectID string) (string, bool, error)
 }
 
 // SearchEmbedding returns a query vector for semantic search, or nil to mean
@@ -56,18 +64,20 @@ func SearchEmbedding(store embedModelSource, projectID, query string) []float32 
 		return nil
 	}
 
+	var stamped string
 	if store != nil {
-		has, err := store.HasEmbeddings(projectID)
+		model, has, err := store.StoredVectorModel(projectID)
 		if err != nil || !has {
-			// No vectors in the graph: VectorSearch over an empty index can
-			// only return nothing, so the provider call would be pure cost.
-			// A failed probe is treated the same way — a search that still
+			// No vectors to search: VectorSearch over an empty index can only
+			// return nothing, so the provider call would be pure cost. A
+			// failed probe is treated the same way — a search that still
 			// works beats one that fails over a diagnostic query.
 			return nil
 		}
+		stamped = model
 	}
 
-	model := resolveEmbedModel(store, projectID)
+	model := resolveEmbedModel(stamped)
 	if model == "" {
 		// Nothing says which model these vectors are in, so there is no model
 		// a query vector could be built in. Returning nil degrades to keyword
@@ -91,9 +101,10 @@ func SearchEmbedding(store embedModelSource, projectID, query string) []float32 
 	return vectors[0]
 }
 
-// resolveEmbedModel returns the model a query vector must be built with: the
-// one recorded in the graph's meta when there is one, then $KNOWLEDGE_EMBED_MODEL,
-// then the user's configured model, and "" when nothing names one.
+// resolveEmbedModel returns the model a query vector must be built with, given
+// the model the stored vectors are stamped with ("" when nothing names one):
+// the stamp when there is one, then $KNOWLEDGE_EMBED_MODEL, then the user's
+// configured model, and "" when nothing names one at all.
 //
 // The stored model wins deliberately. Cosine distance between vectors from two
 // different models is meaningless, and their widths need not even match, so a
@@ -110,11 +121,9 @@ func SearchEmbedding(store embedModelSource, projectID, query string) []float32 
 // there, which is not an inconsistency: writing asks what these new vectors
 // should be, querying asks what the existing ones already are. See
 // ResolveEmbedModelForWrite in embed_model.go.
-func resolveEmbedModel(store embedModelSource, projectID string) string {
-	if store != nil {
-		if meta, err := store.GetMeta(projectID); err == nil && meta != nil && meta.EmbedModel != "" {
-			return meta.EmbedModel
-		}
+func resolveEmbedModel(stamped string) string {
+	if stamped != "" {
+		return stamped
 	}
 	// Below the stamp, the same sources the write path uses, in the same order
 	// — shell first, then the user's standing choice. A repository is not among
@@ -152,22 +161,32 @@ var newEmbedderForModel = func(model string) (Embedder, error) {
 	return embedder, nil
 }
 
-// EmbedSourceFor returns the store whose stored vectors a query must be
-// matched against: a plain store is its own source, and a federated store's is
-// its primary layer — the project's own graph, whose meta records the model the
-// vectors were written with.
+// EmbedSourceFor returns the source whose stored vectors a query must be
+// comparable with. A plain store is its own source; a federated store answers
+// for its whole federation.
 //
-// Returns nil for anything else (a remote-only federation, a test double),
-// which SearchEmbedding reads as "no probe available": the model then comes
-// from the environment and the presence check is skipped.
+// It used to hand back a federation's PRIMARY layer, which was wrong in both
+// directions at once. A project indexed but never embedded reported "no
+// vectors" for a federation whose personal store or shared scope was fully
+// embedded, silently turning semantic search off everywhere; and the primary's
+// model was applied to layers stamped with a different one, so a query vector
+// from a hosted model was matched against a local model's vectors. The
+// federated StoredVectorModel reports the union and the highest-priority
+// stamp instead, and HybridSearch withholds the vector from layers that
+// disagree with it.
+//
+// Returns nil for anything else (a test double, a search layer this package
+// does not own), which SearchEmbedding reads as "no probe available": the
+// model then comes from the environment and the presence check is skipped.
+// A remote-only federation now answers "no vectors" rather than nil, which is
+// the better answer — a remote layer discards the query embedding and builds
+// its own from its own graph's stamp, so a vector built here was never used.
 func EmbedSourceFor(s KeywordSearcher) embedModelSource {
 	switch v := s.(type) {
 	case *Store:
 		return v
 	case *FederatedStore:
-		if p := v.PrimaryStore(); p != nil {
-			return p
-		}
+		return v
 	}
 	return nil
 }

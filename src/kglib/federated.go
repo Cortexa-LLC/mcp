@@ -169,14 +169,51 @@ func (fs *FederatedStore) HybridSearch(projectID, query string, queryEmbedding [
 	legs := make([]rrfLeg, 0, len(fs.layers))
 	var failures []string
 
-	for _, layer := range fs.layers {
+	// Which layers may be searched with THIS query vector.
+	//
+	// One vector reaches every layer below, but each layer is a separate
+	// database stamped with its own embedding model, and vectors from two
+	// models share no coordinate space. A layer whose stamp disagrees with the
+	// model this vector was built in would rank its own vectors against it
+	// anyway and return the result as a match — and because each layer is one
+	// leg of a rank fusion, an arbitrarily-ordered leg still contributes
+	// full-weight placements. Noise, fused with signal, indistinguishable from
+	// it afterwards.
+	//
+	// Probed only when there is a vector to place: a keyword-only search (the
+	// whole of KeywordSearchFiltered, and every search in a checkout with no
+	// provider configured) must not pay for a probe per layer.
+	var stamps []layerVectors
+	var queryModel string
+	if len(queryEmbedding) > 0 {
+		stamps, queryModel, _ = fs.vectorStamps(projectID)
+	}
+
+	for i, layer := range fs.layers {
 		// Query this layer, honouring a per-layer project ID override
 		layerProjectID := projectID
 		if layer.projectID != "" {
 			layerProjectID = layer.projectID
 		}
 
-		results, err := layer.store.HybridSearch(layerProjectID, query, queryEmbedding, config)
+		// A disagreeing layer loses its vector leg, not its place in the
+		// search: it still contributes keyword matches, which are in no
+		// coordinate space and cannot be wrong about one. Only a layer that
+		// names a model can disagree — an unstamped layer reads as unknown,
+		// which is "nothing to contradict", the same rule checkEmbedModel
+		// applies on the write side.
+		layerEmbedding := queryEmbedding
+		if queryModel != "" && i < len(stamps) && stamps[i].has &&
+			stamps[i].model != "" && !sameEmbedModel(stamps[i].model, queryModel) {
+			layerEmbedding = nil
+			fmt.Fprintf(os.Stderr,
+				"Warning: layer %s was embedded with %s but this search's query vector is in %s — "+
+					"vectors from two models share no coordinate space, so %s contributes keyword "+
+					"matches only. Re-embed it with %s to include it in semantic search\n",
+				layer.name, stamps[i].model, queryModel, layer.name, queryModel)
+		}
+
+		results, err := layer.store.HybridSearch(layerProjectID, query, layerEmbedding, config)
 		if err != nil {
 			// A supporting layer that fails degrades the answer; the primary
 			// one failing means the answer is not an answer.
