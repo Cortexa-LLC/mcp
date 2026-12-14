@@ -101,6 +101,20 @@ func (fs *FederatedStore) PrimaryStore() *Store {
 	return store
 }
 
+// effectiveProjectID is the project ID this layer is queried under: its own
+// override when it has one, the caller's otherwise. See LayerConfig.ProjectID.
+//
+// One definition, because the search loop and the provenance pass must agree:
+// probing the personal store under the caller's project ID rather than
+// "personal" reports no vectors for a store that is fully embedded, which is
+// the per-layer form of the bug the union fixed.
+func (l *layeredStore) effectiveProjectID(projectID string) string {
+	if l.projectID != "" {
+		return l.projectID
+	}
+	return projectID
+}
+
 // isPrimary reports whether a layer is the project's own graph rather than a
 // supporting one.
 //
@@ -180,37 +194,49 @@ func (fs *FederatedStore) HybridSearch(projectID, query string, queryEmbedding [
 	// full-weight placements. Noise, fused with signal, indistinguishable from
 	// it afterwards.
 	//
-	// Probed only when there is a vector to place: a keyword-only search (the
-	// whole of KeywordSearchFiltered, and every search in a checkout with no
-	// provider configured) must not pay for a probe per layer.
-	var stamps []layerVectors
-	var queryModel string
+	// Normally the caller has already paid for this pass: it needed the same
+	// answer to decide which model to build the query vector in, and passes it
+	// back through config.Provenance. Recomputing it here instead probed every
+	// layer twice per search — and, worse, could choose a different model than
+	// the vector was actually built in if a write landed between the two
+	// passes, withholding the vector from the layer it was built for.
+	//
+	// Consulted only when there is a vector to place: a keyword-only search
+	// (the whole of KeywordSearchFiltered, and every search in a checkout with
+	// no provider configured) must not pay for a probe per layer.
+	var prov VectorProvenance
 	if len(queryEmbedding) > 0 {
-		stamps, queryModel, _ = fs.vectorStamps(projectID)
+		if config.Provenance != nil && config.Provenance.describes(fs) {
+			prov = *config.Provenance
+		} else {
+			prov = fs.VectorProvenance(projectID)
+		}
 	}
 
 	for i, layer := range fs.layers {
 		// Query this layer, honouring a per-layer project ID override
-		layerProjectID := projectID
-		if layer.projectID != "" {
-			layerProjectID = layer.projectID
-		}
+		layerProjectID := layer.effectiveProjectID(projectID)
 
 		// A disagreeing layer loses its vector leg, not its place in the
 		// search: it still contributes keyword matches, which are in no
-		// coordinate space and cannot be wrong about one. Only a layer that
-		// names a model can disagree — an unstamped layer reads as unknown,
-		// which is "nothing to contradict", the same rule checkEmbedModel
-		// applies on the write side.
+		// coordinate space and cannot be wrong about one.
+		//
+		// Only a layer that NAMES a model can disagree, so both names are
+		// required to be non-empty before the comparison. An unstamped layer
+		// reads as unknown, which is "nothing to contradict" — the same rule
+		// checkEmbedModel applies on the write side. Leaning on
+		// sameEmbedModel's empty-is-never-equal rule instead inverts this: it
+		// answers false for an unknown, and false here means "withhold", so
+		// every pre-stamp layer would silently lose its vectors.
 		layerEmbedding := queryEmbedding
-		if queryModel != "" && i < len(stamps) && stamps[i].has &&
-			stamps[i].model != "" && !sameEmbedModel(stamps[i].model, queryModel) {
+		if prov.Model != "" && i < len(prov.layers) && prov.layers[i].has &&
+			prov.layers[i].model != "" && !sameEmbedModel(prov.layers[i].model, prov.Model) {
 			layerEmbedding = nil
 			fmt.Fprintf(os.Stderr,
 				"Warning: layer %s was embedded with %s but this search's query vector is in %s — "+
 					"vectors from two models share no coordinate space, so %s contributes keyword "+
 					"matches only. Re-embed it with %s to include it in semantic search\n",
-				layer.name, stamps[i].model, queryModel, layer.name, queryModel)
+				layer.name, prov.layers[i].model, prov.Model, layer.name, prov.Model)
 		}
 
 		results, err := layer.store.HybridSearch(layerProjectID, query, layerEmbedding, config)

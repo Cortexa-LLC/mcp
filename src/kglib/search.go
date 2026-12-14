@@ -63,6 +63,18 @@ type SearchConfig struct {
 	// of a search that calls out to a model. Nil means context.Background().
 	Context context.Context
 
+	// Provenance carries forward what the caller already learned about the
+	// stored vectors while deciding which model to build the query vector in.
+	//
+	// A federated search needs the same answer a second time, to decide which
+	// layers may be searched with that vector at all. Passing it rather than
+	// recomputing it is not only the cheaper of the two — it is the only one
+	// that guarantees both decisions were made from the same reading, so a
+	// write landing mid-search cannot make the second pass pick a model the
+	// vector was not built in. Nil means "not computed", and a federated
+	// search then takes its own pass; a plain store ignores the field.
+	Provenance *VectorProvenance
+
 	Limit int // maximum results to return, default 20
 }
 

@@ -22,13 +22,12 @@ import (
 type stubEmbedSource struct {
 	model  string
 	has    bool
-	err    error
 	probes int
 }
 
-func (s *stubEmbedSource) StoredVectorModel(string) (string, bool, error) {
+func (s *stubEmbedSource) VectorProvenance(string) kglib.VectorProvenance {
 	s.probes++
-	return s.model, s.has, s.err
+	return kglib.VectorProvenance{Model: s.model, HasVectors: s.has}
 }
 
 // fakeEmbedder records what it was asked to embed and returns a fixed vector,
@@ -81,8 +80,8 @@ func TestSearchEmbedding_SkipsUnembeddedGraph(t *testing.T) {
 	models := withFakeEmbedder(t, fake, nil)
 
 	src := &stubEmbedSource{has: false}
-	if got := SearchEmbedding(src, "p", "why kuzu"); got != nil {
-		t.Errorf("embedded a query against a graph with no vectors (got %d dims)", len(got))
+	if got := SearchEmbedding(src, "p", "why kuzu"); got.Vector != nil {
+		t.Errorf("embedded a query against a graph with no vectors (got %d dims)", len(got.Vector))
 	}
 	if len(*models) != 0 {
 		t.Errorf("constructed a provider for an unembedded graph: %v", *models)
@@ -104,7 +103,7 @@ func TestSearchEmbedding_EmbedsWhenTheGraphHasVectors(t *testing.T) {
 
 	src := &stubEmbedSource{has: true, model: "text-embedding-3-small"}
 	got := SearchEmbedding(src, "p", "why kuzu")
-	if len(got) != 3 || got[0] != 0.4 {
+	if len(got.Vector) != 3 || got.Vector[0] != 0.4 {
 		t.Fatalf("expected the provider's vector, got %v", got)
 	}
 	if len(fake.calls) != 1 || len(fake.calls[0]) != 1 || fake.calls[0][0] != "why kuzu" {
@@ -122,8 +121,8 @@ func TestSearchEmbedding_NoProviderIsNotAnError(t *testing.T) {
 	withFakeEmbedder(t, &fakeEmbedder{}, errors.New("no API key"))
 
 	src := &stubEmbedSource{has: true, model: "text-embedding-3-small"}
-	if got := SearchEmbedding(src, "p", "why kuzu"); got != nil {
-		t.Errorf("returned a vector with no provider configured (got %d dims)", len(got))
+	if got := SearchEmbedding(src, "p", "why kuzu"); got.Vector != nil {
+		t.Errorf("returned a vector with no provider configured (got %d dims)", len(got.Vector))
 	}
 }
 
@@ -135,7 +134,7 @@ func TestSearchEmbedding_ProviderFailureFallsBack(t *testing.T) {
 	withFakeEmbedder(t, fake, nil)
 
 	src := &stubEmbedSource{has: true}
-	if got := SearchEmbedding(src, "p", "why kuzu"); got != nil {
+	if got := SearchEmbedding(src, "p", "why kuzu"); got.Vector != nil {
 		t.Error("a failing provider should degrade to keyword search, not produce a vector")
 	}
 }
@@ -147,7 +146,7 @@ func TestSearchEmbedding_EmptyQuery(t *testing.T) {
 	withFakeEmbedder(t, fake, nil)
 
 	src := &stubEmbedSource{has: true}
-	if got := SearchEmbedding(src, "p", ""); got != nil {
+	if got := SearchEmbedding(src, "p", ""); got.Vector != nil {
 		t.Error("embedded an empty query")
 	}
 	if src.probes != 0 {
@@ -158,24 +157,16 @@ func TestSearchEmbedding_EmptyQuery(t *testing.T) {
 	}
 }
 
-// TestSearchEmbedding_ProbeFailureFallsBack keeps a broken or legacy database
-// searchable: if the presence probe errors, keyword search still runs and no
-// provider call is made.
-func TestSearchEmbedding_ProbeFailureFallsBack(t *testing.T) {
-	fake := &fakeEmbedder{}
-	withFakeEmbedder(t, fake, nil)
-
-	// has=true alongside the error isolates the error check: with has=false
-	// the fallback would happen anyway and the test would prove nothing.
-	src := &stubEmbedSource{has: true, err: os.ErrInvalid}
-	if got := SearchEmbedding(src, "p", "anything"); got != nil {
-		t.Error("probe failure should degrade to keyword search, not produce a vector")
-	}
-	if len(fake.calls) != 0 {
-		t.Errorf("sent %d embedding request(s) after a failed probe", len(fake.calls))
-	}
-}
-
+// A broken or legacy database stays searchable: a failed probe degrades to
+// keyword search rather than failing the query.
+//
+// The failure is no longer expressible from here, because VectorProvenance
+// reports no error — a failed probe and an un-embedded graph are the same
+// answer to the only question this caller asks, and a caller that cannot tell
+// them apart cannot act differently on them either. The property moves to
+// kglib, where a real database can actually be broken
+// (TestVectorProvenanceDegradesWhenTheProbeFails).
+//
 // A model named over a graph with no vectors buys nothing, and must not be
 // allowed to buy a provider call either.
 //
@@ -191,8 +182,8 @@ func TestSearchEmbedding_AModelOverNoVectorsBuysNothing(t *testing.T) {
 	models := withFakeEmbedder(t, fake, nil)
 
 	src := &stubEmbedSource{has: false, model: "text-embedding-3-small"}
-	if got := SearchEmbedding(src, "p", "why kuzu"); got != nil {
-		t.Errorf("embedded a query against a graph with no vectors (got %d dims)", len(got))
+	if got := SearchEmbedding(src, "p", "why kuzu"); got.Vector != nil {
+		t.Errorf("embedded a query against a graph with no vectors (got %d dims)", len(got.Vector))
 	}
 	if len(*models) != 0 {
 		t.Errorf("constructed a provider for a stamp describing no vectors: %v", *models)
@@ -210,7 +201,7 @@ func TestSearchEmbedding_NilStoreUsesTheEnvironment(t *testing.T) {
 	fake := &fakeEmbedder{}
 	models := withFakeEmbedder(t, fake, nil)
 
-	if got := SearchEmbedding(nil, "p", "retention"); got == nil {
+	if got := SearchEmbedding(nil, "p", "retention"); got.Vector == nil {
 		t.Fatal("expected a vector: a nil store means the probe is skipped, not that search degrades")
 	}
 	if len(*models) != 1 || (*models)[0] != "ollama:nomic-embed-text" {
@@ -289,8 +280,8 @@ func TestSearchEmbeddingNeverInventsAProvider(t *testing.T) {
 
 	// A graph that HAS vectors but no recorded model: the probe passes, so the
 	// only thing standing between this and a provider call is the empty model.
-	if got := SearchEmbedding(&stubEmbedSource{has: true}, "p", "a query"); got != nil {
-		t.Errorf("SearchEmbedding() = %v, want nil (keyword only)", got)
+	if got := SearchEmbedding(&stubEmbedSource{has: true}, "p", "a query"); got.Vector != nil {
+		t.Errorf("SearchEmbedding() = %v, want nil (keyword only)", got.Vector)
 	}
 }
 
@@ -338,10 +329,8 @@ func TestEmbedSourceForFederatedStoreIsTheFederation(t *testing.T) {
 	if source == nil {
 		t.Fatal("a federated store has no embed source")
 	}
-	model, has, err := source.StoredVectorModel("p")
-	if err != nil {
-		t.Fatalf("StoredVectorModel: %v", err)
-	}
+	provenance := source.VectorProvenance("p")
+	model, has := provenance.Model, provenance.HasVectors
 	if !has {
 		t.Error("reported no vectors: the un-embedded primary was asked on behalf of a " +
 			"federation whose layer is fully embedded, which switches semantic search off")
@@ -354,7 +343,7 @@ func TestEmbedSourceForFederatedStoreIsTheFederation(t *testing.T) {
 	// the vectors is that a query vector gets made.
 	fake := &fakeEmbedder{vector: []float32{0.1, 0.2, 0.3}}
 	models := withFakeEmbedder(t, fake, nil)
-	if got := SearchEmbedding(source, "p", "retention"); got == nil {
+	if got := SearchEmbedding(source, "p", "retention"); got.Vector == nil {
 		t.Error("no query vector built for a federation that holds vectors")
 	}
 	if len(*models) != 1 || (*models)[0] != "ollama:qwen3-embedding" {
@@ -419,7 +408,8 @@ func TestFederatedSearchDoesNotMatchAcrossEmbedModels(t *testing.T) {
 	models := withFakeEmbedder(t, fake, nil)
 
 	source := EmbedSourceFor(fs)
-	vector := SearchEmbedding(source, pid, noKeywordMatch)
+	qv := SearchEmbedding(source, pid, noKeywordMatch)
+	vector := qv.Vector
 	if vector == nil {
 		t.Fatal("no query vector built: the primary holds vectors and names a model")
 	}
@@ -451,5 +441,63 @@ func TestFederatedSearchDoesNotMatchAcrossEmbedModels(t *testing.T) {
 	if !found {
 		t.Error("the matching layer lost its semantic match too: the guard excluded " +
 			"everything rather than the disagreeing layer")
+	}
+}
+
+// The vector carries the provenance it was built from.
+//
+// Dropping it is invisible from the outside — a federated search that receives
+// no provenance simply takes its own pass and reaches the same verdict — so
+// the only thing a behavioural test can see is the duplicated probe. Asserting
+// the carried value directly is what pins the wiring; kglib's
+// TestFederatedSearchReusesTheCallersProvenancePass pins that a search handed
+// one actually spends it.
+func TestSearchEmbeddingCarriesTheProvenanceItWasBuiltFrom(t *testing.T) {
+	withFakeEmbedder(t, &fakeEmbedder{vector: []float32{0.1, 0.2, 0.3}}, nil)
+
+	src := &stubEmbedSource{has: true, model: "ollama:qwen3-embedding"}
+	qv := SearchEmbedding(src, "p", "retention")
+	if qv.Vector == nil {
+		t.Fatal("no vector built")
+	}
+	if !qv.Provenance.HasVectors || qv.Provenance.Model != "ollama:qwen3-embedding" {
+		t.Errorf("Provenance = %+v; want the reading the vector was built from — a federated "+
+			"search needs the same answer and must not have to probe for it again",
+			qv.Provenance)
+	}
+	if src.probes != 1 {
+		t.Errorf("probed %d times building one query vector, want 1", src.probes)
+	}
+}
+
+// Apply attaches a provenance only when there is a vector for it to describe.
+//
+// A zero QueryVector means keyword-only, and a zero provenance means "nothing
+// was probed". Attaching the latter would hand a federated search a reading
+// that was never taken — harmless today, because a nil vector stops the search
+// consulting it at all, but the field's whole contract is "nil means not
+// computed" and a config outlives the call it was built for.
+func TestQueryVectorApplyOnlyAttachesARealReading(t *testing.T) {
+	base := kglib.SearchConfig{Limit: 10}
+
+	if got := (QueryVector{}).Apply(base); got.Provenance != nil {
+		t.Errorf("Provenance = %+v, want nil: nothing was probed and nothing was built",
+			got.Provenance)
+	}
+
+	built := QueryVector{
+		Vector:     []float32{1, 0, 0},
+		Provenance: kglib.VectorProvenance{Model: "ollama:qwen3-embedding", HasVectors: true},
+	}
+	got := built.Apply(base)
+	if got.Provenance == nil {
+		t.Fatal("Provenance = nil for a vector that was actually built")
+	}
+	if got.Provenance.Model != "ollama:qwen3-embedding" {
+		t.Errorf("Provenance.Model = %q, want the model carried with the vector",
+			got.Provenance.Model)
+	}
+	if base.Provenance != nil {
+		t.Error("Apply mutated the config it was given instead of returning a copy")
 	}
 }

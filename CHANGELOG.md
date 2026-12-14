@@ -342,15 +342,23 @@ everything below it is unreleased.
   1536-dim one compared cleanly.
 
   Reproduced before the fix over two real databases — a query matching the layer's
-  entity by no keyword at all returned it, ranked. Each layer's stamp is now read once
-  per search, and a layer whose model disagrees with the query vector's loses its
-  **vector** leg only: its keyword matches still fuse, since those are in no coordinate
-  space and cannot be wrong about one. A layer that names no model reads as unknown
-  rather than as a conflict, the same rule the write-side guard applies, so graphs whose
-  vectors predate the stamp are not silently downgraded. The comparison itself is now
-  one function shared by both sides, because a read side and a write side that disagree
-  about what counts as the same model is how a guard comes to refuse a graph it has no
-  quarrel with.
+  entity by no keyword at all returned it, ranked. A layer whose model disagrees with
+  the query vector's now loses its **vector** leg only: its keyword matches still fuse,
+  since those are in no coordinate space and cannot be wrong about one. A layer that
+  names no model reads as unknown rather than as a conflict, the same rule the
+  write-side guard applies, so graphs whose vectors predate the stamp are not silently
+  downgraded. The comparison itself is now one function shared by both sides, because a
+  read side and a write side that disagree about what counts as the same model is how a
+  guard comes to refuse a graph it has no quarrel with.
+
+  Each layer is probed **once per search**, not once per decision. Two things need the
+  same answer — the caller, to choose which model to build the query vector in, and the
+  search, to choose which layers may be searched with it — so the reading travels
+  forward in `SearchConfig.Provenance` rather than being taken twice. The duplicate was
+  mostly a cost, on the agent-driven preflight path and scaling with layer count; the
+  reason it is a correctness fix too is that two independent readings can disagree when
+  a write lands between them, and the search would then withhold the vector from the
+  very layer it was built for.
 
   Remote hub layers were never affected and still are not: a remote layer discards the
   query embedding and the hub builds its own from its own graph's stamp. `kg search

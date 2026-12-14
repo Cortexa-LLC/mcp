@@ -377,8 +377,9 @@ func (s *Server) searchGraph(name string, info *GraphInfo, query string, limit i
 
 	cfg := knowledge.DefaultSearchConfig()
 	cfg.Limit = limit
+	qv := knowledge.SearchEmbedding(store, info.ProjectID, query)
 	results, err := store.HybridSearch(info.ProjectID, query,
-		knowledge.SearchEmbedding(store, info.ProjectID, query), cfg)
+		qv.Vector, qv.Apply(cfg))
 	if err != nil {
 		return nil, fmt.Errorf("search graph %s: %w", name, err)
 	}

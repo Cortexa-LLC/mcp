@@ -1,7 +1,6 @@
 package kglib
 
 import (
-	"fmt"
 	"testing"
 )
 
@@ -12,18 +11,24 @@ import (
 // its vectors is otherwise invisible from the outside, because a layer that
 // ranks garbage and a layer that ranks nothing both just return results.
 type stampedVectorLayer struct {
-	name       string
-	model      string
-	has        bool
-	probeErr   error
-	probes     int
-	embeddings [][]float32
-	results    []*SearchResult
+	name string
+	// model and has are what this layer reports as its provenance.
+	model string
+	has   bool
+	// unprobeable makes the layer report nothing at all, standing in for a
+	// locked or broken database whose probe failed.
+	unprobeable bool
+	probes      int
+	embeddings  [][]float32
+	results     []*SearchResult
 }
 
-func (l *stampedVectorLayer) StoredVectorModel(string) (string, bool, error) {
+func (l *stampedVectorLayer) VectorProvenance(string) VectorProvenance {
 	l.probes++
-	return l.model, l.has, l.probeErr
+	if l.unprobeable {
+		return VectorProvenance{}
+	}
+	return VectorProvenance{Model: l.model, HasVectors: l.has}
 }
 
 func (l *stampedVectorLayer) HybridSearch(_, _ string, queryEmbedding []float32, _ SearchConfig) ([]*SearchResult, error) {
@@ -68,25 +73,18 @@ func TestStoredVectorModelIgnoresAStampOverNoVectors(t *testing.T) {
 		t.Fatalf("SetMeta: %v", err)
 	}
 
-	model, has, err := store.StoredVectorModel(pid)
-	if err != nil {
-		t.Fatalf("StoredVectorModel: %v", err)
-	}
-	if has || model != "" {
-		t.Errorf("model=%q has=%v; a stamp over a graph with no vectors must report neither",
-			model, has)
+	prov := store.VectorProvenance(pid)
+	if prov.HasVectors || prov.Model != "" {
+		t.Errorf("%+v; a stamp over a graph with no vectors must report neither", prov)
 	}
 
 	// The same stamp, once it describes something, is the answer.
 	if err := store.SetEmbedding(entity.ID, pid, make([]float32, embeddingDim)); err != nil {
 		t.Fatalf("SetEmbedding: %v", err)
 	}
-	model, has, err = store.StoredVectorModel(pid)
-	if err != nil {
-		t.Fatalf("StoredVectorModel: %v", err)
-	}
-	if !has || model != "text-embedding-3-small" {
-		t.Errorf("model=%q has=%v; want the stamp now that vectors exist", model, has)
+	prov = store.VectorProvenance(pid)
+	if !prov.HasVectors || prov.Model != "text-embedding-3-small" {
+		t.Errorf("%+v; want the stamp now that vectors exist", prov)
 	}
 }
 
@@ -105,15 +103,12 @@ func TestStoredVectorModelReportsVectorsWithNoStamp(t *testing.T) {
 		t.Fatalf("SetEmbedding: %v", err)
 	}
 
-	model, has, err := store.StoredVectorModel(pid)
-	if err != nil {
-		t.Fatalf("StoredVectorModel: %v", err)
-	}
-	if !has {
+	prov := store.VectorProvenance(pid)
+	if !prov.HasVectors {
 		t.Error("a graph with vectors and no meta row reported no vectors")
 	}
-	if model != "" {
-		t.Errorf("model = %q, want empty: unknown is not a model", model)
+	if prov.Model != "" {
+		t.Errorf("Model = %q, want empty: unknown is not a model", prov.Model)
 	}
 }
 
@@ -133,15 +128,12 @@ func TestFederatedStoredVectorModelUnionsTheLayers(t *testing.T) {
 		{Name: bare.name, Store: bare, Priority: 10},
 	})
 
-	model, has, err := fs.StoredVectorModel("p")
-	if err != nil {
-		t.Fatalf("StoredVectorModel: %v", err)
-	}
-	if !has {
+	prov := fs.VectorProvenance("p")
+	if !prov.HasVectors {
 		t.Error("federation reported no vectors while a layer holds them")
 	}
-	if model != "ollama:qwen3-embedding" {
-		t.Errorf("model = %q; want the embedded layer's, since the primary names none", model)
+	if prov.Model != "ollama:qwen3-embedding" {
+		t.Errorf("Model = %q; want the embedded layer's, since the primary names none", prov.Model)
 	}
 }
 
@@ -156,12 +148,8 @@ func TestFederatedStoredVectorModelPrefersTheHighestPriorityStamp(t *testing.T) 
 		{Name: high.name, Store: high, Priority: 10},
 	})
 
-	model, _, err := fs.StoredVectorModel("p")
-	if err != nil {
-		t.Fatalf("StoredVectorModel: %v", err)
-	}
-	if model != "text-embedding-3-small" {
-		t.Errorf("model = %q; want the highest-priority layer's stamp", model)
+	if prov := fs.VectorProvenance("p"); prov.Model != "text-embedding-3-small" {
+		t.Errorf("Model = %q; want the highest-priority layer's stamp", prov.Model)
 	}
 }
 
@@ -265,7 +253,7 @@ func TestFederatedKeywordSearchProbesNoLayerProvenance(t *testing.T) {
 // embedding and builds its own from its own graph's stamp — and a local layer
 // whose probe errors is no more informative.
 func TestFederatedSearchToleratesALayerThatCannotReportProvenance(t *testing.T) {
-	broken := &stampedVectorLayer{name: "broken", has: true, probeErr: fmt.Errorf("database locked")}
+	broken := &stampedVectorLayer{name: "broken", unprobeable: true}
 	primary := &stampedVectorLayer{name: "primary", model: "text-embedding-3-small", has: true}
 
 	fs := NewFederatedStore([]LayerConfig{
@@ -311,9 +299,9 @@ type projectIDRecordingLayer struct {
 	probedProjectID string
 }
 
-func (l *projectIDRecordingLayer) StoredVectorModel(projectID string) (string, bool, error) {
+func (l *projectIDRecordingLayer) VectorProvenance(projectID string) VectorProvenance {
 	l.probedProjectID = projectID
-	return l.stampedVectorLayer.StoredVectorModel(projectID)
+	return l.stampedVectorLayer.VectorProvenance(projectID)
 }
 
 // Model names are compared as resolved identities, so the read side and the
@@ -330,6 +318,15 @@ func TestSameEmbedModel(t *testing.T) {
 		{"ollama:qwen3-embedding", "ollama:qwen3-embedding", true},
 		{"text-embedding-3-small", "text-embedding-3-large", false},
 		{"ollama:nomic-embed-text", "text-embedding-3-small", false},
+		// An unknown model matches nothing, including another unknown.
+		// ProviderFor maps "" to its default provider with an empty name, so
+		// without the guard two unknowns compare EQUAL — and "unknown" is
+		// precisely the case every caller treats as "nothing to contradict",
+		// the opposite of a match. Measured: without the guard this row is the
+		// only thing that fails.
+		{"", "", false},
+		{"", "text-embedding-3-small", false},
+		{"text-embedding-3-small", "", false},
 		// Same bare name, different provider: distinct models that happen to
 		// share a name must not be fused into one coordinate space.
 		{"openai:shared-name", "ollama:shared-name", false},
@@ -338,5 +335,125 @@ func TestSameEmbedModel(t *testing.T) {
 		if got := sameEmbedModel(c.a, c.b); got != c.want {
 			t.Errorf("sameEmbedModel(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
 		}
+	}
+}
+
+// The provenance is computed ONCE per search, not once per place that needs it.
+//
+// Two things need the same answer — the caller, to pick the model to build the
+// query vector in, and HybridSearch, to pick which layers may be searched with
+// it. Recomputing it in the second place probed every layer twice per search,
+// on the agent-driven preflight path, while the diff claimed it was read once.
+//
+// The second cost is the one that matters more: two independent readings can
+// disagree if a write lands between them, and HybridSearch would then withhold
+// the vector from the very layer it was built for. Passing the reading forward
+// makes that impossible rather than unlikely.
+func TestFederatedSearchReusesTheCallersProvenancePass(t *testing.T) {
+	primary := &stampedVectorLayer{name: "primary", model: "text-embedding-3-small", has: true}
+	personal := &stampedVectorLayer{name: "personal", model: "ollama:qwen3-embedding", has: true}
+
+	fs := NewFederatedStore([]LayerConfig{
+		{Name: personal.name, Store: personal, Priority: 0},
+		{Name: primary.name, Store: primary, Priority: 10},
+	})
+
+	// What a caller does: one pass to decide the model, then the search.
+	prov := fs.VectorProvenance("p")
+	if primary.probes != 1 || personal.probes != 1 {
+		t.Fatalf("the caller's own pass probed (%d, %d) times, want (1, 1)",
+			primary.probes, personal.probes)
+	}
+
+	config := SearchConfig{Limit: 10, Provenance: &prov}
+	if _, err := fs.HybridSearch("p", "retention", []float32{1, 0, 0}, config); err != nil {
+		t.Fatalf("HybridSearch: %v", err)
+	}
+
+	if primary.probes != 1 || personal.probes != 1 {
+		t.Errorf("layers probed (%d, %d) times across the whole search, want (1, 1): the "+
+			"search re-probed for an answer the caller had already paid for",
+			primary.probes, personal.probes)
+	}
+	// And the carried answer is actually acted on, not merely accepted.
+	if personal.searchedByVector() {
+		t.Error("the disagreeing layer kept its vector leg, so the carried provenance was " +
+			"stored but never consulted")
+	}
+}
+
+// A provenance that does not describe THIS federation is not trusted.
+//
+// A SearchConfig travels by value through code that does not know which store
+// will answer it, so a provenance computed for a plain store — or for a
+// different federation — can reach a federated search. Its per-layer detail is
+// positional, so reading it against the wrong layers would exclude whichever
+// ones happened to line up. A mismatch must cost a fresh pass, not a wrong
+// answer.
+func TestFederatedSearchIgnoresAProvenanceForADifferentStore(t *testing.T) {
+	primary := &stampedVectorLayer{name: "primary", model: "text-embedding-3-small", has: true}
+	personal := &stampedVectorLayer{name: "personal", model: "ollama:qwen3-embedding", has: true}
+
+	fs := NewFederatedStore([]LayerConfig{
+		{Name: personal.name, Store: personal, Priority: 0},
+		{Name: primary.name, Store: primary, Priority: 10},
+	})
+
+	// A plain store's provenance: a real reading, but of one database, so it
+	// carries no layer detail at all.
+	foreign := VectorProvenance{Model: "text-embedding-3-small", HasVectors: true}
+	config := SearchConfig{Limit: 10, Provenance: &foreign}
+	if _, err := fs.HybridSearch("p", "retention", []float32{1, 0, 0}, config); err != nil {
+		t.Fatalf("HybridSearch: %v", err)
+	}
+
+	if primary.probes != 1 || personal.probes != 1 {
+		t.Errorf("layers probed (%d, %d) times, want (1, 1): a provenance that cannot "+
+			"describe this federation must be replaced by a fresh pass",
+			primary.probes, personal.probes)
+	}
+	if personal.searchedByVector() {
+		t.Error("the disagreeing layer kept its vector leg: the foreign provenance was " +
+			"trusted instead of being replaced")
+	}
+}
+
+// A probe that fails degrades to "nothing known" rather than failing the
+// search, and does so against a real broken database rather than a stub.
+//
+// This is the half of the old stub-level probe-failure test that could survive
+// VectorProvenance dropping its error: a failed probe and an un-embedded graph
+// are the same answer to the only question the caller asks, so the difference
+// is no longer expressible from outside — but it still has to be handled here.
+func TestVectorProvenanceDegradesWhenTheProbeFails(t *testing.T) {
+	const pid = "proj-broken-probe"
+	store := setupTestStore(t)
+	defer store.Close()
+
+	entity, err := store.CreateEntity("thing", "function", pid)
+	if err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	if err := store.SetEmbedding(entity.ID, pid, make([]float32, embeddingDim)); err != nil {
+		t.Fatalf("SetEmbedding: %v", err)
+	}
+	if err := store.SetMeta(KGMeta{ProjectID: pid, EmbedModel: "text-embedding-3-small"}); err != nil {
+		t.Fatalf("SetMeta: %v", err)
+	}
+	// Reads as embedded right up until the column it probes is gone.
+	if prov := store.VectorProvenance(pid); !prov.HasVectors {
+		t.Fatal("fixture invalid: the graph does not read as embedded before the break")
+	}
+
+	result, err := store.Query("ALTER TABLE Entity DROP embedding")
+	if err != nil {
+		t.Fatalf("drop embedding column: %v", err)
+	}
+	result.Close()
+
+	prov := store.VectorProvenance(pid)
+	if prov.HasVectors || prov.Model != "" {
+		t.Errorf("%+v; a database whose probe cannot run knows nothing — reporting the "+
+			"stamp anyway would build a query vector for vectors it cannot reach", prov)
 	}
 }

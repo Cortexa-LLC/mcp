@@ -46,49 +46,79 @@ const queryEmbedTimeout = 10 * time.Second
 // here put that ordering in the caller, where a federation got it wrong in
 // both directions at once: it read the primary's stamp whatever the layers
 // held, and it read the primary's presence as the federation's. See
-// kglib.Store.StoredVectorModel.
+// kglib.Store.VectorProvenance.
 type embedModelSource interface {
-	StoredVectorModel(projectID string) (string, bool, error)
+	VectorProvenance(projectID string) kglib.VectorProvenance
 }
 
-// SearchEmbedding returns a query vector for semantic search, or nil to mean
-// "keyword only". It never returns an error: every failure mode here is a
-// degradation to the behaviour the caller had before, and a search that still
-// works is a better answer than one that fails.
+// QueryVector is a query vector together with what was learned about the stored
+// vectors while building it.
+//
+// The provenance travels with the vector because a federated search needs the
+// same answer again — to decide which layers may be searched with this vector
+// at all — and the two decisions have to come from one reading. See
+// kglib.SearchConfig.Provenance.
+type QueryVector struct {
+	// Vector is the query embedding, or nil for "keyword only".
+	Vector []float32
+
+	// Provenance is the stored-vector provenance this vector was built from.
+	// Zero when no store was available to probe.
+	Provenance kglib.VectorProvenance
+}
+
+// Apply attaches this vector's provenance to a search config, so the search
+// does not re-probe for an answer the caller already has.
+//
+// Only attached when a vector was actually built. A nil vector means the
+// search is keyword-only and will not consult the provenance at all, and a
+// zero provenance from an unprobed store must not be mistaken for a real
+// reading of one.
+func (qv QueryVector) Apply(config kglib.SearchConfig) kglib.SearchConfig {
+	if len(qv.Vector) > 0 {
+		provenance := qv.Provenance
+		config.Provenance = &provenance
+	}
+	return config
+}
+
+// SearchEmbedding returns a query vector for semantic search, or a zero
+// QueryVector to mean "keyword only". It never returns an error: every failure
+// mode here is a degradation to the behaviour the caller had before, and a
+// search that still works is a better answer than one that fails.
 //
 // store may be nil (a surface with no handle on the primary database), in which
 // case the embedding-presence probe is skipped and the model comes from the
 // environment alone.
-func SearchEmbedding(store embedModelSource, projectID, query string) []float32 {
+func SearchEmbedding(store embedModelSource, projectID, query string) QueryVector {
 	if query == "" {
-		return nil
+		return QueryVector{}
 	}
 
-	var stamped string
+	var provenance kglib.VectorProvenance
 	if store != nil {
-		model, has, err := store.StoredVectorModel(projectID)
-		if err != nil || !has {
+		provenance = store.VectorProvenance(projectID)
+		if !provenance.HasVectors {
 			// No vectors to search: VectorSearch over an empty index can only
 			// return nothing, so the provider call would be pure cost. A
-			// failed probe is treated the same way — a search that still
-			// works beats one that fails over a diagnostic query.
-			return nil
+			// failed probe reports the same way — a search that still works
+			// beats one that fails over a diagnostic query.
+			return QueryVector{}
 		}
-		stamped = model
 	}
 
-	model := resolveEmbedModel(stamped)
+	model := resolveEmbedModel(provenance.Model)
 	if model == "" {
 		// Nothing says which model these vectors are in, so there is no model
 		// a query vector could be built in. Returning nil degrades to keyword
 		// rather than picking a provider, which would both cost a request and
 		// send the query text somewhere nobody chose.
-		return nil
+		return QueryVector{}
 	}
 	embedder, err := newEmbedderForModel(model)
 	if err != nil {
 		// No provider configured (the usual case: no OPENAI_API_KEY).
-		return nil
+		return QueryVector{}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), queryEmbedTimeout)
@@ -96,9 +126,9 @@ func SearchEmbedding(store embedModelSource, projectID, query string) []float32 
 
 	vectors, err := embedder.Embed(ctx, []string{query})
 	if err != nil || len(vectors) == 0 {
-		return nil
+		return QueryVector{}
 	}
-	return vectors[0]
+	return QueryVector{Vector: vectors[0], Provenance: provenance}
 }
 
 // resolveEmbedModel returns the model a query vector must be built with, given
@@ -171,9 +201,9 @@ var newEmbedderForModel = func(model string) (Embedder, error) {
 // embedded, silently turning semantic search off everywhere; and the primary's
 // model was applied to layers stamped with a different one, so a query vector
 // from a hosted model was matched against a local model's vectors. The
-// federated StoredVectorModel reports the union and the highest-priority
-// stamp instead, and HybridSearch withholds the vector from layers that
-// disagree with it.
+// federated VectorProvenance reports the union and the highest-priority stamp
+// instead, and HybridSearch withholds the vector from layers that disagree
+// with it.
 //
 // Returns nil for anything else (a test double, a search layer this package
 // does not own), which SearchEmbedding reads as "no probe available": the
