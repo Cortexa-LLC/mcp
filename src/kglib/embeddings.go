@@ -251,27 +251,54 @@ func (s *Store) checkEmbedModel(projectID, model string) error {
 // until its owner re-embedded from scratch — turning a quality regression on
 // some entities into a hard stop on all of them.
 //
-// A graph with no recorded recipe is not reported BY THIS CHECK. An empty
-// stamp means unknown, and warning on it directly would also fire on graphs
-// with no old vectors to warn about — every freshly indexed project, which has
-// a stamp from the environment and nothing embedded yet.
+// An empty stamp is reported too, and that took a second look to get right.
+// Warning on it directly would fire on every freshly indexed project, which
+// has nothing embedded yet and no older recipe to warn about -- so for a while
+// this check stayed quiet on it and left the report to `kg meta`. The cost of
+// that silence was paid by exactly the graphs the v1->v2 bump affected: a
+// graph embedded before the stamp existed got no warning from the command it
+// would run, only from one it had no reason to run.
 //
-// So this check stays quiet on the state that matters most right now: a graph
-// embedded before the stamp existed, whose vectors are demonstrably an older
-// recipe but whose field is empty. That is reported by `kg meta` instead, which
-// reads the stamp and the presence of entity vectors together and can therefore
-// tell "no recipe to report" from "a recipe that was never recorded".
+// The distinction the check was missing is the one `kg meta` makes: read the
+// stamp and the presence of ENTITY vectors together, and "no recipe to
+// report" separates cleanly from "a recipe that was never recorded". Entity
+// vectors specifically, because the recipe describes entityEmbedText's output
+// and nothing else -- a graph holding only observation vectors has no recipe
+// to have lost.
 //
-// Reporting it there rather than inferring a value and storing it keeps this
-// field describing only what was observed, and makes the report immediate --
-// a stored inference could only be acted on by the run after the one that
-// wrote it, since this check reads the graph before the run's own stamp.
+// Reporting rather than inferring a value and storing it keeps this field
+// describing only what was observed, and makes the report immediate -- a
+// stored inference could only be acted on by the run after the one that wrote
+// it, since this check reads the graph before the run's own stamp.
 func (s *Store) checkEmbedTextVersion(projectID string) error {
 	meta, err := s.GetMeta(projectID)
 	if err != nil {
 		return fmt.Errorf("read embedding recipe stamp: %w", err)
 	}
-	if meta == nil || meta.EmbedTextVersion == "" || meta.EmbedTextVersion == embedTextVersion {
+	if meta == nil || meta.EmbedTextVersion == embedTextVersion {
+		return nil
+	}
+
+	if meta.EmbedTextVersion == "" {
+		// Entity vectors with no stamp can only be pre-stamp vectors: the
+		// stamp is written before a run's first vector, so "vectors but no
+		// stamp" is a state no recipe-aware build can leave behind.
+		hasEntityVectors, err := s.HasEntityEmbeddings(projectID)
+		if err != nil || !hasEntityVectors {
+			// A probe that could not be answered is not evidence of anything,
+			// and a graph with no entity vectors has no recipe to have lost.
+			// Both are quiet, for the same reason the mismatch branch below is
+			// quiet on a graph with nothing embedded.
+			return nil
+		}
+		log.Printf(
+			"embed (project %s): this graph's entity vectors were built before the text "+
+				"recipe was recorded, so they predate recipe %s. Search still works -- "+
+				"they are the same model -- but they carry less of each entity's meaning "+
+				"than vectors written since and will rank below them for reasons "+
+				"unrelated to relevance. Run `kg embed --reset` to rebuild every vector "+
+				"under the current recipe.",
+			projectID, embedTextVersion)
 		return nil
 	}
 

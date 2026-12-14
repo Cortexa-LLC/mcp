@@ -599,3 +599,245 @@ func TestAnUnanswerableProbeRecordsNoRecipe(t *testing.T) {
 			"is a false all-clear that nothing later undoes", got, embedTextVersion)
 	}
 }
+
+// A graph embedded before the stamp existed is diagnosed BY THE EMBED RUN, not
+// only by `kg meta`.
+//
+// This is the gap the read-time diagnosis left open. `kg meta` could always
+// tell "no recipe to report" from "a recipe that was never recorded", but it
+// is not the command anyone runs after a kg upgrade -- so the graphs the
+// recipe bump actually affects were the ones told nothing by the command they
+// did run.
+func TestEmbedRunReportsAnUnrecordedRecipe(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+	const pid = "proj-unrecorded"
+
+	if _, err := store.CreateEntity("alreadyEmbedded", "function", pid); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	emb := &capturingEmbedder{dim: embeddingDim, model: "m1"}
+	if err := store.BatchEmbed(context.Background(), pid, emb); err != nil {
+		t.Fatalf("first BatchEmbed: %v", err)
+	}
+
+	// The pre-stamp state: entity vectors present, recipe field empty.
+	meta, err := store.GetMeta(pid)
+	if err != nil {
+		t.Fatalf("GetMeta: %v", err)
+	}
+	meta.EmbedTextVersion = ""
+	if err := store.SetMeta(*meta); err != nil {
+		t.Fatalf("SetMeta: %v", err)
+	}
+	if has, err := store.HasEntityEmbeddings(pid); err != nil || !has {
+		t.Fatalf("fixture invalid: HasEntityEmbeddings = %v, %v -- the warning is gated on "+
+			"entity vectors existing, so without them this would pass for the wrong reason",
+			has, err)
+	}
+
+	// Something to do, so the run is an ordinary incremental one.
+	if _, err := store.CreateEntity("newlyAdded", "function", pid); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+
+	var logged strings.Builder
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logged)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
+	}()
+
+	if err := store.BatchEmbed(context.Background(), pid, emb); err != nil {
+		t.Fatalf("BatchEmbed: %v", err)
+	}
+	got := logged.String()
+	if !strings.Contains(got, "--reset") || !strings.Contains(got, embedTextVersion) {
+		t.Errorf("an unrecorded recipe logged %q; it must name the current recipe and the "+
+			"command that rebuilds the vectors, or the state is undiagnosable", got)
+	}
+	// Specific to THIS diagnosis, not merely to some warning. Measured: with
+	// the unrecorded-recipe branch removed, an empty stamp falls through to the
+	// mismatch warning below it, whose text also contains "--reset" and the
+	// recipe number -- so the assertions above passed with the branch gone.
+	if !strings.Contains(got, "built before the text recipe was recorded") {
+		t.Errorf("the warning does not describe an unrecorded recipe: %q. An empty stamp "+
+			"reaching the mismatch message instead reads as \"built from text recipe \" "+
+			"with nothing where the recipe should be", got)
+	}
+}
+
+// A freshly indexed project must stay quiet. It has no stamp either, and
+// warning there would put a rebuild notice in front of every new project --
+// the reason this case went unreported for as long as it did.
+func TestEmbedRunStaysQuietOnAGraphWithNoEntityVectors(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+	const pid = "proj-fresh"
+
+	if _, err := store.CreateEntity("brandNew", "function", pid); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+
+	var logged strings.Builder
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logged)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
+	}()
+
+	emb := &capturingEmbedder{dim: embeddingDim, model: "m1"}
+	if err := store.BatchEmbed(context.Background(), pid, emb); err != nil {
+		t.Fatalf("BatchEmbed: %v", err)
+	}
+	if strings.Contains(logged.String(), "--reset") {
+		t.Errorf("a fresh graph was told to --reset: %q", logged.String())
+	}
+}
+
+// Observation vectors are not entity vectors, and the recipe describes only
+// the latter. A graph holding prose vectors with no entity vectors has no
+// recipe to have lost, so it must stay quiet -- this is the case that
+// separates HasEntityEmbeddings from the broader HasEmbeddings, and it is
+// otherwise unreachable, since BatchEmbed fills both populations.
+func TestEmbedRunStaysQuietOnObservationVectorsAlone(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+	const pid = "proj-prose-only"
+
+	entity, err := store.CreateEntity("hasProseOnly", "function", pid)
+	if err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	obs, err := store.CreateObservation(entity.ID, "some prose", pid)
+	if err != nil {
+		t.Fatalf("CreateObservation: %v", err)
+	}
+	if err := store.SetObservationEmbedding(obs.ID, pid, make([]float32, embeddingDim)); err != nil {
+		t.Fatalf("SetObservationEmbedding: %v", err)
+	}
+	// A meta row must EXIST with an empty recipe. Measured: without it
+	// checkEmbedTextVersion returns at `meta == nil` before reaching the branch
+	// under test, and swapping the entity probe for the any-vector probe went
+	// uncaught -- the test passed without exercising anything.
+	if err := store.SetMeta(KGMeta{ProjectID: pid, EmbedModel: "m1"}); err != nil {
+		t.Fatalf("SetMeta: %v", err)
+	}
+	if has, err := store.HasEmbeddings(pid); err != nil || !has {
+		t.Fatalf("fixture invalid: the graph must hold a vector, HasEmbeddings = %v, %v", has, err)
+	}
+	if has, err := store.HasEntityEmbeddings(pid); err != nil || has {
+		t.Fatalf("fixture invalid: no ENTITY vector may exist, HasEntityEmbeddings = %v, %v", has, err)
+	}
+
+	var logged strings.Builder
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logged)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
+	}()
+
+	emb := &capturingEmbedder{dim: embeddingDim, model: "m1"}
+	if err := store.BatchEmbed(context.Background(), pid, emb); err != nil {
+		t.Fatalf("BatchEmbed: %v", err)
+	}
+	if strings.Contains(logged.String(), "--reset") {
+		t.Errorf("a graph with no entity vectors was told to --reset: %q", logged.String())
+	}
+}
+
+// An ordinary run on an up-to-date graph says nothing at all.
+//
+// Measured: without this, removing the early return for a matching stamp went
+// uncaught -- every embed run on a healthy graph would have printed a rebuild
+// notice, and the suite would have stayed green.
+func TestEmbedRunStaysQuietWhenTheRecipeIsCurrent(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+	const pid = "proj-current"
+
+	if _, err := store.CreateEntity("alreadyEmbedded", "function", pid); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	emb := &capturingEmbedder{dim: embeddingDim, model: "m1"}
+	if err := store.BatchEmbed(context.Background(), pid, emb); err != nil {
+		t.Fatalf("first BatchEmbed: %v", err)
+	}
+	meta, err := store.GetMeta(pid)
+	if err != nil {
+		t.Fatalf("GetMeta: %v", err)
+	}
+	if meta.EmbedTextVersion != embedTextVersion {
+		t.Fatalf("fixture invalid: stamp is %q, want the current recipe %q",
+			meta.EmbedTextVersion, embedTextVersion)
+	}
+
+	// A second entity, so the next run is an ordinary incremental one with
+	// work to do against a correctly stamped graph.
+	if _, err := store.CreateEntity("newlyAdded", "function", pid); err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+
+	var logged strings.Builder
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logged)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
+	}()
+
+	if err := store.BatchEmbed(context.Background(), pid, emb); err != nil {
+		t.Fatalf("second BatchEmbed: %v", err)
+	}
+	if strings.Contains(logged.String(), "--reset") {
+		t.Errorf("an up-to-date graph was told to --reset: %q", logged.String())
+	}
+}
+
+// A probe that cannot be answered is not evidence of anything.
+//
+// Dropping the embedding column breaks HasEntityEmbeddings while the rest of
+// the store keeps working, which is the only way to reach this branch. Warning
+// on a failed probe would tell someone to rebuild every vector in their graph
+// on the strength of a question the database declined to answer.
+func TestEmbedRunStaysQuietWhenTheEntityProbeFails(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+	const pid = "proj-broken-probe"
+
+	if err := store.SetMeta(KGMeta{ProjectID: pid, EmbedModel: "m1"}); err != nil {
+		t.Fatalf("SetMeta: %v", err)
+	}
+	r, err := store.Query("ALTER TABLE Entity DROP embedding")
+	if err != nil {
+		t.Fatalf("drop embedding column: %v", err)
+	}
+	r.Close()
+	if _, err := store.HasEntityEmbeddings(pid); err == nil {
+		t.Fatal("fixture invalid: HasEntityEmbeddings still answers, so the probe-failure " +
+			"branch is not reached and this test would pass for the wrong reason")
+	}
+
+	var logged strings.Builder
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logged)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
+	}()
+
+	if err := store.checkEmbedTextVersion(pid); err != nil {
+		t.Fatalf("checkEmbedTextVersion failed an embed run over a diagnostic probe: %v", err)
+	}
+	if strings.Contains(logged.String(), "--reset") {
+		t.Errorf("advice was given on an unanswerable probe: %q", logged.String())
+	}
+}
