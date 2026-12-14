@@ -73,7 +73,8 @@ func compareVariants() []compareVariant {
 			name: "hybrid",
 			run: func(s *kglib.Store, p, q string, n int, cfg kglib.SearchConfig) ([]*kglib.SearchResult, error) {
 				cfg.Limit = n
-				return s.HybridSearch(p, q, knowledge.SearchEmbedding(s, p, q), cfg)
+				qv := knowledge.SearchEmbedding(s, p, q)
+				return s.HybridSearch(p, q, qv.Vector, qv.Apply(cfg))
 			},
 		},
 		{
@@ -95,7 +96,8 @@ func compareVariants() []compareVariant {
 				if cfg.Reranker == nil {
 					return nil, fmt.Errorf("no reranker available")
 				}
-				return s.HybridSearch(p, q, knowledge.SearchEmbedding(s, p, q), cfg)
+				qv := knowledge.SearchEmbedding(s, p, q)
+				return s.HybridSearch(p, q, qv.Vector, qv.Apply(cfg))
 			},
 		},
 		{
@@ -107,7 +109,8 @@ func compareVariants() []compareVariant {
 			run: func(s *kglib.Store, p, q string, n int, cfg kglib.SearchConfig) ([]*kglib.SearchResult, error) {
 				cfg.Limit = n
 				cfg.Ranking = kglib.RankingSummed
-				return s.HybridSearch(p, q, knowledge.SearchEmbedding(s, p, q), cfg)
+				qv := knowledge.SearchEmbedding(s, p, q)
+				return s.HybridSearch(p, q, qv.Vector, qv.Apply(cfg))
 			},
 		},
 	}

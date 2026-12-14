@@ -206,17 +206,15 @@ func (s *Store) checkEmbedModel(projectID, model string) error {
 		// vectors predate this check.
 		return nil
 	}
-	// Compared as resolved identities, not as strings. Both sides are usually
-	// an embedder's own Model(), which ProviderFor has already trimmed, but the
-	// stamp can also have been seeded straight from KNOWLEDGE_EMBED_MODEL by an
-	// index run on a graph that had no model recorded — exactly the pre-stamp
-	// graph described above, vectors and all. A prefixed seed then compares
-	// unequal to the identical trimmed model, and this refuses a graph it has
-	// no quarrel with, telling the user to `kg embed --reset` away vectors that
-	// were never in any danger.
-	storedProvider, storedName := ProviderFor(meta.EmbedModel)
-	provider, name := ProviderFor(model)
-	if storedProvider == provider && storedName == name {
+	// Compared as resolved identities, not as strings — see sameEmbedModel for
+	// why, and for why the read side shares this one comparison. The case that
+	// motivated it is here: a stamp seeded straight from KNOWLEDGE_EMBED_MODEL
+	// by an index run on a graph that had no model recorded — exactly the
+	// pre-stamp graph described above, vectors and all. A prefixed seed
+	// compares unequal to the identical trimmed model, and this would refuse a
+	// graph it has no quarrel with, telling the user to `kg embed --reset` away
+	// vectors that were never in any danger.
+	if sameEmbedModel(meta.EmbedModel, model) {
 		return nil
 	}
 

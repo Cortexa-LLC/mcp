@@ -328,6 +328,57 @@ everything below it is unreleased.
 
 ### Fixed
 
+- **A layered search no longer matches a query vector against a layer embedded with a
+  different model.** `FederatedStore.HybridSearch` hands one query vector to every
+  layer, but each layer is its own database with its own `KGMeta.EmbedModel`, and the
+  vector's model was resolved from the **primary** layer alone. So a personal store
+  embedded locally was searched with a hosted model's query vector — and vice versa —
+  whenever `--with-personal` or a layered scope was in play, which also covers the MCP
+  `search_knowledge` and preflight tools. Vectors from two models share no coordinate
+  space, so the similarity was noise; and because each layer is one leg of a rank
+  fusion, an arbitrarily-ordered leg contributed full-weight placements fused
+  indistinguishably with real ones. The width guard that might have caught it does not:
+  `fitEmbedding` pads both sides to the column width, so even a 1024-dim model beside a
+  1536-dim one compared cleanly.
+
+  Reproduced before the fix over two real databases — a query matching the layer's
+  entity by no keyword at all returned it, ranked. A layer whose model disagrees with
+  the query vector's now loses its **vector** leg only: its keyword matches still fuse,
+  since those are in no coordinate space and cannot be wrong about one. A layer that
+  names no model reads as unknown rather than as a conflict, the same rule the
+  write-side guard applies, so graphs whose vectors predate the stamp are not silently
+  downgraded. The comparison itself is now one function shared by both sides, because a
+  read side and a write side that disagree about what counts as the same model is how a
+  guard comes to refuse a graph it has no quarrel with.
+
+  Each layer is probed **once per search**, not once per decision. Two things need the
+  same answer — the caller, to choose which model to build the query vector in, and the
+  search, to choose which layers may be searched with it — so the reading travels
+  forward in `SearchConfig.Provenance` rather than being taken twice. The duplicate was
+  mostly a cost, on the agent-driven preflight path and scaling with layer count; the
+  reason it is a correctness fix too is that two independent readings can disagree when
+  a write lands between them, and the search would then withhold the vector from the
+  very layer it was built for.
+
+  Remote hub layers were never affected and still are not: a remote layer discards the
+  query embedding and the hub builds its own from its own graph's stamp. `kg search
+  --all` was likewise unaffected — it opens each scope's store and resolves per scope.
+
+- **An un-embedded project no longer switches semantic search off for the layers that
+  *are* embedded.** The presence probe behind "is it worth embedding this query?" ran
+  against the primary layer only, so a project indexed but never embedded reported "no
+  vectors" on behalf of a federation whose personal store or shared scope was fully
+  embedded. The query fell back to keyword silently, and on a query matching no keyword,
+  to nothing at all. The probe now reports the union across layers, and the query
+  model comes from the highest-priority layer that actually holds vectors.
+
+  That last clause fixes a second case on its own: a stamp over a graph with **no**
+  vectors described nothing and could still name the query model. `kg index` writes that
+  state on every project it stamps from the environment before anything is embedded, and
+  a cleared graph keeps it afterwards, so a stale stamp could name a model for a
+  federation and exclude the layer holding the real vectors. Presence now gates the
+  stamp everywhere, which is the ordering the write-side guards already used.
+
 - **A re-index keeps the entity vectors it can, instead of discarding all of them.**
   `kg index` clears its code-derived entities and rebuilds them from the tree, and the
   replacements were born with a NULL embedding — so `index → embed → index` returned a

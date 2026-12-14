@@ -35,50 +35,90 @@ import (
 // the session.
 const queryEmbedTimeout = 10 * time.Second
 
-// embedModelSource is the part of a Store that model resolution needs. Taking
-// the interface rather than *Store lets the federated path pass its primary
-// store, and lets tests substitute a stub without a Kuzu database.
+// embedModelSource is the part of a store that query embedding needs: which
+// model its stored vectors are in, and whether it holds any. Taking the
+// interface rather than *Store lets a federated store answer for its whole
+// federation, and lets tests substitute a stub without a Kuzu database.
+//
+// One method rather than a presence probe and a meta read, because the two
+// answers are only ever useful together and their ORDER is load-bearing — a
+// stamp over a graph with no vectors describes nothing. Keeping them separate
+// here put that ordering in the caller, where a federation got it wrong in
+// both directions at once: it read the primary's stamp whatever the layers
+// held, and it read the primary's presence as the federation's. See
+// kglib.Store.VectorProvenance.
 type embedModelSource interface {
-	GetMeta(projectID string) (*kglib.KGMeta, error)
-	HasEmbeddings(projectID string) (bool, error)
+	VectorProvenance(projectID string) kglib.VectorProvenance
 }
 
-// SearchEmbedding returns a query vector for semantic search, or nil to mean
-// "keyword only". It never returns an error: every failure mode here is a
-// degradation to the behaviour the caller had before, and a search that still
-// works is a better answer than one that fails.
+// QueryVector is a query vector together with what was learned about the stored
+// vectors while building it.
+//
+// The provenance travels with the vector because a federated search needs the
+// same answer again — to decide which layers may be searched with this vector
+// at all — and the two decisions have to come from one reading. See
+// kglib.SearchConfig.Provenance.
+type QueryVector struct {
+	// Vector is the query embedding, or nil for "keyword only".
+	Vector []float32
+
+	// Provenance is the stored-vector provenance this vector was built from.
+	// Zero when no store was available to probe.
+	Provenance kglib.VectorProvenance
+}
+
+// Apply attaches this vector's provenance to a search config, so the search
+// does not re-probe for an answer the caller already has.
+//
+// Only attached when a vector was actually built. A nil vector means the
+// search is keyword-only and will not consult the provenance at all, and a
+// zero provenance from an unprobed store must not be mistaken for a real
+// reading of one.
+func (qv QueryVector) Apply(config kglib.SearchConfig) kglib.SearchConfig {
+	if len(qv.Vector) > 0 {
+		provenance := qv.Provenance
+		config.Provenance = &provenance
+	}
+	return config
+}
+
+// SearchEmbedding returns a query vector for semantic search, or a zero
+// QueryVector to mean "keyword only". It never returns an error: every failure
+// mode here is a degradation to the behaviour the caller had before, and a
+// search that still works is a better answer than one that fails.
 //
 // store may be nil (a surface with no handle on the primary database), in which
 // case the embedding-presence probe is skipped and the model comes from the
 // environment alone.
-func SearchEmbedding(store embedModelSource, projectID, query string) []float32 {
+func SearchEmbedding(store embedModelSource, projectID, query string) QueryVector {
 	if query == "" {
-		return nil
+		return QueryVector{}
 	}
 
+	var provenance kglib.VectorProvenance
 	if store != nil {
-		has, err := store.HasEmbeddings(projectID)
-		if err != nil || !has {
-			// No vectors in the graph: VectorSearch over an empty index can
-			// only return nothing, so the provider call would be pure cost.
-			// A failed probe is treated the same way — a search that still
-			// works beats one that fails over a diagnostic query.
-			return nil
+		provenance = store.VectorProvenance(projectID)
+		if !provenance.HasVectors {
+			// No vectors to search: VectorSearch over an empty index can only
+			// return nothing, so the provider call would be pure cost. A
+			// failed probe reports the same way — a search that still works
+			// beats one that fails over a diagnostic query.
+			return QueryVector{}
 		}
 	}
 
-	model := resolveEmbedModel(store, projectID)
+	model := resolveEmbedModel(provenance.Model)
 	if model == "" {
 		// Nothing says which model these vectors are in, so there is no model
 		// a query vector could be built in. Returning nil degrades to keyword
 		// rather than picking a provider, which would both cost a request and
 		// send the query text somewhere nobody chose.
-		return nil
+		return QueryVector{}
 	}
 	embedder, err := newEmbedderForModel(model)
 	if err != nil {
 		// No provider configured (the usual case: no OPENAI_API_KEY).
-		return nil
+		return QueryVector{}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), queryEmbedTimeout)
@@ -86,14 +126,15 @@ func SearchEmbedding(store embedModelSource, projectID, query string) []float32 
 
 	vectors, err := embedder.Embed(ctx, []string{query})
 	if err != nil || len(vectors) == 0 {
-		return nil
+		return QueryVector{}
 	}
-	return vectors[0]
+	return QueryVector{Vector: vectors[0], Provenance: provenance}
 }
 
-// resolveEmbedModel returns the model a query vector must be built with: the
-// one recorded in the graph's meta when there is one, then $KNOWLEDGE_EMBED_MODEL,
-// then the user's configured model, and "" when nothing names one.
+// resolveEmbedModel returns the model a query vector must be built with, given
+// the model the stored vectors are stamped with ("" when nothing names one):
+// the stamp when there is one, then $KNOWLEDGE_EMBED_MODEL, then the user's
+// configured model, and "" when nothing names one at all.
 //
 // The stored model wins deliberately. Cosine distance between vectors from two
 // different models is meaningless, and their widths need not even match, so a
@@ -110,11 +151,9 @@ func SearchEmbedding(store embedModelSource, projectID, query string) []float32 
 // there, which is not an inconsistency: writing asks what these new vectors
 // should be, querying asks what the existing ones already are. See
 // ResolveEmbedModelForWrite in embed_model.go.
-func resolveEmbedModel(store embedModelSource, projectID string) string {
-	if store != nil {
-		if meta, err := store.GetMeta(projectID); err == nil && meta != nil && meta.EmbedModel != "" {
-			return meta.EmbedModel
-		}
+func resolveEmbedModel(stamped string) string {
+	if stamped != "" {
+		return stamped
 	}
 	// Below the stamp, the same sources the write path uses, in the same order
 	// — shell first, then the user's standing choice. A repository is not among
@@ -152,22 +191,32 @@ var newEmbedderForModel = func(model string) (Embedder, error) {
 	return embedder, nil
 }
 
-// EmbedSourceFor returns the store whose stored vectors a query must be
-// matched against: a plain store is its own source, and a federated store's is
-// its primary layer — the project's own graph, whose meta records the model the
-// vectors were written with.
+// EmbedSourceFor returns the source whose stored vectors a query must be
+// comparable with. A plain store is its own source; a federated store answers
+// for its whole federation.
 //
-// Returns nil for anything else (a remote-only federation, a test double),
-// which SearchEmbedding reads as "no probe available": the model then comes
-// from the environment and the presence check is skipped.
+// It used to hand back a federation's PRIMARY layer, which was wrong in both
+// directions at once. A project indexed but never embedded reported "no
+// vectors" for a federation whose personal store or shared scope was fully
+// embedded, silently turning semantic search off everywhere; and the primary's
+// model was applied to layers stamped with a different one, so a query vector
+// from a hosted model was matched against a local model's vectors. The
+// federated VectorProvenance reports the union and the highest-priority stamp
+// instead, and HybridSearch withholds the vector from layers that disagree
+// with it.
+//
+// Returns nil for anything else (a test double, a search layer this package
+// does not own), which SearchEmbedding reads as "no probe available": the
+// model then comes from the environment and the presence check is skipped.
+// A remote-only federation now answers "no vectors" rather than nil, which is
+// the better answer — a remote layer discards the query embedding and builds
+// its own from its own graph's stamp, so a vector built here was never used.
 func EmbedSourceFor(s KeywordSearcher) embedModelSource {
 	switch v := s.(type) {
 	case *Store:
 		return v
 	case *FederatedStore:
-		if p := v.PrimaryStore(); p != nil {
-			return p
-		}
+		return v
 	}
 	return nil
 }

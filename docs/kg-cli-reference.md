@@ -146,7 +146,7 @@ and is silently skipped otherwise — a search that still works beats one that
 fails because a provider is unreachable:
 
 - the graph holds at least one embedding (`kg embed` writes them; indexing does
-  not), and
+  not) — **in any layer being searched**, not only the project's own graph, and
 - an embedding provider is configured and answers within 10 seconds.
 
 The query is embedded with the model recorded in the graph's own metadata (see
@@ -158,6 +158,27 @@ the write path above, and both are correct — writing asks "what should these n
 vectors be?", querying asks "what are the existing vectors?". With no model
 resolvable from any source, the search degrades to keyword rather than picking a
 provider.
+
+A stamp describing **no** vectors never decides the model. `kg index` records one
+from the environment before anything has been embedded, and a cleared graph keeps
+the stamp of vectors that are gone; either would otherwise name a model for a
+corpus it does not describe.
+
+**Across layers** (`--with-personal`, or a scope with layers) each layer is a
+separate database stamped with its own model, and one query vector reaches all of
+them. The vector is built in the model of the highest-priority layer that holds
+vectors; a layer stamped with a **different** model contributes keyword matches
+only, with a warning naming it:
+
+```
+Warning: layer personal was embedded with ollama:qwen3-embedding but this search's query vector is in text-embedding-3-small — vectors from two models share no coordinate space, so personal contributes keyword matches only. Re-embed it with text-embedding-3-small to include it in semantic search
+```
+
+Re-embedding that layer under one model (`kg embed --personal --reset`, or
+`--scope`) is what restores its semantic leg. A layer that records no model at all
+is treated as unknown rather than conflicting and keeps its vectors in the search,
+so graphs predating the stamp are not downgraded. Remote hub layers are unaffected
+either way: a hub builds its own query vector from its own graph's stamp.
 
 Both entity vectors and observation vectors are searched. That distinction
 matters more than it sounds: an entity vector is built from its *name* only —

@@ -101,6 +101,20 @@ func (fs *FederatedStore) PrimaryStore() *Store {
 	return store
 }
 
+// effectiveProjectID is the project ID this layer is queried under: its own
+// override when it has one, the caller's otherwise. See LayerConfig.ProjectID.
+//
+// One definition, because the search loop and the provenance pass must agree:
+// probing the personal store under the caller's project ID rather than
+// "personal" reports no vectors for a store that is fully embedded, which is
+// the per-layer form of the bug the union fixed.
+func (l *layeredStore) effectiveProjectID(projectID string) string {
+	if l.projectID != "" {
+		return l.projectID
+	}
+	return projectID
+}
+
 // isPrimary reports whether a layer is the project's own graph rather than a
 // supporting one.
 //
@@ -169,14 +183,63 @@ func (fs *FederatedStore) HybridSearch(projectID, query string, queryEmbedding [
 	legs := make([]rrfLeg, 0, len(fs.layers))
 	var failures []string
 
-	for _, layer := range fs.layers {
+	// Which layers may be searched with THIS query vector.
+	//
+	// One vector reaches every layer below, but each layer is a separate
+	// database stamped with its own embedding model, and vectors from two
+	// models share no coordinate space. A layer whose stamp disagrees with the
+	// model this vector was built in would rank its own vectors against it
+	// anyway and return the result as a match — and because each layer is one
+	// leg of a rank fusion, an arbitrarily-ordered leg still contributes
+	// full-weight placements. Noise, fused with signal, indistinguishable from
+	// it afterwards.
+	//
+	// Normally the caller has already paid for this pass: it needed the same
+	// answer to decide which model to build the query vector in, and passes it
+	// back through config.Provenance. Recomputing it here instead probed every
+	// layer twice per search — and, worse, could choose a different model than
+	// the vector was actually built in if a write landed between the two
+	// passes, withholding the vector from the layer it was built for.
+	//
+	// Consulted only when there is a vector to place: a keyword-only search
+	// (the whole of KeywordSearchFiltered, and every search in a checkout with
+	// no provider configured) must not pay for a probe per layer.
+	var prov VectorProvenance
+	if len(queryEmbedding) > 0 {
+		if config.Provenance != nil && config.Provenance.describes(fs) {
+			prov = *config.Provenance
+		} else {
+			prov = fs.VectorProvenance(projectID)
+		}
+	}
+
+	for i, layer := range fs.layers {
 		// Query this layer, honouring a per-layer project ID override
-		layerProjectID := projectID
-		if layer.projectID != "" {
-			layerProjectID = layer.projectID
+		layerProjectID := layer.effectiveProjectID(projectID)
+
+		// A disagreeing layer loses its vector leg, not its place in the
+		// search: it still contributes keyword matches, which are in no
+		// coordinate space and cannot be wrong about one.
+		//
+		// Only a layer that NAMES a model can disagree, so both names are
+		// required to be non-empty before the comparison. An unstamped layer
+		// reads as unknown, which is "nothing to contradict" — the same rule
+		// checkEmbedModel applies on the write side. Leaning on
+		// sameEmbedModel's empty-is-never-equal rule instead inverts this: it
+		// answers false for an unknown, and false here means "withhold", so
+		// every pre-stamp layer would silently lose its vectors.
+		layerEmbedding := queryEmbedding
+		if prov.Model != "" && i < len(prov.layers) && prov.layers[i].has &&
+			prov.layers[i].model != "" && !sameEmbedModel(prov.layers[i].model, prov.Model) {
+			layerEmbedding = nil
+			fmt.Fprintf(os.Stderr,
+				"Warning: layer %s was embedded with %s but this search's query vector is in %s — "+
+					"vectors from two models share no coordinate space, so %s contributes keyword "+
+					"matches only. Re-embed it with %s to include it in semantic search\n",
+				layer.name, prov.layers[i].model, prov.Model, layer.name, prov.Model)
 		}
 
-		results, err := layer.store.HybridSearch(layerProjectID, query, queryEmbedding, config)
+		results, err := layer.store.HybridSearch(layerProjectID, query, layerEmbedding, config)
 		if err != nil {
 			// A supporting layer that fails degrades the answer; the primary
 			// one failing means the answer is not an answer.

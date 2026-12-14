@@ -55,8 +55,9 @@ before that index existed falls back to substring matching; re-run 'kg index'.`,
 			}
 			defer store.Close()
 
+			qv := knowledge.SearchEmbedding(store, projectID, args[0])
 			results, err := store.HybridSearch(projectID, args[0],
-				knowledge.SearchEmbedding(store, projectID, args[0]), searchConfig())
+				qv.Vector, qv.Apply(searchConfig()))
 			if err != nil {
 				return err
 			}
@@ -145,8 +146,9 @@ func searchScope(aiDir, projectID, scopeName, query string) error {
 		}
 		defer store.Close()
 
+		qv := knowledge.SearchEmbedding(store, projectID, query)
 		results, err := store.HybridSearch(projectID, query,
-			knowledge.SearchEmbedding(store, projectID, query), searchConfig())
+			qv.Vector, qv.Apply(searchConfig()))
 		if err != nil {
 			return err
 		}
@@ -160,8 +162,9 @@ func searchScope(aiDir, projectID, scopeName, query string) error {
 	}
 	defer fs.Close()
 
+	qv := knowledge.SearchEmbedding(knowledge.EmbedSourceFor(fs), projectID, query)
 	results, err := fs.HybridSearch(projectID, query,
-		knowledge.SearchEmbedding(knowledge.EmbedSourceFor(fs), projectID, query), searchConfig())
+		qv.Vector, qv.Apply(searchConfig()))
 	if err != nil {
 		return err
 	}
@@ -198,8 +201,9 @@ func searchAllScopes(aiDir, projectID, query string) error {
 			continue
 		}
 
+		qv := knowledge.SearchEmbedding(store, projectID, query)
 		results, err := store.HybridSearch(projectID, query,
-			knowledge.SearchEmbedding(store, projectID, query), cfg)
+			qv.Vector, qv.Apply(cfg))
 		store.Close()
 
 		if err != nil {

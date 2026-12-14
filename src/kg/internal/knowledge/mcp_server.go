@@ -176,8 +176,9 @@ func buildTools(aiDir string, scopeConfig *ScopeConfig, projectID, projectRoot s
 				// the graph holds no vectors.
 				cfg := DefaultSearchConfig()
 				cfg.Limit = 16
+				qv := SearchEmbedding(EmbedSourceFor(s), projectID, task)
 				entities, err := s.HybridSearch(projectID, task,
-					SearchEmbedding(EmbedSourceFor(s), projectID, task), cfg)
+					qv.Vector, qv.Apply(cfg))
 				if err != nil {
 					return nil, err
 				}
@@ -202,8 +203,9 @@ func buildTools(aiDir string, scopeConfig *ScopeConfig, projectID, projectRoot s
 				cfg := DefaultSearchConfig()
 				cfg.Limit = int(lim)
 				cfg.Filter = kglib.SearchFilter{PublicOnly: publicOnly}
+				qv := SearchEmbedding(EmbedSourceFor(s), projectID, q)
 				return s.HybridSearch(projectID, q,
-					SearchEmbedding(EmbedSourceFor(s), projectID, q), cfg)
+					qv.Vector, qv.Apply(cfg))
 			})
 		},
 
