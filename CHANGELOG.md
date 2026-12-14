@@ -64,6 +64,31 @@ everything below it is unreleased.
 
 ### Added
 
+- **`kg index` reports what it left un-embedded, and `kg index --embed` finishes the
+  job.** Indexing writes no vectors — `kg embed` is the only thing that does — so a
+  freshly indexed project searched by keyword alone and nothing said so. The summary
+  now names the pending counts, and the MCP `index_project` response carries the same
+  figures so an agent that re-indexes and then searches knows why its results are
+  keyword-only.
+
+  Reporting rather than doing, by default: choosing an embedding model decides whether
+  the graph's text leaves the machine, an index run is otherwise offline, free and
+  fast, and `index_project` is a tool an agent calls on its own initiative. None of
+  those should acquire a network egress, a paid API call or a dependency on a running
+  model server implicitly. `--embed` is how someone asks, and it resolves the model by
+  exactly the same precedence as `kg embed`, refusing rather than guessing.
+
+  `--embed` **refuses** on a graph whose vectors were built from an older text recipe
+  — the one place a recipe mismatch is fatal rather than a warning. The warn-don't-
+  refuse rule exists to protect an installed base on `kg embed`, which a brand-new
+  opt-in flag does not have, and the flag's purpose is to leave a graph searchable in
+  one command, which adding vectors to a two-recipe corpus does not achieve. It does
+  not imply `--reset`.
+- **`kg index` and `kg embed` no longer print a flag dump when they fail.** The
+  carefully worded refusal to guess an embedding provider was printed above every flag
+  the command takes, where it read as a malformed invocation rather than a decision
+  waiting on the user.
+
 - **Cross-encoder reranking, opt-in and in-process.** A `Reranker` re-scores the top
   candidates by reading their text, which is the one thing neither BM25 nor a
   bi-encoder can do: both compress each side independently, while a cross-encoder

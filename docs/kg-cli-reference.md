@@ -88,7 +88,35 @@ Scan the project and populate the knowledge graph.
 kg index                     # default scope, or .ai/knowledge.db if no scopes exist
 kg index --scope team-a      # one scope
 kg index --all               # every defined scope, in turn
+kg index --embed             # index, then embed whatever has no vector
 ```
+
+**Indexing writes no vectors.** `kg embed` is the only thing that does, so a
+freshly indexed project searches by keyword alone. The summary reports what was
+left un-embedded:
+
+```
+🔢 Embeddings: 1204 entities and 97 observations have no vector — run `kg embed` (semantic search covers only embedded rows until then)
+```
+
+`--embed` runs the embed phase afterwards, so a project is searchable
+semantically in one command. It resolves the model exactly as `kg embed` does
+(`--embed-model`, then `KNOWLEDGE_EMBED_MODEL`, then the configured model, then
+the graph's own), and **refuses rather than guessing** when none of those names
+one — the model decides whether the graph's text leaves the machine, so
+indexing never implies it. That is also why embedding is not simply part of
+indexing: an index run is offline, free and fast, `index_project` is an MCP tool
+an agent calls on its own initiative, and neither should acquire a network
+egress, a paid API call or a dependency on a running model server by default.
+
+`--embed` **refuses** on a graph whose entity vectors were built from an older
+text recipe, which is the one place a recipe mismatch is fatal. `kg embed`
+warns there instead, because refusing would break it on every existing graph the
+moment a recipe ships; `--embed` is new, has no installed base to break, and
+exists to leave a graph searchable in one command — which adding vectors to a
+two-recipe corpus does not do. It does **not** imply `--reset`: a flag that
+discarded every vector in the graph because it noticed a recipe change would
+lose work nobody offered up.
 
 ---
 

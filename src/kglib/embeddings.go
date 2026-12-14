@@ -271,26 +271,15 @@ func (s *Store) checkEmbedModel(projectID, model string) error {
 // stored inference could only be acted on by the run after the one that wrote
 // it, since this check reads the graph before the run's own stamp.
 func (s *Store) checkEmbedTextVersion(projectID string) error {
-	meta, err := s.GetMeta(projectID)
+	state, err := s.EmbedTextRecipeState(projectID)
 	if err != nil {
 		return fmt.Errorf("read embedding recipe stamp: %w", err)
 	}
-	if meta == nil || meta.EmbedTextVersion == embedTextVersion {
+	if !state.Stale {
 		return nil
 	}
 
-	if meta.EmbedTextVersion == "" {
-		// Entity vectors with no stamp can only be pre-stamp vectors: the
-		// stamp is written before a run's first vector, so "vectors but no
-		// stamp" is a state no recipe-aware build can leave behind.
-		hasEntityVectors, err := s.HasEntityEmbeddings(projectID)
-		if err != nil || !hasEntityVectors {
-			// A probe that could not be answered is not evidence of anything,
-			// and a graph with no entity vectors has no recipe to have lost.
-			// Both are quiet, for the same reason the mismatch branch below is
-			// quiet on a graph with nothing embedded.
-			return nil
-		}
+	if state.Recorded == "" {
 		log.Printf(
 			"embed (project %s): this graph's entity vectors were built before the text "+
 				"recipe was recorded, so they predate recipe %s. Search still works -- "+
@@ -302,27 +291,77 @@ func (s *Store) checkEmbedTextVersion(projectID string) error {
 		return nil
 	}
 
-	hasVectors, err := s.HasEmbeddings(projectID)
-	if err != nil {
-		// Not fatal: this is a diagnostic, and failing an embed run because a
-		// probe behind a warning could not be answered would be worse than
-		// not printing the warning.
-		return nil
-	}
-	if !hasVectors {
-		// The stamp describes no vectors, so it describes nothing. With no
-		// entity vectors this run rebuilds the corpus, so it restamps.
-		return nil
-	}
-
 	log.Printf(
 		"embed (project %s): this graph's entity vectors were built from text recipe %s "+
 			"and this build writes recipe %s. Both use the same model, so search still "+
 			"works -- but entities embedded under the older recipe carry less of their "+
 			"meaning in their vector and will rank below newer ones for reasons unrelated "+
 			"to relevance. Run `kg embed --reset` to rebuild every vector under one recipe.",
-		projectID, meta.EmbedTextVersion, embedTextVersion)
+		projectID, state.Recorded, embedTextVersion)
 	return nil
+}
+
+// EmbedTextRecipeState describes how a project's stored entity vectors relate
+// to the recipe this build writes.
+type EmbedTextRecipeState struct {
+	// Recorded is the recipe stamped on the graph, or "" when none is. An
+	// empty Recorded with Stale set is the pre-stamp case: vectors built
+	// before the stamp existed.
+	Recorded string
+
+	// Current is the recipe this build writes.
+	Current string
+
+	// Stale reports that the stored entity vectors were built from some recipe
+	// other than Current, so they carry less of each entity's meaning than
+	// vectors written now and will rank below them for reasons unrelated to
+	// relevance. False whenever there is nothing to say: a matching stamp, or a
+	// graph with no entity vectors to have built under an older recipe.
+	Stale bool
+}
+
+// EmbedTextRecipeState answers "were these vectors built by this recipe?" in
+// one place.
+//
+// Exported because two callers need the same answer for different purposes --
+// checkEmbedTextVersion warns on it during an embed run, and `kg index
+// --embed` refuses on it -- and a second implementation of this reasoning is
+// how the two would come to disagree. This change landed in a PR whose own
+// worst bug was a bulk path that skipped a guard the single-row path
+// performed, so a shared answer is cheaper than the symmetry review it would
+// otherwise need.
+//
+// Entity vectors specifically, throughout: the recipe describes
+// entityEmbedText's output and nothing else, so a graph holding only
+// observation vectors has no recipe to have lost. A probe that cannot be
+// answered reports not-stale -- it is not evidence of anything, and advising a
+// full rebuild on an unanswerable question is worse than staying quiet.
+func (s *Store) EmbedTextRecipeState(projectID string) (EmbedTextRecipeState, error) {
+	state := EmbedTextRecipeState{Current: embedTextVersion}
+
+	meta, err := s.GetMeta(projectID)
+	if err != nil {
+		return state, err
+	}
+	if meta == nil {
+		return state, nil
+	}
+	state.Recorded = meta.EmbedTextVersion
+	if state.Recorded == embedTextVersion {
+		return state, nil
+	}
+
+	// Entity vectors with no stamp can only be pre-stamp vectors: the stamp is
+	// written before a run's first vector, so "vectors but no stamp" is a state
+	// no recipe-aware build can leave behind. With a stamp that disagrees, the
+	// same probe answers whether the mismatch describes anything at all -- a
+	// recorded recipe over a graph with no entity vectors describes none.
+	hasEntityVectors, err := s.HasEntityEmbeddings(projectID)
+	if err != nil || !hasEntityVectors {
+		return state, nil
+	}
+	state.Stale = true
+	return state, nil
 }
 
 // recipeToRecord is the recipe value this run may stamp on the project, or ""
