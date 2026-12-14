@@ -418,5 +418,30 @@ func bulkLoadExecObservations(store *Store, obs []obsRecord) error {
 		return fmt.Errorf("COPY HAS_OBSERVATION: %w", err)
 	}
 	r.Close()
+
+	// Entity vectors are built from a text that includes the entity's
+	// observations, so every parent in this batch now holds a vector for text
+	// it no longer has. Store.CreateObservation clears the parent itself, but
+	// this path never calls it -- it COPYs the nodes and edges straight in --
+	// so the same invalidation has to be repeated here. That divergence is the
+	// whole hazard: a bulk path that skips a guard the single-row path
+	// performs looks correct in every test that only exercises one row.
+	//
+	// Most parents in an ordinary index run have no vector to clear (their
+	// entities were just recreated, so their embedding is already NULL), which
+	// is why this is cheap in the common case and still necessary: an entity
+	// that survived the re-index and gained a section keeps its old vector.
+	//
+	// Grouped by project because obsRecord carries its own project and a batch
+	// is not guaranteed to be from one.
+	byProject := make(map[string][]string, 1)
+	for _, o := range obs {
+		byProject[o.projectID] = append(byProject[o.projectID], o.entityID)
+	}
+	for projectID, entityIDs := range byProject {
+		if err := store.InvalidateEntityEmbeddings(projectID, entityIDs...); err != nil {
+			return fmt.Errorf("invalidate parent entity embeddings: %w", err)
+		}
+	}
 	return nil
 }

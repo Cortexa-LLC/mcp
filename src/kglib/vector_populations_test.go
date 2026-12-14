@@ -108,12 +108,19 @@ func TestFusedSearchNamesBothVectorLegs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateEntity: %v", err)
 	}
-	if err := store.SetEmbedding(both.ID, pid, unitVec(0.05)); err != nil {
-		t.Fatalf("SetEmbedding: %v", err)
-	}
+	// The observation is written BEFORE the entity is embedded, and the order
+	// is load-bearing: CreateObservation clears the parent's vector, because
+	// entityEmbedText reads the entity's observations and the stored vector no
+	// longer describes it. Embedding first and writing the observation second
+	// -- which is what this test used to do -- leaves the entity with no name
+	// vector at all, so only the prose leg reports and the agreement this test
+	// is about cannot be observed.
 	obs, err := store.CreateObservation(both.ID, "prose that also matches", pid)
 	if err != nil {
 		t.Fatalf("CreateObservation: %v", err)
+	}
+	if err := store.SetEmbedding(both.ID, pid, unitVec(0.05)); err != nil {
+		t.Fatalf("SetEmbedding: %v", err)
 	}
 	if err := store.SetObservationEmbedding(obs.ID, pid, unitVec(0.1)); err != nil {
 		t.Fatalf("SetObservationEmbedding: %v", err)

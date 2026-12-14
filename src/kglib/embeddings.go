@@ -372,6 +372,71 @@ func (s *Store) ClearEmbeddings(projectID string) error {
 	return nil
 }
 
+// InvalidateEntityEmbeddings clears the stored vector of each named entity, so
+// that the next embed run rebuilds it from the entity's current text.
+//
+// This is the mechanism that lets entityEmbedText depend on anything beyond an
+// entity's own name and type. GetUnembeddedEntities finds work by looking for
+// a NULL embedding and nothing else, so "this entity's text changed" has to be
+// expressed as "this entity has no vector"; there is no dirty flag and no
+// other signal a later run could read. Without this call a text that changed
+// after the vector was built would stay wrong permanently, and nothing in the
+// system could detect it or repair it short of re-embedding the whole graph.
+//
+// Duplicate and empty ids are dropped, so callers may pass a batch's parent
+// ids straight through without grouping them first. Matching on pk keeps the
+// write inside the given project, exactly as SetEmbedding does: a bare-id
+// match would clear the vector of every project's node sharing that id.
+//
+// Clearing a vector is not free — the next run pays to rebuild it — so this
+// deliberately does nothing when a caller names no entities, rather than
+// treating an empty batch as "invalidate everything".
+func (s *Store) InvalidateEntityEmbeddings(projectID string, entityIDs ...string) error {
+	pks := make([]any, 0, len(entityIDs))
+	seen := make(map[string]struct{}, len(entityIDs))
+	for _, id := range entityIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		pks = append(pks, PK(projectID, id))
+	}
+	// Not merely an optimisation: go-kuzu cannot bind an empty slice at all
+	// ("failed to create LIST value because the slice is empty"), so without
+	// this an empty batch is a hard error rather than the no-op it should be.
+	// Same family as the time.Time{} binding gotcha -- the driver's parameter
+	// conversion has edges that only show up at runtime.
+	if len(pks) == 0 {
+		return nil
+	}
+
+	// A Cypher LIST parameter has to be []any rather than []string -- see
+	// batchGetObservations, which binds ids the same way. One statement for the
+	// whole batch matters here: the indexer attaches observations in bulk, so
+	// a per-entity statement would put thousands of round trips in the middle
+	// of an index run.
+	result, err := s.QueryParams(`
+		MATCH (e:Entity)
+		WHERE e.pk IN $pks AND e.embedding IS NOT NULL
+		SET e.embedding = NULL
+	`, map[string]any{"pks": pks})
+	if err != nil {
+		return fmt.Errorf("invalidate entity embeddings: %w", err)
+	}
+	result.Close()
+
+	// The cleared vectors are nodes in the project's HNSW index, so the index
+	// now describes entities that no longer have the vectors it holds. Same
+	// invalidation SetEmbedding performs, for the same reason.
+	if projectID != "" {
+		s.hnswIdx.invalidate(projectID)
+	}
+	return nil
+}
+
 // GetUnembeddedEntities returns all entities without embeddings
 func (s *Store) GetUnembeddedEntities(projectID string) ([]Entity, error) {
 	result, err := s.QueryParams(`

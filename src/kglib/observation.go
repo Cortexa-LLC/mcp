@@ -53,6 +53,21 @@ func (s *Store) CreateObservation(entityID, content, projectID string) (*Observa
 	}
 	result.Close()
 
+	// The parent's vector was built from text that included its observations,
+	// so it no longer describes the entity. Cleared here rather than left for
+	// a later reconciliation because nothing reconciles: a stale entity vector
+	// is indistinguishable from a current one and would be ranked as signal
+	// forever. See entityEmbedText and InvalidateEntityEmbeddings.
+	//
+	// This is reported as an error even though the observation itself is
+	// already written. The alternative -- a note, the way a failed journal
+	// append is treated -- would leave the graph silently holding a vector for
+	// text that no longer exists, which is the precise failure the recipe's
+	// dependence on observations is only safe without.
+	if err := s.InvalidateEntityEmbeddings(projectID, entityID); err != nil {
+		return obs, err
+	}
+
 	if err := s.appendJournal(JournalRecord{
 		Op:        OpCreateObservation,
 		ProjectID: projectID,
@@ -145,6 +160,12 @@ func (s *Store) DeleteObservation(obsID, entityID, projectID string) error {
 		return fmt.Errorf("delete observation: %w", err)
 	}
 	defer result.Close()
+
+	// Same reason as CreateObservation: the parent's vector was built from a
+	// text that included this observation's prose, and now it is gone.
+	if err := s.InvalidateEntityEmbeddings(projectID, entityID); err != nil {
+		return err
+	}
 
 	if err := s.appendJournal(JournalRecord{
 		Op:        OpDeleteObservation,
