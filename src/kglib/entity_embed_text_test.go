@@ -49,7 +49,7 @@ func TestIdentifierWords(t *testing.T) {
 // The identity line comes first and is unchanged, because it is what an exact
 // identifier query matches and what version 1 of the recipe produced.
 func TestEntityEmbedText(t *testing.T) {
-	got := entityEmbedText(&Entity{Type: "function", Name: "parseConfig"})
+	got := entityEmbedText(&Entity{Type: "function", Name: "parseConfig"}, nil)
 	const want = "function: parseConfig\nparse config"
 	if got != want {
 		t.Errorf("entityEmbedText = %q, want %q", got, want)
@@ -57,12 +57,12 @@ func TestEntityEmbedText(t *testing.T) {
 
 	// A name that splits into nothing new must not gain a line: a trailing
 	// newline or a repeated word is a different vector, for no added meaning.
-	if got := entityEmbedText(&Entity{Type: "file", Name: "readme"}); got != "file: readme" {
+	if got := entityEmbedText(&Entity{Type: "file", Name: "readme"}, nil); got != "file: readme" {
 		t.Errorf("entityEmbedText for a plain name = %q, want %q", got, "file: readme")
 	}
 
-	if got := entityEmbedText(nil); got != "" {
-		t.Errorf("entityEmbedText(nil) = %q, want empty", got)
+	if got := entityEmbedText(nil, nil); got != "" {
+		t.Errorf("entityEmbedText(nil, nil) = %q, want empty", got)
 	}
 }
 
@@ -74,7 +74,7 @@ func TestEntityEmbedText(t *testing.T) {
 func TestEntityEmbedTextIsBounded(t *testing.T) {
 	// Multi-byte runes, so a byte-wise cut would land mid-rune.
 	e := &Entity{Type: "topic", Name: strings.Repeat("é", entityEmbedMaxBytes)}
-	got := entityEmbedText(e)
+	got := entityEmbedText(e, nil)
 	if len(got) > entityEmbedMaxBytes {
 		t.Errorf("entityEmbedText is %d bytes, want at most %d", len(got), entityEmbedMaxBytes)
 	}

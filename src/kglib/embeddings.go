@@ -95,9 +95,19 @@ func (s *Store) BatchEmbed(ctx context.Context, projectID string, embedder Embed
 		return fmt.Errorf("get un-embedded entities: %w", err)
 	}
 	if len(entities) > 0 {
+		ids := make([]string, len(entities))
+		for i := range entities {
+			ids[i] = entities[i].ID
+		}
+		// One query for the whole run's prose, not one per entity: this is on
+		// the path of a first embed over an entire graph.
+		prose, err := s.entityEmbedObservations(projectID, ids)
+		if err != nil {
+			return fmt.Errorf("read observation prose: %w", err)
+		}
 		texts := make([]string, len(entities))
 		for i := range entities {
-			texts[i] = entityEmbedText(&entities[i])
+			texts[i] = entityEmbedText(&entities[i], prose[entities[i].ID])
 		}
 		if err := s.embedInBatches(ctx, embedder, texts, func(i int, vec []float32) error {
 			// Stamp, then write: the order is load-bearing. A failed stamp
@@ -370,6 +380,82 @@ func (s *Store) ClearEmbeddings(projectID string) error {
 	}
 	s.hnswIdx.invalidate(projectID)
 	return nil
+}
+
+// entityEmbedObservations returns the observation prose that goes into each
+// entity's embed text, keyed by entity id and already in the order
+// entityEmbedText should consume it.
+//
+// Ordering is the whole reason this does not reuse batchGetObservations. A
+// vector is only reproducible if the text behind it is, so "the same entity,
+// re-embedded" has to mean the same bytes in the same order; an ORDER BY on
+// created_at alone leaves ties, and the indexer bulk-loads a document's
+// sections with timestamps that collide. The id is the tiebreak. It is
+// arbitrary -- ids are UUIDs, so among same-instant observations the order
+// carries no meaning -- but it is stable, which is what the recipe needs.
+// batchGetObservations also exists to serve search result pages and applies a
+// per-entity limit chosen for display, neither of which should be able to
+// change what a vector is built from by being tuned.
+//
+// Newest first, because an entity's recent observations describe what it is
+// now, and the byte budget cuts from the end.
+func (s *Store) entityEmbedObservations(projectID string, entityIDs []string) (map[string][]string, error) {
+	out := make(map[string][]string, len(entityIDs))
+	if len(entityIDs) == 0 {
+		return out, nil
+	}
+
+	// Chunked because this runs over every un-embedded entity in the project,
+	// which on a first run is the whole graph -- a single bound LIST of tens of
+	// thousands of ids is a parameter the driver has no reason to handle well.
+	for start := 0; start < len(entityIDs); start += entityEmbedIDChunk {
+		end := start + entityEmbedIDChunk
+		if end > len(entityIDs) {
+			end = len(entityIDs)
+		}
+		// A Cypher LIST parameter has to be []any, not []string.
+		ids := make([]any, 0, end-start)
+		for _, id := range entityIDs[start:end] {
+			if id != "" {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) == 0 {
+			// go-kuzu cannot bind an empty slice as a LIST.
+			continue
+		}
+
+		result, err := s.QueryParams(`
+			MATCH (e:Entity)-[:HAS_OBSERVATION]->(o:Observation)
+			WHERE e.project_id = $project_id AND o.entity_id IN $entity_ids
+			RETURN o.entity_id, o.content
+			ORDER BY o.entity_id, o.created_at DESC, o.id
+		`, map[string]any{"project_id": projectID, "entity_ids": ids})
+		if err != nil {
+			return nil, fmt.Errorf("query entity embed observations: %w", err)
+		}
+		for result.HasNext() {
+			row, err := result.Next()
+			if err != nil {
+				result.Close()
+				return nil, fmt.Errorf("get next row: %w", err)
+			}
+			entityID, _ := row.GetValue(0)
+			content, _ := row.GetValue(1)
+			// stringOrEmpty rather than a bare assertion: a NULL content
+			// column would otherwise panic the whole embed run.
+			id := stringOrEmpty(entityID)
+			if id == "" {
+				continue
+			}
+			if len(out[id]) >= entityEmbedMaxObservations {
+				continue
+			}
+			out[id] = append(out[id], stringOrEmpty(content))
+		}
+		result.Close()
+	}
+	return out, nil
 }
 
 // InvalidateEntityEmbeddings clears the stored vector of each named entity, so
