@@ -4,10 +4,29 @@ Notable changes to the MCP servers in this repository — `kg`, `kglib`, and `ma
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Builds are
 version-stamped from `git describe`, so an installed binary reports the tag it descends
-from plus its commit (`v0.1.0-43-g0ae49e6`); only `v0.1.0` has been tagged so far, and
-everything below it is unreleased.
+from plus its commit (`v0.2.0-43-g0ae49e6`) — which is how to tell which of the changes
+below an install actually has.
 
 ## [Unreleased]
+
+_Nothing yet._
+
+## [v0.2.0] — 2026-12-14
+
+Semantic search actually runs. `kg embed` had been filling an embedding column that
+every search then ignored — every caller passed a nil query vector — so the headline of
+this release is that the vectors are now read, that the query is embedded with the model
+the graph was actually built with, and that the places where "which model?" had more
+than one answer have been made to agree.
+
+Two of the fixes below are data-loss repairs worth upgrading for on their own: `kg index`
+no longer erases hand-written observations, and no longer discards every entity vector
+it had just been paid to compute.
+
+**Breaking, library-level:** `kglib.NewEmbedder("")` is now an error rather than a
+silent `text-embedding-3-small`, and `kglib.NewEmbedderFromEnv` is removed. Callers must
+name a model. The reason is in the first entry under Changed — the empty default acted
+as an instruction to upload a graph's text to a hosted API.
 
 ### Changed
 
