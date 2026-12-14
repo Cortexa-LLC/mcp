@@ -156,6 +156,16 @@ func (fs *FederatedStore) VectorProvenance(projectID string) VectorProvenance {
 // read positionally against the wrong layers, excluding whichever ones happened
 // to line up. Checking the count makes a mismatch fall back to a fresh pass
 // rather than silently mis-attributing stamps.
+//
+// The count is all it checks, which is deliberately weaker than identity: two
+// different federations with the same number of layers would pass. That holds
+// only because every caller builds the provenance and runs the search against
+// the SAME store, in one expression — `qv := SearchEmbedding(src, ...)` then
+// `store.HybridSearch(..., qv.Apply(cfg))`. Carrying a config across stores, or
+// stashing one for a later search, breaks the assumption rather than the check,
+// and Apply makes that easy to do by accident. A caller that wants to hold a
+// config should clear Provenance rather than rely on the length happening to
+// differ; tightening this to a federation identity is the fix if one ever does.
 func (p VectorProvenance) describes(fs *FederatedStore) bool {
 	return len(p.layers) == len(fs.layers)
 }
