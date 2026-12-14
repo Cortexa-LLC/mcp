@@ -91,6 +91,21 @@ kg index --all               # every defined scope, in turn
 kg index --embed             # index, then embed whatever has no vector
 ```
 
+**A re-index keeps the vectors it can.** The entity rows are cleared and
+rebuilt from the tree, but the vectors are carried across: entity text depends
+only on the identity line, the identifier words and the entity's observation
+prose, so a rebuilt row with the same name and type has exactly the text its
+old vector was built from — a function whose body changed keeps a correct
+vector. Entities holding observations are the exception and are re-embedded,
+because their prose is rewritten by the walk. The summary says how many were
+kept:
+
+```
+   Vectors kept:      1846 (unchanged entities keep the vector they had)
+```
+
+`--wipe` keeps none, since it exists to leave nothing behind.
+
 **Indexing writes no vectors.** `kg embed` is the only thing that does, so a
 freshly indexed project searches by keyword alone. The summary reports what was
 left un-embedded:

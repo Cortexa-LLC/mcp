@@ -328,6 +328,24 @@ everything below it is unreleased.
 
 ### Fixed
 
+- **A re-index keeps the entity vectors it can, instead of discarding all of them.**
+  `kg index` clears its code-derived entities and rebuilds them from the tree, and the
+  replacements were born with a NULL embedding — so `index → embed → index` returned a
+  graph to zero vectors and the next `kg embed` paid for the whole corpus again. On a
+  few thousand entities that was the dominant cost of re-indexing, and it was invisible:
+  the provenance stamp survives, so `kg meta` reported a model and a recipe over a graph
+  holding nothing. Measured on a scratch graph before the fix — embed 6 entities,
+  re-index an unchanged tree, 6 entities un-embedded again.
+
+  The vectors are snapshotted before the clear and the rebuilt rows are born with them.
+  Entity text does not depend on file contents, only on the identity line, the
+  identifier words and the entity's observation prose, so a rebuilt row with the same
+  name and type has exactly the text its old vector was built from — a function whose
+  body was rewritten keeps a correct vector. Entities that **hold observations** are
+  excluded: their prose is deleted and rewritten by the walk, and more importantly an
+  entity whose observations are all removed would otherwise keep a vector built from
+  prose that no longer exists, with no observation write left to invalidate it.
+  `--wipe` carries nothing, since it exists to leave nothing behind.
 - **Writing an observation now clears its parent entity's vector.** Nothing did before,
   and only entities with a NULL embedding are ever re-embedded, so an entity's vector
   could describe text the entity no longer had — permanently and undetectably, with no
