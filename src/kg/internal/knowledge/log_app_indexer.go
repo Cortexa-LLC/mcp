@@ -219,14 +219,7 @@ func IndexApplicationLogs(store *Store, projectID, projectRoot string, scopeFilt
 
 	// Bulk insert observations.
 	if len(newObs) > 0 {
-		if err := bulkLoadExecObservations(store, newObs); err != nil {
-			fmt.Printf("Warning: bulk load log observations failed (%v); falling back to row-by-row\n", err)
-			for _, o := range newObs {
-				if _, err2 := store.CreateObservation(o.entityID, o.content, projectID); err2 != nil {
-					fmt.Printf("Warning: add observation: %v\n", err2)
-				}
-			}
-		}
+		loadObservations(store, newObs, projectID, "log observations")
 		stats.Observations = len(newObs)
 	}
 

@@ -2,6 +2,7 @@ package knowledge
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -591,7 +592,14 @@ func (idx *Indexer) Index() (*IndexStats, error) {
 
 	// Batch create observations (PDF text chunks, markdown section prose, etc.)
 	if err := idx.batchCreateObservations(observations); err != nil {
-		return nil, fmt.Errorf("batch create observations: %w", err)
+		if errors.Is(err, ErrObservationsWrittenVectorsStale) {
+			// The rows committed; only the staleness guard failed. Failing the
+			// whole index over it would discard a complete walk for a
+			// condition `kg embed --reset` repairs.
+			fmt.Printf("Warning: %v — run `kg embed --reset` to rebuild the affected vectors\n", err)
+		} else {
+			return nil, fmt.Errorf("batch create observations: %w", err)
+		}
 	}
 
 	// One-time upgrade path: databases indexed before PDF entities carried
