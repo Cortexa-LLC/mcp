@@ -51,6 +51,17 @@ everything below it is unreleased.
   hosted using the same dispatch the embedder performs — one rule, not two that can
   drift.
 
+- **The user config has one read-modify-write, not two.** `SetUserHubURL` was
+  byte-identical to the embedding model's `setUserConfigKey` apart from the key it
+  wrote, and `readHubKey` was `readConfigKey` with `"hub"` spelled inline. Both now go
+  through the generic helpers, which move to `user_config.go` — nothing about reading a
+  string key out of the user's config belongs to the embedding model. This concentrates
+  risk deliberately: that file holds exactly two settings, both are decisions about
+  where the user's data is sent, and both are held at user level because a repository
+  must not choose either, so one shared accessor is one place to get that right and one
+  place to get it wrong for both at once. The property stays testable from both sides —
+  each setting has a test that the other survives being written.
+
 ### Added
 
 - **Cross-encoder reranking, opt-in and in-process.** A `Reranker` re-scores the top
@@ -197,10 +208,24 @@ everything below it is unreleased.
   into fragments no natural-language query produces. The identity line still comes
   first, and the identifier is now appended as lowercase words — `parseHTTPConfig`
   also embeds as `parse http config`, `src/kglib/search.go` as `src kglib search go`.
-  Observation prose is deliberately **not** included: adding an observation does not
-  touch the entity's vector and only entities with a NULL embedding are ever
-  re-embedded, so an entity that gained observations after being embedded would keep
-  a vector built from stale text indefinitely, with nothing able to detect it.
+  **Recipe 3 adds the entity's observation prose**, which is the richest text the
+  graph holds about an entity and was excluded until the write path could support
+  it: adding an observation did not touch the entity's vector and only entities with
+  a NULL embedding are ever re-embedded, so an entity that gained observations after
+  being embedded kept a vector built from stale text indefinitely, with nothing able
+  to detect it. Observation writes now clear their parent's vector (below), so the
+  dependency is safe. Newest first, ties broken by id — the indexer bulk-loads a
+  document's sections with colliding timestamps, and a vector is reproducible only
+  if the text behind it is. The identity line and the identifier words still come
+  first, so prose is what the ~2000-byte budget cuts.
+
+  The known cost, accepted rather than solved: the same prose is also embedded as
+  its own population and fused by rank, so the two vector legs are no longer fully
+  independent and an entity whose prose matches a query gets agreement that is
+  partly agreement with itself. The budget bounds it — an entity with long
+  observations contributes only its first one or two here while the prose population
+  carries all of them. If it proves to matter, the lever is the budget, not the
+  recipe.
 - **The entity-embed-text recipe is versioned and recorded** (`Embed text recipe` in
   `kg meta`, `KGMeta.EmbedTextVersion`), so a graph half-built under each recipe is
   reportable instead of invisible. A mismatch **warns and points at
@@ -278,6 +303,24 @@ everything below it is unreleased.
 
 ### Fixed
 
+- **Writing an observation now clears its parent entity's vector.** Nothing did before,
+  and only entities with a NULL embedding are ever re-embedded, so an entity's vector
+  could describe text the entity no longer had — permanently and undetectably, with no
+  repair short of re-embedding the whole graph. This is what entity text had to depend
+  only on name and type to avoid, and what recipe 3 rests on. Three write paths clear
+  it; the third is the one that mattered: `kg index` COPYs observation nodes and edges
+  straight in rather than going through `CreateObservation`, so it skipped the guard
+  entirely while every single-row test in the suite passed. Most parents in an
+  ordinary index run have no vector to clear — their entities were just recreated — but
+  an entity that survives a re-index and gains a section keeps its old one. A failed
+  clear is an error rather than a warning, even though the observation is by then
+  already written: the alternative leaves the graph silently holding a vector for text
+  that no longer exists.
+
+  Practical consequence worth knowing: `kg add`, the MCP write tools and `kg index`
+  all now leave work for the next `kg embed`, where a graph that had been fully
+  embedded used to stay that way. It is one entity per observation written, not a full
+  rebuild.
 - **An unrecorded embed-text recipe is diagnosed rather than inferred into the stamp.**
   A graph holding entity vectors with no recorded recipe can only be holding pre-stamp
   ones, and an earlier build wrote that conclusion into `KGMeta` on the next `kg embed`.
@@ -290,18 +333,18 @@ everything below it is unreleased.
   current run's stamp), and a graph re-embedded in the meantime simply stops reporting
   instead of carrying a stale inference.
 
-  This is a trade, not a free win, and the cost falls on exactly the graphs the v1→v2
-  bump affects — every graph indexed before the stamp existed, none of which carry one.
-  For those, the diagnosis is now something you have to **ask for**: `kg embed` stays
-  silent, because `checkEmbedTextVersion` reports only a recorded mismatch and the
-  stamp is never written for a graph that already holds entity vectors, so the state is
-  reported by `kg meta` and nowhere else. The earlier build warned on the next ordinary
-  `kg embed` without being asked. What it warned with was an inferred value it had
-  written into the provenance row, which then outlived the condition that justified it:
-  re-embedding the graph did not clear it, and `kg index` blanking the field turned the
-  same inference into a false alarm on a current graph. Recording only what was observed
-  and deriving the rest where it is read is the trade taken deliberately; run `kg meta`
-  after upgrading.
+  An earlier draft of this made the diagnosis something you had to **ask for** —
+  `kg embed` stayed silent and only `kg meta` reported it — which put the silence on
+  exactly the graphs the recipe bump affects. **The embed run reports it too now.**
+  `checkEmbedTextVersion` makes the same distinction `kg meta` does, reading the stamp
+  and the presence of *entity* vectors together: entity vectors with no stamp can only
+  be pre-stamp vectors, while a graph with none has no recipe to have lost. Entity
+  vectors specifically, because the recipe describes entity text and nothing else, so a
+  graph holding only observation vectors stays quiet. Nothing is inferred into the
+  stamp to achieve it: what the earlier build warned with was an inferred value written
+  into the provenance row, which outlived the condition that justified it — re-embedding
+  did not clear it, and `kg index` blanking the field turned the same inference into a
+  false alarm on a current graph.
 - **`kg index` no longer erases the record of which model a graph's vectors were built
   with.** The sibling of the recipe bug below, in the same full-row replace, and a worse
   one: `KGMeta.EmbedModel` is what the mixing guard reasons from, and it reads an empty

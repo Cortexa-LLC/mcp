@@ -224,7 +224,7 @@ Repo:               git@github.com:org/my-repo.git
 Commit:             3f2a91c04b7d8e6f15c2a90d4e7b6a3c8d1f0e25
 Indexed at:         2026-08-20 09:14:03 PDT
 Embed model:        (not set)
-Embed text recipe:  2
+Embed text recipe:  3
 kg version:         dev
 Staleness:          local HEAD is 2 commit(s) ahead of the indexed commit
 ```
@@ -248,7 +248,8 @@ pre-stamp ones — they were built from an older recipe and will rank below
 entities embedded since, for reasons unrelated to relevance. Nothing writes
 that conclusion into the stamp: it is derived here, each time, from the stamp
 and the graph together, so the field itself only ever holds a recipe some run
-actually used.
+actually used. `kg embed` reports the same state during a run, so this is a
+second place to read it rather than the only one.
 
 ---
 
@@ -956,9 +957,9 @@ ones already stored, and records the model that produced them (visible in
 `kg meta`). Use `--reset` to clear and re-embed with a different model.
 
 **One text recipe per graph — a warning, not a refusal.** An entity vector is
-built from the entity's type and name plus that name split into words; that
-recipe is versioned and recorded alongside the model (`Embed text recipe` in
-`kg meta`). Two recipes' vectors share one coordinate space — the model has not
+built from the entity's type and name, that name split into words, and the
+entity's observation prose, newest first; that recipe is versioned and recorded
+alongside the model (`Embed text recipe` in `kg meta`). Two recipes' vectors share one coordinate space — the model has not
 changed — so every similarity between them is real, just unevenly informative:
 an entity embedded under an older recipe carries less of its meaning in its
 vector and loses to a newer one for reasons unrelated to relevance. So a
@@ -971,14 +972,22 @@ embedded yet) records a recipe at all. An ordinary run embeds just the rows that
 lack a vector, so it rebuilds none of the old ones: it leaves a recorded recipe
 describing them alone — the warning keeps arriving until the vectors it
 describes are actually gone — and it leaves an unrecorded one unrecorded, since
-it knows no recipe that describes vectors it did not build. `kg meta` is what
-reports that second state.
+it knows no recipe that describes vectors it did not build.
 
-So after upgrading a graph that was embedded before the recipe stamp existed —
-which is every graph indexed before it — `kg embed` will not tell you the
-vectors are on an older recipe, because there is no recorded recipe for it to
-find a mismatch against. **Run `kg meta` once after upgrading**: it reads the
-stamp and the graph together, and says so there.
+An unrecorded recipe is reported all the same. `kg embed` reads the stamp and
+the presence of *entity* vectors together: entity vectors with no stamp can
+only be pre-stamp vectors, so it warns and names `--reset`, while a graph with
+no entity vectors has no recipe to have lost and stays quiet. Entity vectors
+specifically — the recipe describes entity text and nothing else, so a graph
+holding only observation vectors is not warned about. `kg meta` reports the
+same state at read time.
+
+**An observation write clears its parent entity's vector**, because the entity's
+text includes its observations. So `kg add`, the MCP write tools and `kg index`
+all leave work for the next `kg embed` — one entity per observation written, not
+a full rebuild. A graph that was fully embedded will not stay that way across
+writes, and that is the mechanism keeping an entity's vector from describing
+text the entity no longer has.
 
 ---
 

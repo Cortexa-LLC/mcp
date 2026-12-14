@@ -26,6 +26,11 @@ Indexing does not embed — this command is the only thing that writes vectors,
 so a freshly indexed project has none and search is keyword-only until it runs.
 It embeds only what is missing, so re-running it after an index is cheap.
 
+An entity's vector is built from its type and name, that name split into words,
+and its observation prose. Writing an observation therefore clears its parent's
+vector, so "kg add", the MCP write tools and "kg index" all leave work here —
+one entity per observation written, not a full rebuild.
+
 The model is never guessed. It comes from --model, else $KNOWLEDGE_EMBED_MODEL,
 else "kg config set-embed-model", else the model this graph's existing vectors
 were built with; with none of those, this stops and asks rather than choosing a

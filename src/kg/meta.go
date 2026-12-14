@@ -143,6 +143,13 @@ func init() {
 // is re-embedded in the meantime simply stops reporting instead of carrying a
 // stale inference.
 //
+// checkEmbedTextVersion makes the same inference during an embed run, so this
+// is no longer the only place the state is reported. That duplication is
+// intentional: the two differ in what they are for. This renders a field of a
+// provenance report that is read deliberately, and names the state even when
+// there is nothing to act on; the check interrupts a run that is about to
+// write vectors, and so stays quiet unless there is something to do about it.
+//
 // A failed probe is not a reason to fail the command — the stamp alone is
 // still worth printing — so it is handled here as "cannot tell" rather than
 // propagated.
