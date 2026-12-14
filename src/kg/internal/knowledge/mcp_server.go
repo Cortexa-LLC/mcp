@@ -302,6 +302,21 @@ func buildTools(aiDir string, scopeConfig *ScopeConfig, projectID, projectRoot s
 				case replay.Applied > 0:
 					msg += fmt.Sprintf("\nRestored %d hand-written record(s) from the journal.", replay.Applied)
 				}
+
+				// Indexing writes no vectors, so semantic search over anything
+				// this run created is unavailable until `kg embed` runs. Said
+				// here because an agent that just re-indexed and then searched
+				// would otherwise get keyword-only results with nothing
+				// indicating why, and reporting it is all this can do: choosing
+				// an embedding model decides whether the graph's text leaves
+				// the machine, which is not a decision a tool call should make
+				// on the user's behalf.
+				if entities, observations, countErr := unembeddedCounts(s, projectID); countErr == nil &&
+					(entities > 0 || observations > 0) {
+					msg += fmt.Sprintf("\n%d entities and %d observations have no embedding. "+
+						"Semantic search covers only embedded rows until someone runs `kg embed`.",
+						entities, observations)
+				}
 				return msg, nil
 			})
 		},

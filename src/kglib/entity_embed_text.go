@@ -16,9 +16,25 @@ import (
 // with more of its meaning in the vector, and loses for reasons that have
 // nothing to do with relevance.
 //
+// Version 2 added the identifier written out as words. Version 3 added the
+// entity's observation prose, which was only safe once an observation write
+// cleared its parent's vector -- see InvalidateEntityEmbeddings.
+//
 // Recorded in KGMeta so that state is reportable instead of invisible. See
 // checkEmbedTextVersion for why a mismatch warns rather than refusing.
-const embedTextVersion = "2"
+const embedTextVersion = "3"
+
+// entityEmbedMaxObservations caps how many of an entity's observations are
+// offered to the embed text. The byte budget is the real bound -- an indexed
+// section runs to ~2000 bytes on its own, so in practice one or two fit -- and
+// this only keeps a pathological entity with thousands of observations from
+// being read out of the database in full to be discarded.
+const entityEmbedMaxObservations = 16
+
+// entityEmbedIDChunk bounds how many entity ids go in one bound Cypher LIST
+// when reading prose for a run. A first embed covers every entity in the
+// graph, which is tens of thousands of ids on a large one.
+const entityEmbedIDChunk = 500
 
 // entityEmbedMaxBytes bounds one entity's embed text. Entity names are short
 // by nature, so this is a backstop against a pathological one (a generated
@@ -43,28 +59,32 @@ const entityEmbedMaxBytes = 2000
 // nothing at query time, needs no extra data, and gives the model the form a
 // question is actually asked in.
 //
-// What is deliberately NOT here is the entity's observation prose, even though
-// it is the richest text available and the obvious thing to reach for. Two
-// reasons, and the first is disqualifying:
+// The observation prose follows, which is the richest text an entity has and
+// the whole of what version 3 added. It was excluded until now for a
+// mechanical reason rather than a stylistic one: entity text may depend only
+// on things that cannot change without the vector being rebuilt, and nothing
+// rebuilt a vector when an observation was written. That is what
+// InvalidateEntityEmbeddings fixed, and it is the precondition this recipe
+// rests on — without it, an entity that gained prose after being embedded
+// would keep a vector describing text it no longer had, undetectably.
 //
-// Entity text must depend only on fields that cannot change without the vector
-// being rebuilt. CreateObservation and DeleteObservation do not touch
-// e.embedding, and GetUnembeddedEntities only returns entities whose embedding
-// is NULL — so an entity that gains observations after it was embedded would
-// keep, permanently, a vector built from text that no longer describes it.
-// Nothing in the system could detect that or repair it short of re-embedding
-// the whole graph. Name and type cannot drift that way.
+// The known cost, accepted rather than solved: observation prose is also
+// embedded as its own population, ranked independently and fused by rank. The
+// same words now appear in both legs, so an entity whose prose matches a query
+// gets agreement across populations that is partly agreement with itself.
+// Rank fusion was built to reward independent legs agreeing, and these two are
+// no longer fully independent. The byte budget is what bounds the damage: the
+// identity line and the identifier words come first, so prose is what gets cut
+// when there is too much, and an entity with long observations contributes
+// only its first one or two to the name vector while the prose population
+// still carries all of them. If the double-count turns out to matter, the
+// lever is the budget, not the recipe.
 //
-// Second, it would mostly duplicate a signal the system already has. The
-// observation prose is embedded as its own population, ranked independently
-// and fused by rank, which is exactly what that split was built to do. Adding
-// it here would put correlated evidence in two legs and let rank fusion count
-// the agreement twice.
-//
-// Including observations is still the better recipe IF their writes invalidate
-// the entity vector first. That is the next lever, and it is a change to the
-// observation write path, not to this function.
-func entityEmbedText(e *Entity) string {
+// Observations arrive in the order the caller supplies, which
+// entityEmbedObservations makes deterministic: a vector is reproducible only
+// if the text behind it is, and "the same entity re-embedded tomorrow" must
+// mean the same bytes.
+func entityEmbedText(e *Entity, observations []string) string {
 	if e == nil {
 		return ""
 	}
@@ -72,7 +92,25 @@ func entityEmbedText(e *Entity) string {
 	if words := identifierWords(e.Name); words != "" {
 		text += "\n" + words
 	}
+	for _, obs := range observations {
+		obs = strings.TrimSpace(obs)
+		if obs == "" {
+			continue
+		}
+		if len(text)+1+len(obs) > entityEmbedMaxBytes {
+			// Stop at the first observation that does not fit rather than
+			// truncating it mid-sentence and rather than skipping it to try a
+			// shorter one later: a half-sentence is noise in the vector, and
+			// reordering by what happens to fit would make the text depend on
+			// the lengths of the observations around it.
+			break
+		}
+		text += "\n" + obs
+	}
 	if len(text) > entityEmbedMaxBytes {
+		// Reachable from the identity line and identifier words alone, which
+		// are added before any budget check because an entity must be
+		// represented by its own name even when that name is pathological.
 		// Cut on a rune boundary; a half-written rune reaches the model as a
 		// replacement character.
 		text = truncateRunes(text, entityEmbedMaxBytes)

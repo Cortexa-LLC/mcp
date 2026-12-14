@@ -174,8 +174,11 @@ func (idx *Indexer) processPDFFile(
 	return nil
 }
 
-// batchCreateObservations bulk-loads observations via NDJSON COPY FROM, falling
-// back to the per-row Store.CreateObservation path when the bulk path fails.
+// batchCreateObservations bulk-loads observations via NDJSON COPY FROM.
+//
+// It does NOT fall back to the per-row path, whatever an earlier version of
+// this comment claimed: the row-by-row fallback belongs to the log indexers
+// (see loadObservations), and a caller here reports the failure instead.
 func (idx *Indexer) batchCreateObservations(observations []obsRecord) error {
 	if len(observations) == 0 {
 		return nil

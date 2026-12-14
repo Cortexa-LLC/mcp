@@ -2,6 +2,7 @@ package knowledge
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -41,6 +42,12 @@ type Indexer struct {
 	ignorer     *gitignore.GitIgnore
 	scopeFilter *ScopeConfig // Optional scope filter for multi-DB indexing
 	wipe        bool         // clear ALL project data before indexing, not just code-derived; see SetWipe
+
+	// carriedVectors holds the entity vectors snapshotted before the clear, so
+	// the rebuilt rows can be born with them instead of being re-embedded from
+	// scratch. Keyed by entity id. See kglib.CarryableEntityVectors and
+	// batchCreateEntities.
+	carriedVectors map[string]CarriedEntityVector
 }
 
 // IndexStats tracks indexing progress
@@ -406,6 +413,31 @@ func (idx *Indexer) clearProjectData() error {
 func (idx *Indexer) Index() (*IndexStats, error) {
 	stats := &IndexStats{}
 
+	// Snapshot the vectors the clear is about to destroy, BEFORE it runs.
+	//
+	// The clear deletes this project's code-derived entities and the walk
+	// recreates them, so until now every vector they held was thrown away and
+	// the next `kg embed` paid to rebuild all of them. Entity text does not
+	// depend on file contents -- only on the identity line, the identifier
+	// words and the entity's observation prose -- so a rebuilt row with the
+	// same name and type and no observations has exactly the text its old
+	// vector was built from. CarryableEntityVectors decides which qualify.
+	//
+	// Not under --wipe. That exists to discard everything the project holds,
+	// and carrying vectors through it would make it a partial wipe with an
+	// invisible exception.
+	if !idx.wipe {
+		carried, err := idx.store.CarryableEntityVectors(idx.projectID)
+		if err != nil {
+			// Not fatal: losing the carry-forward costs an embed run, while
+			// failing here costs the index. The vectors are about to be
+			// deleted either way.
+			fmt.Printf("Warning: could not preserve existing entity vectors (they will be rebuilt by `kg embed`): %v\n", err)
+		} else {
+			idx.carriedVectors = carried
+		}
+	}
+
 	// Clear the data this run is about to rebuild. By default that is only the
 	// code-derived portion; --wipe restores the historical clear-everything
 	// behaviour, hand-written knowledge included.
@@ -560,7 +592,14 @@ func (idx *Indexer) Index() (*IndexStats, error) {
 
 	// Batch create observations (PDF text chunks, markdown section prose, etc.)
 	if err := idx.batchCreateObservations(observations); err != nil {
-		return nil, fmt.Errorf("batch create observations: %w", err)
+		if errors.Is(err, ErrObservationsWrittenVectorsStale) {
+			// The rows committed; only the staleness guard failed. Failing the
+			// whole index over it would discard a complete walk for a
+			// condition `kg embed --reset` repairs.
+			fmt.Printf("Warning: %v — run `kg embed --reset` to rebuild the affected vectors\n", err)
+		} else {
+			return nil, fmt.Errorf("batch create observations: %w", err)
+		}
 	}
 
 	// One-time upgrade path: databases indexed before PDF entities carried
@@ -628,16 +667,11 @@ func (idx *Indexer) batchCreateEntities(entities []entityRecord) error {
 		return fmt.Errorf("create ndjson temp file: %w", err)
 	}
 	enc := json.NewEncoder(f)
+	carriedCount := 0
 	for _, ent := range entities {
-		row := map[string]string{
-			"pk":         PK(ent.ProjectID, ent.ID),
-			"id":         ent.ID,
-			"name":       ent.Name,
-			"type":       ent.Type,
-			"project_id": ent.ProjectID,
-			"created_at": ent.CreatedAt.UTC().Format(time.RFC3339),
-			"updated_at": ent.UpdatedAt.UTC().Format(time.RFC3339),
-			"visibility": ent.Visibility,
+		row, carried := idx.entityCopyRow(ent)
+		if carried {
+			carriedCount++
 		}
 		if err := enc.Encode(row); err != nil {
 			f.Close()
@@ -651,12 +685,17 @@ func (idx *Indexer) batchCreateEntities(entities []entityRecord) error {
 	// already removed this project's code-derived rows, so within one project
 	// every pk in the batch is new and the load cannot collide.
 	query := fmt.Sprintf(
-		`COPY Entity(pk, id, name, type, project_id, created_at, updated_at, visibility) FROM '%s'`,
+		`COPY Entity(pk, id, name, type, project_id, created_at, updated_at, visibility, embedding) FROM '%s'`,
 		cypherPathLiteral(ndjsonPath),
 	)
 	result, err := idx.store.Query(query)
 	if err == nil {
 		result.Close()
+		// Reported only now that the write has actually happened. The count
+		// was known while the file was being built, but printing it there
+		// claims an outcome before the statement that produces it has run --
+		// and the fallback below can preserve fewer than were offered.
+		reportCarriedVectors(carriedCount)
 		return nil
 	}
 
@@ -668,6 +707,7 @@ func (idx *Indexer) batchCreateEntities(entities []entityRecord) error {
 	// project refreshes the row instead of raising a duplicate-primary-key
 	// warning the way CREATE did.
 	fmt.Printf("Note: COPY FROM JSON unavailable (%v); falling back to row-by-row insert\n", err)
+	restored := 0
 	for _, ent := range entities {
 		r, err := idx.store.QueryParams(`
 			MERGE (e:Entity {pk: $pk})
@@ -697,8 +737,45 @@ func (idx *Indexer) batchCreateEntities(entities []entityRecord) error {
 			continue
 		}
 		r.Close()
+
+		// The carry-forward has to happen on this path too. A bulk path and a
+		// row path that disagree about a guard is the defect this change set
+		// has already hit twice; here the disagreement would be quiet and
+		// merely expensive -- the fallback would re-embed a graph the COPY path
+		// would have preserved -- which is exactly the kind that survives
+		// review. Set separately rather than folded into the MERGE because
+		// SetEmbedding is where vector writes live, dimension fitting and HNSW
+		// invalidation included.
+		if vec := idx.carriedVectorFor(ent); vec != nil {
+			if err := idx.store.SetEmbedding(ent.ID, ent.ProjectID, vec); err != nil {
+				fmt.Printf("Warning: could not preserve the vector for %s (it will be rebuilt by `kg embed`): %v\n", ent.ID, err)
+				continue
+			}
+			restored++
+		}
+	}
+	// Counted from the writes that succeeded, not from what was offered: each
+	// failure above only warns and continues, so a summary taken from
+	// carriedCount would claim vectors this path did not actually preserve.
+	reportCarriedVectors(restored)
+	if restored < carriedCount {
+		fmt.Printf("   Vectors lost:      %d of %d could not be preserved — run `kg embed` to rebuild them\n",
+			carriedCount-restored, carriedCount)
 	}
 	return nil
+}
+
+// reportCarriedVectors prints the one line `kg index` says about preserved
+// vectors, and says nothing when none were.
+//
+// Called from both write paths rather than once before them, because the two
+// can preserve different numbers: COPY is all-or-nothing, while the row-by-row
+// fallback warns past an individual failure and carries on.
+func reportCarriedVectors(n int) {
+	if n <= 0 {
+		return
+	}
+	fmt.Printf("   Vectors kept:      %d (unchanged entities keep the vector they had)\n", n)
 }
 
 // resolveCalls turns collected call sites into CALLS relations.

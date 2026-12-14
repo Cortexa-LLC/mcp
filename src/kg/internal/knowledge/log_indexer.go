@@ -3,6 +3,7 @@ package knowledge
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -288,14 +289,7 @@ func IndexExecutionLogs(store *Store, projectID, projectRoot string) (LogIndexSt
 
 	// Bulk-insert observations and HAS_OBSERVATION edges.
 	if len(newObs) > 0 {
-		if err := bulkLoadExecObservations(store, newObs); err != nil {
-			fmt.Printf("Warning: bulk load observations failed (%v); falling back to row-by-row\n", err)
-			for _, o := range newObs {
-				if _, err2 := store.CreateObservation(o.entityID, o.content, projectID); err2 != nil {
-					fmt.Printf("Warning: add observation: %v\n", err2)
-				}
-			}
-		}
+		loadObservations(store, newObs, projectID, "observations")
 	}
 
 	stats.LogsIndexed = len(newEntities)
@@ -418,5 +412,79 @@ func bulkLoadExecObservations(store *Store, obs []obsRecord) error {
 		return fmt.Errorf("COPY HAS_OBSERVATION: %w", err)
 	}
 	r.Close()
+
+	// Entity vectors are built from a text that includes the entity's
+	// observations, so every parent in this batch now holds a vector for text
+	// it no longer has. Store.CreateObservation clears the parent itself, but
+	// this path never calls it -- it COPYs the nodes and edges straight in --
+	// so the same invalidation has to be repeated here. That divergence is the
+	// whole hazard: a bulk path that skips a guard the single-row path
+	// performs looks correct in every test that only exercises one row.
+	//
+	// Most parents in an ordinary index run have no vector to clear (their
+	// entities were just recreated, so their embedding is already NULL), which
+	// is why this is cheap in the common case and still necessary: an entity
+	// that survived the re-index and gained a section keeps its old vector.
+	//
+	// Grouped by project because obsRecord carries its own project and a batch
+	// is not guaranteed to be from one.
+	byProject := make(map[string][]string, 1)
+	for _, o := range obs {
+		byProject[o.projectID] = append(byProject[o.projectID], o.entityID)
+	}
+	for projectID, entityIDs := range byProject {
+		if err := store.InvalidateEntityEmbeddings(projectID, entityIDs...); err != nil {
+			// Wrapped in the sentinel, because WHEN this failed matters more
+			// than that it failed: both COPY statements have committed, so the
+			// observations are durably written. A caller that reads any error
+			// from this function as "nothing was written" and retries
+			// row-by-row would insert a second copy of every row -- and
+			// CreateObservation mints a fresh UUID per call with no dedup, so
+			// each duplicate is a fully-functional observation nothing would
+			// ever reconcile. See ErrObservationsWrittenVectorsStale.
+			return fmt.Errorf("%w: %v", ErrObservationsWrittenVectorsStale, err)
+		}
+	}
 	return nil
+}
+
+// ErrObservationsWrittenVectorsStale reports that a bulk observation load
+// COMMITTED its rows but could not clear the stale entity vectors of their
+// parents.
+//
+// It exists because the two failures this function can report need opposite
+// responses, and they used to be indistinguishable. Before the invalidation
+// step existed, the only way to fail was one of the two COPY statements, which
+// fail before anything commits -- so "any error means nothing was written,
+// retry row-by-row" was a safe reading, and both log indexers were built on
+// it. The invalidation runs AFTER the commits, so that reading now duplicates
+// the entire batch.
+//
+// A caller seeing this error should report it and carry on: the rows are
+// there, and the cost is stale vectors that `kg embed --reset` rebuilds, not
+// missing data.
+var ErrObservationsWrittenVectorsStale = errors.New("observations written, but their parents' stale entity vectors could not be cleared")
+
+// loadObservations bulk-loads observations and falls back to row-by-row
+// inserts ONLY when nothing was written.
+//
+// Shared by the log indexers rather than written twice: both had the same
+// fallback block, and both would have had to learn the same distinction
+// independently. label names the batch in the warnings.
+func loadObservations(store *Store, obs []obsRecord, projectID, label string) {
+	err := bulkLoadExecObservations(store, obs)
+	if err == nil {
+		return
+	}
+	if errors.Is(err, ErrObservationsWrittenVectorsStale) {
+		// Written, so a row-by-row retry would duplicate every one.
+		fmt.Printf("Warning: %s: %v — run `kg embed --reset` to rebuild the affected vectors\n", label, err)
+		return
+	}
+	fmt.Printf("Warning: bulk load %s failed (%v); falling back to row-by-row\n", label, err)
+	for _, o := range obs {
+		if _, err2 := store.CreateObservation(o.entityID, o.content, projectID); err2 != nil {
+			fmt.Printf("Warning: add observation: %v\n", err2)
+		}
+	}
 }

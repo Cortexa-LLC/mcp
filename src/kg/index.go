@@ -11,9 +11,11 @@ import (
 )
 
 var (
-	indexScopeName string
-	indexAll       bool
-	indexWipe      bool
+	indexScopeName  string
+	indexAll        bool
+	indexWipe       bool
+	indexEmbed      bool
+	indexEmbedModel string
 )
 
 var indexCmd = &cobra.Command{
@@ -24,10 +26,19 @@ var indexCmd = &cobra.Command{
 By default, indexes the default scope (or all scopes if no default is set).
 Use --scope to index a specific scope, or --all to index all defined scopes.
 
+Indexing writes no vectors. It reports how many rows are left un-embedded, and
+search stays keyword-only over them until "kg embed" runs. Use --embed to do
+both in one command; that resolves an embedding model the same way "kg embed"
+does, and the choice decides whether the graph's text leaves this machine, so
+it is never implied. --embed refuses on a graph whose vectors were built from
+an older text recipe, because adding to that mix does not make it searchable
+under one recipe — "kg embed --reset" is what does.
+
 Examples:
   kg index                  # Index default scope (or legacy knowledge.db)
   kg index --scope selling  # Index only the selling scope
-  kg index --all            # Index all scopes`,
+  kg index --all            # Index all scopes
+  kg index --embed          # Index, then embed what has no vector`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cwd, err := os.Getwd()
 		if err != nil {
@@ -249,13 +260,105 @@ func indexScopeDB(root, aiDir, scopeName string, missingPKHint *bool) error {
 		fmt.Printf("🏷️  Provenance: commit %s%s\n", short, dirty)
 	}
 
+	// Indexing writes no vectors — `kg embed` is the only thing that does —
+	// so a freshly indexed project searches by keyword alone and said nothing
+	// about it. Reported rather than acted on: embedding resolves a model, and
+	// that choice decides whether the graph's text leaves the machine. An
+	// index run is offline, free and fast, and must not acquire a network
+	// egress, a paid API call or a dependency on a model server by default.
+	// `--embed` is how someone asks for it.
+	if pendingEntities, pendingObservations, err := unembeddedCounts(store, projectID); err != nil {
+		// A count that cannot be taken is not worth failing an index over.
+		fmt.Printf("Warning: counting un-embedded rows failed: %v\n", err)
+	} else if pendingEntities > 0 || pendingObservations > 0 {
+		if indexEmbed {
+			fmt.Println()
+			if err := embedAfterIndex(store, projectID, aiDir); err != nil {
+				return err
+			}
+		} else if notice := unembeddedNotice(pendingEntities, pendingObservations); notice != "" {
+			fmt.Println(notice)
+		}
+	}
+
 	fmt.Printf("✅ Total duration: %.3fs\n", time.Since(start).Seconds())
 	return nil
 }
 
+// unembeddedNotice is the line `kg index` prints about rows it left without a
+// vector, or "" when there are none.
+//
+// Pure, and separate from the counting, because the thing worth pinning is
+// that it says NOTHING when there is nothing to say. A notice that fires on
+// zero would appear after every index of an already-embedded project and
+// train its reader to ignore it — which is how the report that matters gets
+// missed.
+func unembeddedNotice(entities, observations int) string {
+	if entities == 0 && observations == 0 {
+		return ""
+	}
+	return fmt.Sprintf(
+		"🔢 Embeddings: %d entit%s and %d observation%s have no vector — run `kg embed` "+
+			"(semantic search covers only embedded rows until then)",
+		entities, plural(entities, "y", "ies"),
+		observations, plural(observations, "", "s"))
+}
+
+// embedAfterIndex runs the embed phase for `kg index --embed`, refusing first
+// if the graph's existing vectors were built from an older text recipe.
+//
+// REFUSING HERE IS NOT A CONTRADICTION of the warn-don't-refuse rule that
+// governs `kg embed`. That rule exists to protect an installed base: a recipe
+// bump ships with a kg upgrade, and refusing would break `kg embed` on every
+// existing graph at once, turning a ranking regression on some entities into a
+// hard stop on all of them. `--embed` is new and has no installed base, so
+// refusing costs nobody anything they already had — `kg embed` still works
+// exactly as before, one command away.
+//
+// And refusing is the more useful answer here. This path exists to leave a
+// graph ready to search in one command. Embedding new rows beside old-recipe
+// ones does not do that: it grows the half-and-half corpus the recipe stamp
+// exists to report, and an ordinary run rebuilds none of the old vectors, so
+// the state persists until someone runs `--reset` anyway. Better to say so
+// before spending the embedding calls than after.
+//
+// Deliberately NOT implied: --reset. A flag that silently discarded every
+// vector in the graph because it noticed a recipe change is the kind of
+// convenience that loses work.
+func embedAfterIndex(store *knowledge.Store, projectID, aiDir string) error {
+	state, err := store.EmbedTextRecipeState(projectID)
+	if err != nil {
+		return fmt.Errorf("read the embed-text recipe stamp: %w", err)
+	}
+	if state.Stale {
+		recorded := state.Recorded
+		if recorded == "" {
+			recorded = "a recipe older than the stamp"
+		} else {
+			recorded = "recipe " + recorded
+		}
+		return fmt.Errorf(
+			"this graph's entity vectors were built from %s and this build writes recipe %s.\n"+
+				"  --embed would add new vectors beside the old ones, leaving the graph on two\n"+
+				"  recipes and still needing a rebuild. Run `kg embed --reset` to rebuild every\n"+
+				"  vector under the current recipe, or plain `kg embed` to accept the mix",
+			recorded, state.Current)
+	}
+	return embedMissing(os.Stdout, store, projectID, aiDir, indexEmbedModel, false)
+}
+
 func init() {
 	rootCmd.AddCommand(indexCmd)
+	// A failed index is a runtime problem, not a usage problem. Without this,
+	// --embed refusing to guess an embedding provider -- a careful message
+	// naming two ways to proceed -- is printed above a dump of every flag the
+	// command takes, where it reads as though the invocation were malformed.
+	indexCmd.SilenceUsage = true
 	indexCmd.Flags().StringVar(&indexScopeName, "scope", "", "Index a specific scope")
 	indexCmd.Flags().BoolVar(&indexAll, "all", false, "Index all defined scopes")
 	indexCmd.Flags().BoolVar(&indexWipe, "wipe", false, "Clear ALL project data (including hand-written knowledge) before indexing")
+	indexCmd.Flags().BoolVar(&indexEmbed, "embed", false,
+		"Embed what the index leaves un-embedded, so the project is searchable semantically in one command")
+	indexCmd.Flags().StringVar(&indexEmbedModel, "embed-model", "",
+		"Embedding model for --embed (overrides $KNOWLEDGE_EMBED_MODEL and the configured model)")
 }

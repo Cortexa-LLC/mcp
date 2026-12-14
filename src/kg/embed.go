@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -25,6 +26,11 @@ var embedCmd = &cobra.Command{
 Indexing does not embed — this command is the only thing that writes vectors,
 so a freshly indexed project has none and search is keyword-only until it runs.
 It embeds only what is missing, so re-running it after an index is cheap.
+
+An entity's vector is built from its type and name, that name split into words,
+and its observation prose. Writing an observation therefore clears its parent's
+vector, so "kg add", the MCP write tools and "kg index" all leave work here —
+one entity per observation written, not a full rebuild.
 
 The model is never guessed. It comes from --model, else $KNOWLEDGE_EMBED_MODEL,
 else "kg config set-embed-model", else the model this graph's existing vectors
@@ -64,104 +70,117 @@ Examples:
 		}
 		defer store.Close()
 
-		// A graph with no stamp yet leaves this "", which is the unconfigured
-		// case the resolver refuses rather than guesses at.
-		var storedModel string
-		if meta, metaErr := store.GetMeta(projectID); metaErr == nil && meta != nil {
-			storedModel = meta.EmbedModel
-		}
-
-		// An ordinary run with nothing to do needs no model at all, and asking
-		// someone to choose a provider before telling them there is nothing to
-		// send would be a refusal with no purpose. So the "nothing to embed"
-		// check comes first — except under --reset, where everything is about
-		// to become unembedded and the count taken here would be meaningless.
-		if !embedReset {
-			pendingEntities, pendingObservations, countErr := unembeddedCounts(store, projectID)
-			if countErr != nil {
-				return countErr
-			}
-			if pendingEntities == 0 && pendingObservations == 0 {
-				cmd.Printf("Nothing to embed — every entity and observation in %s already has an embedding.\n", projectID)
-				return nil
-			}
-		}
-
 		cwd, err := os.Getwd()
 		if err != nil {
 			return err
 		}
-		choice, err := knowledge.ResolveEmbedModelForWrite(knowledge.EmbedModelRequest{
-			Flag:   embedModelFlag,
-			Stored: storedModel,
-			AIDir:  filepath.Join(findProjectRoot(cwd), ".ai"),
-		})
-		if err != nil {
-			return err
-		}
-		embedder, err := knowledge.NewEmbedderForModel(choice.Model)
-		if err != nil {
-			return fmt.Errorf("embedding provider for %s (from %s): %w",
-				choice.Model, choice.Source, err)
-		}
-
-		// --reset is what makes a model change possible: vectors from two
-		// models share no coordinate space, so BatchEmbed refuses to mix them,
-		// and without this that refusal has no way out. That also makes it the
-		// only path that can move a graph from one provider to another, so the
-		// move is announced here instead of being left for the reader to spot
-		// in the summary line below.
-		if embedReset {
-			if notice := knowledge.EmbedModelSwitchNotice(storedModel, choice.Model); notice != "" {
-				cmd.Println(notice)
-			}
-			cmd.Printf("Clearing existing embeddings in %s...\n", projectID)
-			if err := store.ClearEmbeddings(projectID); err != nil {
-				return fmt.Errorf("clear embeddings: %w", err)
-			}
-		}
-
-		// Counted before the run so the summary can say what was done, rather
-		// than reporting the zero that is true afterwards. Re-counted here
-		// rather than reusing the figures above, because --reset has changed
-		// them in between: everything is unembedded now.
-		entities, observations, err := unembeddedCounts(store, projectID)
-		if err != nil {
-			return err
-		}
-		if entities == 0 && observations == 0 {
-			// Reachable only under --reset, on a graph with nothing in it.
-			cmd.Printf("Nothing to embed — %s holds no entities or observations.\n", projectID)
-			return nil
-		}
-
-		cmd.Printf("Embedding %d entit%s and %d observation%s with %s (from %s)...\n",
-			entities, plural(entities, "y", "ies"),
-			observations, plural(observations, "", "s"),
-			embedder.Model(), choice.Source)
-
-		start := time.Now()
-		if err := store.BatchEmbed(context.Background(), projectID, embedder); err != nil {
-			return fmt.Errorf("embed: %w", err)
-		}
-		cmd.Printf("✅ Done in %.1fs\n", time.Since(start).Seconds())
-		return nil
+		return embedMissing(cmd.OutOrStdout(), store, projectID,
+			filepath.Join(findProjectRoot(cwd), ".ai"), embedModelFlag, embedReset)
 	},
 }
 
-// unembeddedCounts reports how much work an embed run has, as counts rather
-// than the slices themselves: the slices are only ever measured here, and
-// BatchEmbed re-queries them for itself.
+// embedMissing resolves a model and embeds everything in the project that
+// lacks a vector.
+//
+// Shared by `kg embed` and `kg index --embed` rather than written twice: the
+// two must not be able to disagree about which model they pick, and a second
+// copy of the precedence chain is how they would. The caller supplies aiDir
+// because only it knows the project root; it is used solely to REPORT a
+// repository's suggestion, never as a source (see ResolveEmbedModelForWrite).
+//
+// Takes a writer rather than the cobra command: `kg index` reaches this from
+// indexScopeDB, which is called per scope and holds no command, and wiring it
+// to indexCmd instead created an initialisation cycle. A shared helper that
+// only needs somewhere to print should ask for somewhere to print.
+func embedMissing(out io.Writer, store *knowledge.Store, projectID, aiDir, modelFlag string, reset bool) error {
+	// A graph with no stamp yet leaves this "", which is the unconfigured
+	// case the resolver refuses rather than guesses at.
+	var storedModel string
+	if meta, metaErr := store.GetMeta(projectID); metaErr == nil && meta != nil {
+		storedModel = meta.EmbedModel
+	}
+
+	// An ordinary run with nothing to do needs no model at all, and asking
+	// someone to choose a provider before telling them there is nothing to
+	// send would be a refusal with no purpose. So the "nothing to embed"
+	// check comes first — except under --reset, where everything is about
+	// to become unembedded and the count taken here would be meaningless.
+	if !reset {
+		pendingEntities, pendingObservations, countErr := unembeddedCounts(store, projectID)
+		if countErr != nil {
+			return countErr
+		}
+		if pendingEntities == 0 && pendingObservations == 0 {
+			fmt.Fprintf(out, "Nothing to embed — every entity and observation in %s already has an embedding.\n", projectID)
+			return nil
+		}
+	}
+
+	choice, err := knowledge.ResolveEmbedModelForWrite(knowledge.EmbedModelRequest{
+		Flag:   modelFlag,
+		Stored: storedModel,
+		AIDir:  aiDir,
+	})
+	if err != nil {
+		return err
+	}
+	embedder, err := knowledge.NewEmbedderForModel(choice.Model)
+	if err != nil {
+		return fmt.Errorf("embedding provider for %s (from %s): %w",
+			choice.Model, choice.Source, err)
+	}
+
+	// --reset is what makes a model change possible: vectors from two
+	// models share no coordinate space, so BatchEmbed refuses to mix them,
+	// and without this that refusal has no way out. That also makes it the
+	// only path that can move a graph from one provider to another, so the
+	// move is announced here instead of being left for the reader to spot
+	// in the summary line below.
+	if reset {
+		if notice := knowledge.EmbedModelSwitchNotice(storedModel, choice.Model); notice != "" {
+			fmt.Fprintln(out, notice)
+		}
+		fmt.Fprintf(out, "Clearing existing embeddings in %s...\n", projectID)
+		if err := store.ClearEmbeddings(projectID); err != nil {
+			return fmt.Errorf("clear embeddings: %w", err)
+		}
+	}
+
+	// Counted before the run so the summary can say what was done, rather
+	// than reporting the zero that is true afterwards. Re-counted here
+	// rather than reusing the figures above, because --reset has changed
+	// them in between: everything is unembedded now.
+	entities, observations, err := unembeddedCounts(store, projectID)
+	if err != nil {
+		return err
+	}
+	if entities == 0 && observations == 0 {
+		// Reachable only under --reset, on a graph with nothing in it.
+		fmt.Fprintf(out, "Nothing to embed — %s holds no entities or observations.\n", projectID)
+		return nil
+	}
+
+	fmt.Fprintf(out, "Embedding %d entit%s and %d observation%s with %s (from %s)...\n",
+		entities, plural(entities, "y", "ies"),
+		observations, plural(observations, "", "s"),
+		embedder.Model(), choice.Source)
+
+	start := time.Now()
+	if err := store.BatchEmbed(context.Background(), projectID, embedder); err != nil {
+		return fmt.Errorf("embed: %w", err)
+	}
+	fmt.Fprintf(out, "✅ Done in %.1fs\n", time.Since(start).Seconds())
+	return nil
+}
+
+// unembeddedCounts reports how much work an embed run has.
+//
+// Counted in the database rather than by measuring GetUnembedded*: those fetch
+// every row, observation content included, to have len() taken of them and be
+// thrown away. Harmless when only `kg embed` asked, actively wrong once
+// `kg index` asks on every run -- see Store.CountUnembedded.
 func unembeddedCounts(store *knowledge.Store, projectID string) (entities, observations int, err error) {
-	pendingEntities, err := store.GetUnembeddedEntities(projectID)
-	if err != nil {
-		return 0, 0, fmt.Errorf("count un-embedded entities: %w", err)
-	}
-	pendingObservations, err := store.GetUnembeddedObservations(projectID)
-	if err != nil {
-		return 0, 0, fmt.Errorf("count un-embedded observations: %w", err)
-	}
-	return len(pendingEntities), len(pendingObservations), nil
+	return store.CountUnembedded(projectID)
 }
 
 func plural(n int, one, many string) string {
@@ -172,6 +191,9 @@ func plural(n int, one, many string) string {
 }
 
 func init() {
+	// Same reason as indexCmd: the refusal to guess a provider is the whole
+	// point of the message, and cobra's usage dump buries it.
+	embedCmd.SilenceUsage = true
 	embedCmd.Flags().StringVar(&embedScopeName, "scope", "", "Scope to embed (default: default scope)")
 	embedCmd.Flags().BoolVar(&embedReset, "reset", false,
 		"Clear existing embeddings first, so a different model can embed the graph from scratch")

@@ -403,3 +403,75 @@ func TestEmbedModelReport(t *testing.T) {
 		}
 	})
 }
+
+// The mirror of TestSetUserEmbedModelPreservesOtherKeys, and the reason both
+// exist now that one read-modify-write serves both settings.
+//
+// SetUserHubURL used to carry its own copy. Folding it into setUserConfigKey
+// removed the duplication and, with it, the independence: a regression in the
+// shared helper now reaches the hub and the embed model at once. These two
+// tests are what makes that trade safe to have made.
+func TestSetUserHubURLPreservesOtherKeys(t *testing.T) {
+	writeUserConfig(t, `{"embedModel": "ollama:qwen3-embedding:0.6b"}`)
+
+	path, err := SetUserHubURL("https://kg.internal:7411")
+	if err != nil {
+		t.Fatalf("SetUserHubURL: %v", err)
+	}
+
+	model, err := readConfigKey(path, embedModelKey)
+	if err != nil {
+		t.Fatalf("readConfigKey(%s): %v", embedModelKey, err)
+	}
+	if model != "ollama:qwen3-embedding:0.6b" {
+		t.Errorf("embedModel = %q after setting the hub, want it preserved: a full-row "+
+			"replace here silently moves the graph's text to another provider", model)
+	}
+	hub, err := readConfigKey(path, hubKey)
+	if err != nil {
+		t.Fatalf("readConfigKey(%s): %v", hubKey, err)
+	}
+	if hub != "https://kg.internal:7411" {
+		t.Errorf("hub = %q, want the value just written", hub)
+	}
+}
+
+// Both settings survive being written one after the other, in either order.
+// Each write reads the file back, so an ordering bug in the shared helper
+// would drop whichever was written first.
+func TestUserConfigHoldsBothSettingsAtOnce(t *testing.T) {
+	for _, order := range []struct {
+		name  string
+		first func() (string, error)
+		then  func() (string, error)
+	}{
+		{"hub then model",
+			func() (string, error) { return SetUserHubURL("https://kg.internal:7411") },
+			func() (string, error) { return SetUserEmbedModel("ollama:bge-m3") }},
+		{"model then hub",
+			func() (string, error) { return SetUserEmbedModel("ollama:bge-m3") },
+			func() (string, error) { return SetUserHubURL("https://kg.internal:7411") }},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			writeUserConfig(t, `{}`)
+			if _, err := order.first(); err != nil {
+				t.Fatalf("first write: %v", err)
+			}
+			path, err := order.then()
+			if err != nil {
+				t.Fatalf("second write: %v", err)
+			}
+			hub, err := readConfigKey(path, hubKey)
+			if err != nil {
+				t.Fatalf("readConfigKey(hub): %v", err)
+			}
+			model, err := readConfigKey(path, embedModelKey)
+			if err != nil {
+				t.Fatalf("readConfigKey(embedModel): %v", err)
+			}
+			if hub != "https://kg.internal:7411" || model != "ollama:bge-m3" {
+				t.Errorf("hub = %q, embedModel = %q; both must survive", hub, model)
+			}
+		})
+	}
+}

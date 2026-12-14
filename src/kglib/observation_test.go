@@ -1,6 +1,8 @@
 package kglib
 
 import (
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -202,5 +204,129 @@ func TestDeleteEntityDeletesObservations(t *testing.T) {
 	_, err = store.GetEntity(entity.ID, "proj1")
 	if err == nil {
 		t.Error("Entity still exists after delete")
+	}
+}
+
+// The journal record must survive a FAILED invalidation.
+//
+// This is the ordering property itself, and it needs the failure to exist:
+// with both steps succeeding, either order produces the same two effects. The
+// embedding column is dropped so InvalidateEntityEmbeddings genuinely fails
+// while the rest of the store keeps working.
+//
+// While the invalidation ran first and returned early, this path left the
+// observation in the graph and absent from the journal. `kg index` deletes the
+// observations of code-derived entities and replay is the only thing that puts
+// hand-written ones back, so the next index destroyed it permanently — a stale
+// vector, which `kg embed --reset` fixes, traded for silent data loss, which
+// nothing fixes.
+func TestObservationSurvivesInTheJournalWhenInvalidationFails(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+	const pid = "proj-journal-failure"
+
+	entity, err := store.CreateEntity("parseConfig", "function", pid)
+	if err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	store.EnableJournal()
+	journalPath := JournalPath(store.path)
+
+	r, err := store.Query("ALTER TABLE Entity DROP embedding")
+	if err != nil {
+		t.Fatalf("drop embedding column: %v", err)
+	}
+	r.Close()
+	if err := store.InvalidateEntityEmbeddings(pid, entity.ID); err == nil {
+		t.Fatal("fixture invalid: InvalidateEntityEmbeddings still succeeds, so the " +
+			"failure path is not reached and this test would pass for the wrong reason")
+	}
+
+	_, err = store.CreateObservation(entity.ID, "a hand-written note", pid)
+	if err == nil {
+		t.Error("a failed invalidation was not reported; a graph holding a vector for " +
+			"text that no longer exists must not be silent")
+	} else if !strings.Contains(err.Error(), "observation created") {
+		t.Errorf("the error does not say the observation WAS written, so it reads as "+
+			"though the whole call failed: %v", err)
+	}
+
+	data, readErr := os.ReadFile(journalPath)
+	if readErr != nil {
+		t.Fatalf("read journal: %v", readErr)
+	}
+	if !strings.Contains(string(data), "a hand-written note") {
+		t.Errorf("the observation is in the graph but NOT in the journal, so the next "+
+			"`kg index` deletes it with nothing to restore it from. Journal held:\n%s", data)
+	}
+}
+
+// An observation is journalled before its parent's vector is cleared, and the
+// order is a data-loss boundary rather than a style choice.
+//
+// `kg index` deletes the observations of code-derived entities, and journal
+// replay is the only thing that puts hand-written ones back. While the
+// invalidation ran first and returned early on failure, an invalidation error
+// left the observation in the graph and absent from the journal — and the next
+// index deleted it permanently with nothing to restore it from. That trades a
+// stale vector, which `kg embed --reset` fixes, for silent data loss, which
+// nothing fixes.
+func TestObservationIsJournalledBeforeItsParentIsInvalidated(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+	const pid = "proj-journal-order"
+
+	// The journal path is derived from the store's own db path, so ask the
+	// package where it put it rather than inventing one.
+	store.EnableJournal()
+	journalPath := JournalPath(store.path)
+
+	entity, err := store.CreateEntity("parseConfig", "function", pid)
+	if err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	if err := store.SetEmbedding(entity.ID, pid, make([]float32, embeddingDim)); err != nil {
+		t.Fatalf("SetEmbedding: %v", err)
+	}
+
+	obs, err := store.CreateObservation(entity.ID, "a hand-written note", pid)
+	if err != nil {
+		t.Fatalf("CreateObservation: %v", err)
+	}
+
+	// Both effects must have happened, and the journal is the one that cannot
+	// be reconstructed.
+	data, err := os.ReadFile(journalPath)
+	if err != nil {
+		t.Fatalf("read journal: %v", err)
+	}
+	if !strings.Contains(string(data), "a hand-written note") {
+		t.Errorf("the observation is not in the journal; a re-index would delete it with "+
+			"nothing to restore it from. Journal held:\n%s", data)
+	}
+	pending, err := store.GetUnembeddedEntities(pid)
+	if err != nil {
+		t.Fatalf("GetUnembeddedEntities: %v", err)
+	}
+	found := false
+	for i := range pending {
+		if pending[i].ID == entity.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("the parent kept its vector, which now describes text it no longer has")
+	}
+
+	// The delete path has the same ordering, for the same reason.
+	if err := store.DeleteObservation(obs.ID, entity.ID, pid); err != nil {
+		t.Fatalf("DeleteObservation: %v", err)
+	}
+	data, err = os.ReadFile(journalPath)
+	if err != nil {
+		t.Fatalf("read journal: %v", err)
+	}
+	if !strings.Contains(string(data), string(OpDeleteObservation)) {
+		t.Errorf("the delete is not in the journal:\n%s", data)
 	}
 }

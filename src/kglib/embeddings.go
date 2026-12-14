@@ -95,9 +95,19 @@ func (s *Store) BatchEmbed(ctx context.Context, projectID string, embedder Embed
 		return fmt.Errorf("get un-embedded entities: %w", err)
 	}
 	if len(entities) > 0 {
+		ids := make([]string, len(entities))
+		for i := range entities {
+			ids[i] = entities[i].ID
+		}
+		// One query for the whole run's prose, not one per entity: this is on
+		// the path of a first embed over an entire graph.
+		prose, err := s.entityEmbedObservations(projectID, ids)
+		if err != nil {
+			return fmt.Errorf("read observation prose: %w", err)
+		}
 		texts := make([]string, len(entities))
 		for i := range entities {
-			texts[i] = entityEmbedText(&entities[i])
+			texts[i] = entityEmbedText(&entities[i], prose[entities[i].ID])
 		}
 		if err := s.embedInBatches(ctx, embedder, texts, func(i int, vec []float32) error {
 			// Stamp, then write: the order is load-bearing. A failed stamp
@@ -241,40 +251,43 @@ func (s *Store) checkEmbedModel(projectID, model string) error {
 // until its owner re-embedded from scratch — turning a quality regression on
 // some entities into a hard stop on all of them.
 //
-// A graph with no recorded recipe is not reported BY THIS CHECK. An empty
-// stamp means unknown, and warning on it directly would also fire on graphs
-// with no old vectors to warn about — every freshly indexed project, which has
-// a stamp from the environment and nothing embedded yet.
+// An empty stamp is reported too, and that took a second look to get right.
+// Warning on it directly would fire on every freshly indexed project, which
+// has nothing embedded yet and no older recipe to warn about -- so for a while
+// this check stayed quiet on it and left the report to `kg meta`. The cost of
+// that silence was paid by exactly the graphs the v1->v2 bump affected: a
+// graph embedded before the stamp existed got no warning from the command it
+// would run, only from one it had no reason to run.
 //
-// So this check stays quiet on the state that matters most right now: a graph
-// embedded before the stamp existed, whose vectors are demonstrably an older
-// recipe but whose field is empty. That is reported by `kg meta` instead, which
-// reads the stamp and the presence of entity vectors together and can therefore
-// tell "no recipe to report" from "a recipe that was never recorded".
+// The distinction the check was missing is the one `kg meta` makes: read the
+// stamp and the presence of ENTITY vectors together, and "no recipe to
+// report" separates cleanly from "a recipe that was never recorded". Entity
+// vectors specifically, because the recipe describes entityEmbedText's output
+// and nothing else -- a graph holding only observation vectors has no recipe
+// to have lost.
 //
-// Reporting it there rather than inferring a value and storing it keeps this
-// field describing only what was observed, and makes the report immediate --
-// a stored inference could only be acted on by the run after the one that
-// wrote it, since this check reads the graph before the run's own stamp.
+// Reporting rather than inferring a value and storing it keeps this field
+// describing only what was observed, and makes the report immediate -- a
+// stored inference could only be acted on by the run after the one that wrote
+// it, since this check reads the graph before the run's own stamp.
 func (s *Store) checkEmbedTextVersion(projectID string) error {
-	meta, err := s.GetMeta(projectID)
+	state, err := s.EmbedTextRecipeState(projectID)
 	if err != nil {
 		return fmt.Errorf("read embedding recipe stamp: %w", err)
 	}
-	if meta == nil || meta.EmbedTextVersion == "" || meta.EmbedTextVersion == embedTextVersion {
+	if !state.Stale {
 		return nil
 	}
 
-	hasVectors, err := s.HasEmbeddings(projectID)
-	if err != nil {
-		// Not fatal: this is a diagnostic, and failing an embed run because a
-		// probe behind a warning could not be answered would be worse than
-		// not printing the warning.
-		return nil
-	}
-	if !hasVectors {
-		// The stamp describes no vectors, so it describes nothing. With no
-		// entity vectors this run rebuilds the corpus, so it restamps.
+	if state.Recorded == "" {
+		log.Printf(
+			"embed (project %s): this graph's entity vectors were built before the text "+
+				"recipe was recorded, so they predate recipe %s. Search still works -- "+
+				"they are the same model -- but they carry less of each entity's meaning "+
+				"than vectors written since and will rank below them for reasons "+
+				"unrelated to relevance. Run `kg embed --reset` to rebuild every vector "+
+				"under the current recipe.",
+			projectID, embedTextVersion)
 		return nil
 	}
 
@@ -284,8 +297,71 @@ func (s *Store) checkEmbedTextVersion(projectID string) error {
 			"works -- but entities embedded under the older recipe carry less of their "+
 			"meaning in their vector and will rank below newer ones for reasons unrelated "+
 			"to relevance. Run `kg embed --reset` to rebuild every vector under one recipe.",
-		projectID, meta.EmbedTextVersion, embedTextVersion)
+		projectID, state.Recorded, embedTextVersion)
 	return nil
+}
+
+// EmbedTextRecipeState describes how a project's stored entity vectors relate
+// to the recipe this build writes.
+type EmbedTextRecipeState struct {
+	// Recorded is the recipe stamped on the graph, or "" when none is. An
+	// empty Recorded with Stale set is the pre-stamp case: vectors built
+	// before the stamp existed.
+	Recorded string
+
+	// Current is the recipe this build writes.
+	Current string
+
+	// Stale reports that the stored entity vectors were built from some recipe
+	// other than Current, so they carry less of each entity's meaning than
+	// vectors written now and will rank below them for reasons unrelated to
+	// relevance. False whenever there is nothing to say: a matching stamp, or a
+	// graph with no entity vectors to have built under an older recipe.
+	Stale bool
+}
+
+// EmbedTextRecipeState answers "were these vectors built by this recipe?" in
+// one place.
+//
+// Exported because two callers need the same answer for different purposes --
+// checkEmbedTextVersion warns on it during an embed run, and `kg index
+// --embed` refuses on it -- and a second implementation of this reasoning is
+// how the two would come to disagree. This change landed in a PR whose own
+// worst bug was a bulk path that skipped a guard the single-row path
+// performed, so a shared answer is cheaper than the symmetry review it would
+// otherwise need.
+//
+// Entity vectors specifically, throughout: the recipe describes
+// entityEmbedText's output and nothing else, so a graph holding only
+// observation vectors has no recipe to have lost. A probe that cannot be
+// answered reports not-stale -- it is not evidence of anything, and advising a
+// full rebuild on an unanswerable question is worse than staying quiet.
+func (s *Store) EmbedTextRecipeState(projectID string) (EmbedTextRecipeState, error) {
+	state := EmbedTextRecipeState{Current: embedTextVersion}
+
+	meta, err := s.GetMeta(projectID)
+	if err != nil {
+		return state, err
+	}
+	if meta == nil {
+		return state, nil
+	}
+	state.Recorded = meta.EmbedTextVersion
+	if state.Recorded == embedTextVersion {
+		return state, nil
+	}
+
+	// Entity vectors with no stamp can only be pre-stamp vectors: the stamp is
+	// written before a run's first vector, so "vectors but no stamp" is a state
+	// no recipe-aware build can leave behind. With a stamp that disagrees, the
+	// same probe answers whether the mismatch describes anything at all -- a
+	// recorded recipe over a graph with no entity vectors describes none.
+	hasEntityVectors, err := s.HasEntityEmbeddings(projectID)
+	if err != nil || !hasEntityVectors {
+		return state, nil
+	}
+	state.Stale = true
+	return state, nil
 }
 
 // recipeToRecord is the recipe value this run may stamp on the project, or ""
@@ -369,6 +445,147 @@ func (s *Store) ClearEmbeddings(projectID string) error {
 		result.Close()
 	}
 	s.hnswIdx.invalidate(projectID)
+	return nil
+}
+
+// entityEmbedObservations returns the observation prose that goes into each
+// entity's embed text, keyed by entity id and already in the order
+// entityEmbedText should consume it.
+//
+// Ordering is the whole reason this does not reuse batchGetObservations. A
+// vector is only reproducible if the text behind it is, so "the same entity,
+// re-embedded" has to mean the same bytes in the same order; an ORDER BY on
+// created_at alone leaves ties, and the indexer bulk-loads a document's
+// sections with timestamps that collide. The id is the tiebreak. It is
+// arbitrary -- ids are UUIDs, so among same-instant observations the order
+// carries no meaning -- but it is stable, which is what the recipe needs.
+// batchGetObservations also exists to serve search result pages and applies a
+// per-entity limit chosen for display, neither of which should be able to
+// change what a vector is built from by being tuned.
+//
+// Newest first, because an entity's recent observations describe what it is
+// now, and the byte budget cuts from the end.
+func (s *Store) entityEmbedObservations(projectID string, entityIDs []string) (map[string][]string, error) {
+	out := make(map[string][]string, len(entityIDs))
+	if len(entityIDs) == 0 {
+		return out, nil
+	}
+
+	// Chunked because this runs over every un-embedded entity in the project,
+	// which on a first run is the whole graph -- a single bound LIST of tens of
+	// thousands of ids is a parameter the driver has no reason to handle well.
+	for start := 0; start < len(entityIDs); start += entityEmbedIDChunk {
+		end := start + entityEmbedIDChunk
+		if end > len(entityIDs) {
+			end = len(entityIDs)
+		}
+		// A Cypher LIST parameter has to be []any, not []string.
+		ids := make([]any, 0, end-start)
+		for _, id := range entityIDs[start:end] {
+			if id != "" {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) == 0 {
+			// go-kuzu cannot bind an empty slice as a LIST.
+			continue
+		}
+
+		result, err := s.QueryParams(`
+			MATCH (e:Entity)-[:HAS_OBSERVATION]->(o:Observation)
+			WHERE e.project_id = $project_id AND o.entity_id IN $entity_ids
+			RETURN o.entity_id, o.content
+			ORDER BY o.entity_id, o.created_at DESC, o.id
+		`, map[string]any{"project_id": projectID, "entity_ids": ids})
+		if err != nil {
+			return nil, fmt.Errorf("query entity embed observations: %w", err)
+		}
+		for result.HasNext() {
+			row, err := result.Next()
+			if err != nil {
+				result.Close()
+				return nil, fmt.Errorf("get next row: %w", err)
+			}
+			entityID, _ := row.GetValue(0)
+			content, _ := row.GetValue(1)
+			// stringOrEmpty rather than a bare assertion: a NULL content
+			// column would otherwise panic the whole embed run.
+			id := stringOrEmpty(entityID)
+			if id == "" {
+				continue
+			}
+			if len(out[id]) >= entityEmbedMaxObservations {
+				continue
+			}
+			out[id] = append(out[id], stringOrEmpty(content))
+		}
+		result.Close()
+	}
+	return out, nil
+}
+
+// InvalidateEntityEmbeddings clears the stored vector of each named entity, so
+// that the next embed run rebuilds it from the entity's current text.
+//
+// This is the mechanism that lets entityEmbedText depend on anything beyond an
+// entity's own name and type. GetUnembeddedEntities finds work by looking for
+// a NULL embedding and nothing else, so "this entity's text changed" has to be
+// expressed as "this entity has no vector"; there is no dirty flag and no
+// other signal a later run could read. Without this call a text that changed
+// after the vector was built would stay wrong permanently, and nothing in the
+// system could detect it or repair it short of re-embedding the whole graph.
+//
+// Duplicate and empty ids are dropped, so callers may pass a batch's parent
+// ids straight through without grouping them first. Matching on pk keeps the
+// write inside the given project, exactly as SetEmbedding does: a bare-id
+// match would clear the vector of every project's node sharing that id.
+//
+// Clearing a vector is not free — the next run pays to rebuild it — so this
+// deliberately does nothing when a caller names no entities, rather than
+// treating an empty batch as "invalidate everything".
+func (s *Store) InvalidateEntityEmbeddings(projectID string, entityIDs ...string) error {
+	pks := make([]any, 0, len(entityIDs))
+	seen := make(map[string]struct{}, len(entityIDs))
+	for _, id := range entityIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		pks = append(pks, PK(projectID, id))
+	}
+	// Not merely an optimisation: go-kuzu cannot bind an empty slice at all
+	// ("failed to create LIST value because the slice is empty"), so without
+	// this an empty batch is a hard error rather than the no-op it should be.
+	// Same family as the time.Time{} binding gotcha -- the driver's parameter
+	// conversion has edges that only show up at runtime.
+	if len(pks) == 0 {
+		return nil
+	}
+
+	// A Cypher LIST parameter has to be []any rather than []string -- see
+	// batchGetObservations, which binds ids the same way. One statement for the
+	// whole batch matters here: the indexer attaches observations in bulk, so
+	// a per-entity statement would put thousands of round trips in the middle
+	// of an index run.
+	result, err := s.QueryParams(`
+		MATCH (e:Entity)
+		WHERE e.pk IN $pks AND e.embedding IS NOT NULL
+		SET e.embedding = NULL
+	`, map[string]any{"pks": pks})
+	if err != nil {
+		return fmt.Errorf("invalidate entity embeddings: %w", err)
+	}
+	result.Close()
+
+	// The cleared vectors are nodes in the project's HNSW index, so the index
+	// now describes entities that no longer have the vectors it holds. Same
+	// invalidation SetEmbedding performs, for the same reason.
+	if projectID != "" {
+		s.hnswIdx.invalidate(projectID)
+	}
 	return nil
 }
 

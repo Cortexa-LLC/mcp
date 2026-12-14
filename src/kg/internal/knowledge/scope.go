@@ -330,19 +330,10 @@ func GetDefaultScope(aiDir string) (string, error) {
 // hubURLEnv overrides the configured hub for one invocation.
 const hubURLEnv = "KG_HUB_URL"
 
-// UserConfigPath returns the user-level kg config file. Honours KG_HOME the
-// same way the personal store does (see personalDir in the kg package, which
-// resolves the same base directory for the store itself).
-func UserConfigPath() (string, error) {
-	if dir := os.Getenv("KG_HOME"); dir != "" {
-		return filepath.Join(dir, "config.json"), nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("determine home directory (set KG_HOME to override): %w", err)
-	}
-	return filepath.Join(home, ".kg", "config.json"), nil
-}
+// hubKey is the user-config key holding the trusted hub. Named here rather
+// than written at each use so the two readers and the one writer cannot
+// drift onto different spellings of the same setting.
+const hubKey = "hub"
 
 // GetHubURL returns the hub this user has chosen to trust, or "" if none.
 //
@@ -358,7 +349,7 @@ func GetHubURL(aiDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	url, err := readHubKey(path)
+	url, err := readConfigKey(path, hubKey)
 	if err != nil {
 		return "", err
 	}
@@ -371,7 +362,7 @@ func GetHubURL(aiDir string) (string, error) {
 // expects hub X; trust it with `kg config set-hub X`" and leave the decision
 // with them. Never pass this to anything that will send a credential to it.
 func RepoSuggestedHubURL(aiDir string) string {
-	url, err := readHubKey(filepath.Join(aiDir, "config.json"))
+	url, err := readConfigKey(filepath.Join(aiDir, "config.json"), hubKey)
 	if err != nil {
 		return ""
 	}
@@ -379,53 +370,14 @@ func RepoSuggestedHubURL(aiDir string) string {
 }
 
 // SetUserHubURL records the hub this user trusts, creating the config if needed.
+//
+// A thin wrapper over setUserConfigKey rather than its own read-modify-write:
+// the two were byte-identical apart from the key, and two copies of
+// "preserve every key you did not come here to change" is one copy too many --
+// the failure they both guard against is a full-row replace quietly
+// un-trusting the hub, or un-setting the embed model.
 func SetUserHubURL(hubURL string) (string, error) {
-	path, err := UserConfigPath()
-	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return "", fmt.Errorf("create config directory: %w", err)
-	}
-
-	config := map[string]any{}
-	if data, err := os.ReadFile(path); err == nil {
-		if err := json.Unmarshal(data, &config); err != nil {
-			return "", fmt.Errorf("parse %s: %w", path, err)
-		}
-	} else if !os.IsNotExist(err) {
-		return "", fmt.Errorf("read %s: %w", path, err)
-	}
-
-	config["hub"] = hubURL
-	data, err := json.MarshalIndent(config, "", "  ")
-	if err != nil {
-		return "", fmt.Errorf("encode config: %w", err)
-	}
-	if err := os.WriteFile(path, append(data, '\n'), 0600); err != nil {
-		return "", fmt.Errorf("write %s: %w", path, err)
-	}
-	return path, nil
-}
-
-// readHubKey reads the "hub" key from a config file, treating a missing file as
-// no hub rather than an error.
-func readHubKey(path string) (string, error) {
-	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("read config: %w", err)
-	}
-
-	var config struct {
-		Hub string `json:"hub"`
-	}
-	if err := json.Unmarshal(data, &config); err != nil {
-		return "", fmt.Errorf("parse config %s: %w", path, err)
-	}
-	return config.Hub, nil
+	return setUserConfigKey(hubKey, hubURL)
 }
 
 // SetDefaultScope sets the default scope in .ai/config.json

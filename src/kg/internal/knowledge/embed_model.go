@@ -1,7 +1,6 @@
 package knowledge
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -218,71 +217,6 @@ func UserEmbedModel() (string, error) {
 // needed, and returns the path written.
 func SetUserEmbedModel(model string) (string, error) {
 	return setUserConfigKey(embedModelKey, model)
-}
-
-// readConfigKey reads one string key from a JSON config file, treating a
-// missing file or a missing key as "" rather than an error.
-//
-// A present-but-wrong-typed value IS an error. Silently ignoring
-// {"embedModel": 3} would land the user in the "no model configured" error
-// while they are looking at a config file that appears to set one.
-func readConfigKey(path, key string) (string, error) {
-	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("read config %s: %w", path, err)
-	}
-
-	var config map[string]json.RawMessage
-	if err := json.Unmarshal(data, &config); err != nil {
-		return "", fmt.Errorf("parse config %s: %w", path, err)
-	}
-	raw, ok := config[key]
-	if !ok {
-		return "", nil
-	}
-	var value string
-	if err := json.Unmarshal(raw, &value); err != nil {
-		return "", fmt.Errorf("parse config %s: %q must be a string: %w", path, key, err)
-	}
-	return value, nil
-}
-
-// setUserConfigKey writes one key into the user-level config, preserving every
-// other key in the file.
-//
-// Read-modify-write, not a fresh object: the file holds the trusted hub as
-// well, and SetMeta's history in this repo is a reminder of what a full-row
-// replace does to a field its caller did not know about.
-func setUserConfigKey(key, value string) (string, error) {
-	path, err := UserConfigPath()
-	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return "", fmt.Errorf("create config directory: %w", err)
-	}
-
-	config := map[string]any{}
-	if data, err := os.ReadFile(path); err == nil {
-		if err := json.Unmarshal(data, &config); err != nil {
-			return "", fmt.Errorf("parse %s: %w", path, err)
-		}
-	} else if !os.IsNotExist(err) {
-		return "", fmt.Errorf("read %s: %w", path, err)
-	}
-
-	config[key] = value
-	data, err := json.MarshalIndent(config, "", "  ")
-	if err != nil {
-		return "", fmt.Errorf("encode config: %w", err)
-	}
-	if err := os.WriteFile(path, append(data, '\n'), 0600); err != nil {
-		return "", fmt.Errorf("write %s: %w", path, err)
-	}
-	return path, nil
 }
 
 // NewEmbedderForModel builds an embedder for an explicitly chosen model name.
