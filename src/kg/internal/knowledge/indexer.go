@@ -671,9 +671,6 @@ func (idx *Indexer) batchCreateEntities(entities []entityRecord) error {
 		}
 	}
 	f.Close()
-	if carriedCount > 0 {
-		fmt.Printf("   Vectors kept:      %d (unchanged entities keep the vector they had)\n", carriedCount)
-	}
 
 	// Bulk load via COPY FROM JSON. pk is the project-namespaced primary key
 	// (first column so it leads the node table's key); the selective clear
@@ -686,6 +683,11 @@ func (idx *Indexer) batchCreateEntities(entities []entityRecord) error {
 	result, err := idx.store.Query(query)
 	if err == nil {
 		result.Close()
+		// Reported only now that the write has actually happened. The count
+		// was known while the file was being built, but printing it there
+		// claims an outcome before the statement that produces it has run --
+		// and the fallback below can preserve fewer than were offered.
+		reportCarriedVectors(carriedCount)
 		return nil
 	}
 
@@ -697,6 +699,7 @@ func (idx *Indexer) batchCreateEntities(entities []entityRecord) error {
 	// project refreshes the row instead of raising a duplicate-primary-key
 	// warning the way CREATE did.
 	fmt.Printf("Note: COPY FROM JSON unavailable (%v); falling back to row-by-row insert\n", err)
+	restored := 0
 	for _, ent := range entities {
 		r, err := idx.store.QueryParams(`
 			MERGE (e:Entity {pk: $pk})
@@ -738,10 +741,33 @@ func (idx *Indexer) batchCreateEntities(entities []entityRecord) error {
 		if vec := idx.carriedVectorFor(ent); vec != nil {
 			if err := idx.store.SetEmbedding(ent.ID, ent.ProjectID, vec); err != nil {
 				fmt.Printf("Warning: could not preserve the vector for %s (it will be rebuilt by `kg embed`): %v\n", ent.ID, err)
+				continue
 			}
+			restored++
 		}
 	}
+	// Counted from the writes that succeeded, not from what was offered: each
+	// failure above only warns and continues, so a summary taken from
+	// carriedCount would claim vectors this path did not actually preserve.
+	reportCarriedVectors(restored)
+	if restored < carriedCount {
+		fmt.Printf("   Vectors lost:      %d of %d could not be preserved — run `kg embed` to rebuild them\n",
+			carriedCount-restored, carriedCount)
+	}
 	return nil
+}
+
+// reportCarriedVectors prints the one line `kg index` says about preserved
+// vectors, and says nothing when none were.
+//
+// Called from both write paths rather than once before them, because the two
+// can preserve different numbers: COPY is all-or-nothing, while the row-by-row
+// fallback warns past an individual failure and carries on.
+func reportCarriedVectors(n int) {
+	if n <= 0 {
+		return
+	}
+	fmt.Printf("   Vectors kept:      %d (unchanged entities keep the vector they had)\n", n)
 }
 
 // resolveCalls turns collected call sites into CALLS relations.

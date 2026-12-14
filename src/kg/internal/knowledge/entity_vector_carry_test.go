@@ -3,6 +3,7 @@ package knowledge
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -212,4 +213,23 @@ func TestEntityCopyRowReportsCarryingHonestly(t *testing.T) {
 			t.Error("the carried vector did not reach the row")
 		}
 	})
+}
+
+// The "Vectors kept" line says nothing when nothing was kept.
+//
+// It is printed from each write path after that path has actually written,
+// rather than once while the payload is being built: COPY is all-or-nothing,
+// but the row-by-row fallback warns past an individual SetEmbedding failure
+// and carries on, so the two paths can preserve different numbers and a
+// summary taken before either ran can overstate both.
+func TestReportCarriedVectorsSaysNothingWhenNoneWereKept(t *testing.T) {
+	for _, n := range []int{0, -1} {
+		if out := captureStdout(t, func() { reportCarriedVectors(n) }); out != "" {
+			t.Errorf("reportCarriedVectors(%d) printed %q, want silence", n, out)
+		}
+	}
+	out := captureStdout(t, func() { reportCarriedVectors(7) })
+	if !strings.Contains(out, "7") {
+		t.Errorf("reportCarriedVectors(7) = %q, want it to name the count", out)
+	}
 }

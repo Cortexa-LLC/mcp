@@ -3,18 +3,11 @@ package knowledge
 // unembeddedCounts reports how many rows in a project still lack a vector.
 //
 // A plain function rather than a method: Store here is an alias for
-// kglib.Store, so this package cannot define methods on it. The kg command has
-// its own copy against the exported API, which is the right shape for a CLI;
-// this exists because the MCP server reports the same figures, and both are
-// two queries against the same predicate.
+// kglib.Store, so this package cannot define methods on it. It exists because
+// the MCP server reports the same figures the kg command does, and both go
+// through Store.CountUnembedded — which counts in the database instead of
+// fetching every row to measure it, because `index_project` is a tool an agent
+// calls on its own initiative and must stay cheap.
 func unembeddedCounts(store *Store, projectID string) (entities, observations int, err error) {
-	pendingEntities, err := store.GetUnembeddedEntities(projectID)
-	if err != nil {
-		return 0, 0, err
-	}
-	pendingObservations, err := store.GetUnembeddedObservations(projectID)
-	if err != nil {
-		return 0, 0, err
-	}
-	return len(pendingEntities), len(pendingObservations), nil
+	return store.CountUnembedded(projectID)
 }

@@ -173,19 +173,14 @@ func embedMissing(out io.Writer, store *knowledge.Store, projectID, aiDir, model
 	return nil
 }
 
-// unembeddedCounts reports how much work an embed run has, as counts rather
-// than the slices themselves: the slices are only ever measured here, and
-// BatchEmbed re-queries them for itself.
+// unembeddedCounts reports how much work an embed run has.
+//
+// Counted in the database rather than by measuring GetUnembedded*: those fetch
+// every row, observation content included, to have len() taken of them and be
+// thrown away. Harmless when only `kg embed` asked, actively wrong once
+// `kg index` asks on every run -- see Store.CountUnembedded.
 func unembeddedCounts(store *knowledge.Store, projectID string) (entities, observations int, err error) {
-	pendingEntities, err := store.GetUnembeddedEntities(projectID)
-	if err != nil {
-		return 0, 0, fmt.Errorf("count un-embedded entities: %w", err)
-	}
-	pendingObservations, err := store.GetUnembeddedObservations(projectID)
-	if err != nil {
-		return 0, 0, fmt.Errorf("count un-embedded observations: %w", err)
-	}
-	return len(pendingEntities), len(pendingObservations), nil
+	return store.CountUnembedded(projectID)
 }
 
 func plural(n int, one, many string) string {
