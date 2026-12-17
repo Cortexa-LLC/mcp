@@ -38,6 +38,35 @@ const maxEmbedBatch = 512
 // and the returned vectors must line up with the texts that produced them,
 // which can only be checked as each batch comes back.
 func (s *Store) BatchEmbed(ctx context.Context, projectID string, embedder Embedder) error {
+	// Unscoped: every un-embedded row in the project, which is the whole
+	// backlog and is what `kg embed` and a full index run are for.
+	return s.batchEmbed(ctx, projectID, embedder, false, nil, nil)
+}
+
+// BatchEmbedRows embeds only the named entities and observations, skipping any
+// that already have a vector. It exists because a hand-write dirties a bounded
+// set -- the row written plus the parent its prose invalidated -- and must not
+// pay for the whole project's backlog under a write-sized timeout.
+//
+// Under that timeout the unscoped call is not merely slower, it is wrong: it
+// reads every un-embedded row in the project in no particular order, so on a
+// graph with a backlog the deadline fires before the first batch returns and
+// the row the caller just wrote is the one left without a vector.
+//
+// Every guard BatchEmbed performs is performed here too, in the same order:
+// how many rows a run covers says nothing about whether the embedder's width
+// fits the column or whether its model matches the one this graph holds.
+func (s *Store) BatchEmbedRows(ctx context.Context, projectID string, embedder Embedder, entityIDs, observationIDs []string) error {
+	return s.batchEmbed(ctx, projectID, embedder, true, entityIDs, observationIDs)
+}
+
+// batchEmbed is the single implementation behind both entry points.
+//
+// scoped chooses where the work comes from and nothing else. The guards, the
+// recipe stamp and the two embed legs are shared precisely because a bulk path
+// that skips a guard the narrow path performs is the defect this file has
+// already paid for once (see EmbedTextRecipeState).
+func (s *Store) batchEmbed(ctx context.Context, projectID string, embedder Embedder, scoped bool, entityIDs, observationIDs []string) error {
 	if err := checkEmbedderDimensions(embedder); err != nil {
 		return err
 	}
@@ -90,7 +119,13 @@ func (s *Store) BatchEmbed(ctx context.Context, projectID string, embedder Embed
 		return nil
 	}
 
-	entities, err := s.GetUnembeddedEntities(projectID)
+	var entities []Entity
+	var err error
+	if scoped {
+		entities, err = s.unembeddedEntitiesByID(projectID, entityIDs)
+	} else {
+		entities, err = s.GetUnembeddedEntities(projectID)
+	}
 	if err != nil {
 		return fmt.Errorf("get un-embedded entities: %w", err)
 	}
@@ -126,7 +161,12 @@ func (s *Store) BatchEmbed(ctx context.Context, projectID string, embedder Embed
 		}
 	}
 
-	observations, err := s.GetUnembeddedObservations(projectID)
+	var observations []Observation
+	if scoped {
+		observations, err = s.unembeddedObservationsByID(projectID, observationIDs)
+	} else {
+		observations, err = s.GetUnembeddedObservations(projectID)
+	}
 	if err != nil {
 		return fmt.Errorf("get un-embedded observations: %w", err)
 	}
@@ -658,6 +698,139 @@ func (s *Store) GetUnembeddedObservations(projectID string) ([]Observation, erro
 	}
 
 	return observations, nil
+}
+
+// unembeddedEntitiesByID is GetUnembeddedEntities narrowed to a named set.
+//
+// "Has no vector" is still the condition, not merely "was named": a row that
+// acquired a vector between the caller choosing its ids and this query is
+// skipped rather than embedded a second time.
+func (s *Store) unembeddedEntitiesByID(projectID string, ids []string) ([]Entity, error) {
+	bound := idParams(ids)
+	if len(bound) == 0 {
+		// No query at all. go-kuzu cannot bind an empty slice as a LIST, so an
+		// empty set has to be answered here rather than by the database -- and
+		// naming no rows is a no-op, exactly as it is in
+		// InvalidateEntityEmbeddings, not an error.
+		return nil, nil
+	}
+
+	result, err := s.QueryParams(`
+		MATCH (e:Entity)
+		WHERE e.project_id = $project_id AND e.embedding IS NULL AND e.id IN $ids
+		RETURN `+s.entityColumns()+`
+	`, map[string]any{"project_id": projectID, "ids": bound})
+	if err != nil {
+		return nil, fmt.Errorf("query un-embedded entities by id: %w", err)
+	}
+	defer result.Close()
+
+	var entities []Entity
+	for result.HasNext() {
+		row, err := result.Next()
+		if err != nil {
+			return nil, fmt.Errorf("get next row: %w", err)
+		}
+
+		id, _ := row.GetValue(0)
+		name, _ := row.GetValue(1)
+		typ, _ := row.GetValue(2)
+		projID, _ := row.GetValue(3)
+
+		// stringOrEmpty rather than a bare assertion, as above: GetValue
+		// swallows its own error into the discarded second return, so a NULL
+		// column would panic the embed run.
+		entities = append(entities, Entity{
+			ID:        stringOrEmpty(id),
+			Name:      stringOrEmpty(name),
+			Type:      stringOrEmpty(typ),
+			ProjectID: stringOrEmpty(projID),
+		})
+	}
+
+	return entities, nil
+}
+
+// unembeddedObservationsByID is GetUnembeddedObservations narrowed to a named
+// set, on the same terms as unembeddedEntitiesByID.
+func (s *Store) unembeddedObservationsByID(projectID string, ids []string) ([]Observation, error) {
+	bound := idParams(ids)
+	if len(bound) == 0 {
+		return nil, nil
+	}
+
+	result, err := s.QueryParams(`
+		MATCH (e:Entity)-[:HAS_OBSERVATION]->(o:Observation)
+		WHERE e.project_id = $project_id AND o.embedding IS NULL AND o.id IN $ids
+		RETURN o.id, o.entity_id, o.content, o.created_at
+	`, map[string]any{"project_id": projectID, "ids": bound})
+	if err != nil {
+		return nil, fmt.Errorf("query un-embedded observations by id: %w", err)
+	}
+	defer result.Close()
+
+	var observations []Observation
+	for result.HasNext() {
+		row, err := result.Next()
+		if err != nil {
+			return nil, fmt.Errorf("get next row: %w", err)
+		}
+
+		id, _ := row.GetValue(0)
+		entityID, _ := row.GetValue(1)
+		content, _ := row.GetValue(2)
+
+		observations = append(observations, Observation{
+			ID:       stringOrEmpty(id),
+			EntityID: stringOrEmpty(entityID),
+			Content:  stringOrEmpty(content),
+		})
+	}
+
+	return observations, nil
+}
+
+// CountUnembeddedRows reports how many of the NAMED rows still lack a vector.
+//
+// The scoped counterpart to CountUnembedded, and the figure a scoped run has to
+// report: the project total describes a backlog that a BatchEmbedRows call
+// never promised to clear, so reporting it would tell the caller their note is
+// un-embedded whenever anything else in the graph is.
+//
+// This reads the rows where CountUnembedded deliberately counts in the
+// database. The scope is the difference -- a hand-write names two ids, where
+// fetching them costs nothing -- and going through the same getters keeps
+// "still un-embedded" defined once per table rather than twice.
+func (s *Store) CountUnembeddedRows(projectID string, entityIDs, observationIDs []string) (entities, observations int, err error) {
+	ents, err := s.unembeddedEntitiesByID(projectID, entityIDs)
+	if err != nil {
+		return 0, 0, fmt.Errorf("count un-embedded entities: %w", err)
+	}
+	obs, err := s.unembeddedObservationsByID(projectID, observationIDs)
+	if err != nil {
+		return 0, 0, fmt.Errorf("count un-embedded observations: %w", err)
+	}
+	return len(ents), len(obs), nil
+}
+
+// idParams prepares ids for a Cypher LIST parameter, which has to be []any
+// rather than []string, dropping empty ids and duplicates so callers may pass a
+// write's ids straight through. Mirrors InvalidateEntityEmbeddings, which binds
+// a batch of pks the same way and for the same driver reasons.
+func idParams(ids []string) []any {
+	out := make([]any, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
 }
 
 // SetEmbedding stores an embedding vector for an entity and invalidates the

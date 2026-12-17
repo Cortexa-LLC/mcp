@@ -438,4 +438,9 @@ func init() {
 		"Index without embedding, even when a local embedding model is configured")
 	indexCmd.Flags().StringVar(&indexEmbedModel, "embed-model", "",
 		"Embedding model for --embed (overrides $KNOWLEDGE_EMBED_MODEL and the configured model)")
+	// The two ask for opposite things, and the switch above reads --embed
+	// first, so passing both silently embedded and ignored the flag that said
+	// not to. Rejecting the pair says so instead of guessing which one was
+	// meant.
+	indexCmd.MarkFlagsMutuallyExclusive("embed", "no-embed")
 }

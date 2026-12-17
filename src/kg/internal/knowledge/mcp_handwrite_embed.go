@@ -23,21 +23,28 @@ type handWriteResult struct {
 
 // Budgets for the two callers below. A hand-write is two rows and finishes in
 // milliseconds against a local provider, so a short bound is enough and a
-// wedged provider costs the caller nothing. An index is the whole corpus, so
-// the bound has to be generous enough not to abort real work -- but it is still
-// bounded, because an MCP tool call that never returns is the one failure the
-// caller cannot do anything about.
+// wedged provider costs the caller nothing.
+//
+// The index budget used to be 30 minutes, which is a number no client will
+// honour: MCP hosts commonly cap a single tool call well under that, so the
+// host gives up on `index_project` long before the budget does and the caller
+// is left with a tool that never returned rather than a report of what is
+// pending. A smaller budget that reports the remainder is strictly better than
+// a larger one nobody waits for -- the remainder is `kg embed`'s job either
+// way, and pendingEmbedNote names it.
 const (
 	handWriteEmbedTimeout = 10 * time.Second
-	indexEmbedTimeout     = 30 * time.Minute
+	indexEmbedTimeout     = 2 * time.Minute
 )
 
 // embedHandWrite fills the vectors a single hand-write left missing.
 //
 // Hosted providers are allowed here: a note is two rows, so the cost of
-// embedding one is bounded and tiny whoever serves it.
-func embedHandWrite(s *Store, projectID, aiDir string) string {
-	return fillMissingVectors(s, projectID, aiDir, true, handWriteEmbedTimeout)
+// embedding one is bounded and tiny whoever serves it. That bound is what the
+// ids are for -- the caller names the rows IT wrote, so the run cannot grow
+// into the project's whole backlog under a ten-second deadline.
+func embedHandWrite(s *Store, projectID, aiDir string, entityIDs, observationIDs []string) string {
+	return fillMissingVectors(s, projectID, aiDir, true, handWriteEmbedTimeout, entityIDs, observationIDs)
 }
 
 // embedAfterIndexProject fills the vectors an index_project call left missing.
@@ -49,7 +56,27 @@ func embedHandWrite(s *Store, projectID, aiDir string) string {
 // `index_project` call an agent makes on its own initiative, and `kg embed`
 // or `kg index --embed` is where it gets made.
 func embedAfterIndexProject(s *Store, projectID, aiDir string) string {
-	return fillMissingVectors(s, projectID, aiDir, false, indexEmbedTimeout)
+	// No ids: an index rewrites the whole tree, so the project-wide sweep is
+	// the right scope here, and the only caller for which it is.
+	return fillMissingVectors(s, projectID, aiDir, false, indexEmbedTimeout, nil, nil)
+}
+
+// skippedEmbedNote reports what an index left un-embedded when the caller asked
+// for no embedding at all.
+//
+// This is the state `index_project` used to leave unconditionally, kept
+// reachable because the embed step now runs by default and an agent that must
+// not touch a provider needs a way to say so -- the MCP equivalent of
+// `kg index --no-embed`. Reported rather than silent for the same reason every
+// other path here reports: a caller told nothing cannot tell a fully searchable
+// graph from a lexical-only one.
+func skippedEmbedNote(s *Store, projectID string) string {
+	entities, observations, err := unembeddedCounts(s, projectID)
+	if err != nil || (entities == 0 && observations == 0) {
+		return ""
+	}
+	return pendingEmbedNote(entities, observations,
+		"no_embed was set, so nothing was embedded and nothing was sent anywhere")
 }
 
 // fillMissingVectors embeds whatever has no vector, and reports what happened
@@ -66,9 +93,11 @@ func embedAfterIndexProject(s *Store, projectID, aiDir string) string {
 //
 // TWO ROWS PER NOTE, NOT ONE. An entity's vector is built from its type and
 // name AND its observation prose, so writing an observation CLEARS its
-// parent's vector. BatchEmbed embeds only what is missing, so it covers exactly
-// the set a write dirtied -- the new row plus the invalidated parent -- with no
-// selection logic here to drift out of step with that rule.
+// parent's vector. A hand-write therefore names two rows -- the row it created
+// and the parent its prose invalidated -- and BatchEmbedRows covers those and
+// nothing else. The project's remaining backlog is `kg embed`'s job: an
+// unscoped run under a write-sized deadline does not clear it and does not
+// embed the caller's row either, because the deadline fires first.
 //
 // NO MODEL IS EVER GUESSED. ResolveEmbedModelForWrite errors rather than
 // defaulting, because every possible default either ships the graph's text to a
@@ -81,8 +110,15 @@ func embedAfterIndexProject(s *Store, projectID, aiDir string) string {
 // report a degraded search, so each failure path falls back to precisely the
 // state this used to leave unconditionally: written, journalled,
 // keyword-searchable, pending `kg embed`.
-func fillMissingVectors(s *Store, projectID, aiDir string, allowHosted bool, budget time.Duration) string {
-	entities, observations, err := unembeddedCounts(s, projectID)
+//
+// THE SCOPE IS THE CALLER'S. Naming no rows at all (both id slices nil) means
+// the project-wide sweep, which only an index run wants; every other caller
+// names what it wrote.
+func fillMissingVectors(s *Store, projectID, aiDir string, allowHosted bool, budget time.Duration,
+	entityIDs, observationIDs []string) string {
+	scoped := entityIDs != nil || observationIDs != nil
+
+	entities, observations, err := scopedUnembeddedCounts(s, projectID, scoped, entityIDs, observationIDs)
 	if err != nil {
 		// Counting is the cheap part; if it fails, say nothing rather than
 		// claim a state that was never read.
@@ -114,16 +150,46 @@ func fillMissingVectors(s *Store, projectID, aiDir string, allowHosted bool, bud
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 
-	// BatchEmbed refuses to mix vectors from two models, which is a refusal
-	// worth keeping rather than overriding: a row embedded in a second model's
-	// coordinate space would rank as noise beside everything else.
-	if err := s.BatchEmbed(ctx, projectID, embedder); err != nil {
-		return pendingEmbedNote(entities, observations, fmt.Sprintf(
-			"embedding with %s failed: %v", choice.Model, err))
+	// Both entry points refuse to mix vectors from two models, which is a
+	// refusal worth keeping rather than overriding: a row embedded in a second
+	// model's coordinate space would rank as noise beside everything else.
+	var embedErr error
+	if scoped {
+		embedErr = s.BatchEmbedRows(ctx, projectID, embedder, entityIDs, observationIDs)
+	} else {
+		embedErr = s.BatchEmbed(ctx, projectID, embedder)
+	}
+	if embedErr != nil {
+		// Re-read rather than report the figures from before the run. Each
+		// batch is written as it returns, so a run that failed or ran out of
+		// budget partway may have embedded rows already, and the pre-run counts
+		// would report work that is done as still pending. A recount of zero is
+		// not used: the run did fail, so claiming nothing is left would be the
+		// opposite error.
+		pendingEntities, pendingObservations := entities, observations
+		if e, o, countErr := scopedUnembeddedCounts(s, projectID, scoped, entityIDs, observationIDs); countErr == nil && (e > 0 || o > 0) {
+			pendingEntities, pendingObservations = e, o
+		}
+		return pendingEmbedNote(pendingEntities, pendingObservations, fmt.Sprintf(
+			"embedding with %s failed: %v", choice.Model, embedErr))
 	}
 
 	return fmt.Sprintf("Embedded %s with %s, so this is searchable semantically now.",
 		rowsPhrase(entities, observations), embedder.Model())
+}
+
+// scopedUnembeddedCounts reports the rows this run is answerable for.
+//
+// The project total is the wrong figure for a scoped run and wrong in the
+// direction that misleads: it would tell a caller whose note was embedded fine
+// that N entities have no embedding, whenever anything ELSE in the graph lacks
+// one -- which on a freshly indexed project is everything.
+func scopedUnembeddedCounts(s *Store, projectID string, scoped bool,
+	entityIDs, observationIDs []string) (entities, observations int, err error) {
+	if !scoped {
+		return unembeddedCounts(s, projectID)
+	}
+	return s.CountUnembeddedRows(projectID, entityIDs, observationIDs)
 }
 
 // embedDecision answers the only question in this file that has no side
