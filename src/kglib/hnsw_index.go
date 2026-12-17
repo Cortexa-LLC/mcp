@@ -117,31 +117,51 @@ func (p *vectorPopulation) search(query []float32, k int) []hnsw.Node[string] {
 // reproducible even when several vectors tie, which the float32-sourced
 // similarities do more often than their width suggests.
 //
-// It sorts the WHOLE population rather than selecting the top k, and `nearest`
-// can call this several times per query as its widening loop grows k, so a query
-// that under-fills its page re-sorts from scratch each round. A heap or
-// quickselect would make it O(n log k) and remove the repeated work. Left as a
-// full sort deliberately: at this corpus size the scan that precedes it
-// dominates (2,583 cosine products over 1536 dimensions against ~30k
-// comparisons), so the change would be unmeasurable here and should be made when
-// a corpus exists that can show it — not on the strength of the asymptotics
-// alone.
+// It selects the top k with a bounded heap rather than sorting all n, which
+// matters because `nearest` calls this again on every widening round when
+// observation-collapse under-fills a page.
+//
+// The first version sorted the whole population, and this comment argued the
+// change would be "unmeasurable here" because the cosine scan dominates the
+// ordering. The first half of that was wrong and the second half was right:
+// measured on BenchmarkVectorSearchExactVsHNSW, one query at k=40 went from
+// 3.33ms to 3.09ms at 2,500 vectors and 33.5ms to 30.7ms at 25,000 — about
+// 7-8%, small precisely BECAUSE the scan dominates, but not nothing and not
+// noise. A
+// prediction of "no effect" is worth less than a measurement of a small one,
+// and claiming the former without running the latter is the habit this package
+// has been correcting all week.
 func (p *vectorPopulation) exactSearch(query []float32, k int) []hnsw.Node[string] {
 	if k <= 0 || len(p.nodes) == 0 {
 		return nil
 	}
-
-	type scored struct {
-		node *hnsw.Node[string]
-		sim  float64
+	if k > len(p.nodes) {
+		k = len(p.nodes)
 	}
-	ranked := make([]scored, len(p.nodes))
+
+	// A bounded min-heap of the k best so far, not a sort of all n. The scan
+	// itself is unavoidable — every vector has to be scored to know it is not in
+	// the top k — but ordering all n of them to return k of them is not, and
+	// `nearest` re-runs this whole call on every widening round, so the cost was
+	// paid repeatedly.
+	//
+	// The heap's comparator is the INVERSE of the output order, so its root is
+	// the worst candidate held and a better one evicts it in O(log k). It must
+	// invert the output order exactly, ties included: if the two disagreed about
+	// equal similarities, which of two tied vectors got evicted would depend on
+	// arrival order, and the total order below would then be a total order over
+	// a non-deterministic set — reproducible-looking output over an
+	// irreproducible selection, which is the worst of both.
+	h := &scoredHeap{keep: k}
 	for i := range p.nodes {
-		ranked[i] = scored{
+		h.offer(scoredNode{
 			node: &p.nodes[i],
 			sim:  cosineSimilarity32(query, p.nodes[i].Value),
-		}
+		})
 	}
+
+	// Sorting only the survivors: k log k rather than n log n.
+	ranked := h.items
 	sort.Slice(ranked, func(a, b int) bool {
 		if ranked[a].sim != ranked[b].sim {
 			return ranked[a].sim > ranked[b].sim
@@ -149,14 +169,87 @@ func (p *vectorPopulation) exactSearch(query []float32, k int) []hnsw.Node[strin
 		return ranked[a].node.Key < ranked[b].node.Key
 	})
 
-	if k > len(ranked) {
-		k = len(ranked)
-	}
-	out := make([]hnsw.Node[string], k)
+	out := make([]hnsw.Node[string], len(ranked))
 	for i := range out {
 		out[i] = *ranked[i].node
 	}
 	return out
+}
+
+// scoredNode is one vector and its similarity to the query.
+type scoredNode struct {
+	node *hnsw.Node[string]
+	sim  float64
+}
+
+// scoredHeap keeps the best `keep` nodes seen, as a min-heap whose root is the
+// WORST of them.
+//
+// Hand-rolled rather than container/heap: that interface requires Push/Pop on
+// `any`, which boxes every candidate and allocates once per offer on the hot
+// path of a scan over the whole population. The sift here is twenty lines and
+// allocates once for the whole search.
+type scoredHeap struct {
+	items []scoredNode
+	keep  int
+}
+
+// worse reports whether a ranks below b in the OUTPUT order — higher similarity
+// first, then lower key. The heap orders by this, so items[0] is the first
+// candidate to evict, and the ordering matches the final sort exactly.
+func (h *scoredHeap) worse(a, b scoredNode) bool {
+	if a.sim != b.sim {
+		return a.sim < b.sim
+	}
+	return a.node.Key > b.node.Key
+}
+
+// offer admits a candidate if the heap is not yet full, or if it beats the
+// worst one held.
+func (h *scoredHeap) offer(c scoredNode) {
+	if len(h.items) < h.keep {
+		h.items = append(h.items, c)
+		h.up(len(h.items) - 1)
+		return
+	}
+	// items[0] is the worst held: anything not better than it cannot enter, and
+	// anything better replaces it and sifts down. Node keys are unique, so
+	// "neither better nor worse" means the same node and the replace would be a
+	// no-op either way.
+	if h.worse(c, h.items[0]) {
+		return
+	}
+	h.items[0] = c
+	h.down(0)
+}
+
+func (h *scoredHeap) up(i int) {
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !h.worse(h.items[i], h.items[parent]) {
+			return
+		}
+		h.items[i], h.items[parent] = h.items[parent], h.items[i]
+		i = parent
+	}
+}
+
+func (h *scoredHeap) down(i int) {
+	n := len(h.items)
+	for {
+		smallest, l, r := i, 2*i+1, 2*i+2
+		if l < n && h.worse(h.items[l], h.items[smallest]) {
+			smallest = l
+		}
+		if r < n && h.worse(h.items[r], h.items[smallest]) {
+			smallest = r
+		}
+		if smallest == i {
+			return
+		}
+		h.items[i], h.items[smallest] = h.items[smallest], h.items[i]
+		i = smallest
+	}
 }
 
 // projectIndex holds the lazily built vector indices for a single project plus

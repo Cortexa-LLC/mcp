@@ -11,6 +11,123 @@ below an install actually has.
 
 ### Fixed
 
+- **Removed the cross-encoder reranker.** `kg rerank`, the `KG_RERANK_*` and
+  `ONNXRUNTIME_LIB` environment variables, `SearchConfig.Reranker`/`RerankPool`,
+  the ONNX runtime binding, its WordPiece tokenizer and the model-discovery path
+  are gone: 1,243 lines of non-test code, ~1,745 lines of tests, and a native
+  dependency.
+  - **It was measured three times against three baselines and shrank each time**
+    -- +0.137 nDCG@10 through the approximate vector index, +0.053 once vectors
+    were searched exactly, +0.047 once equal-weight fusion was replaced by
+    routing. The model never changed. Each baseline it had been compared against
+    turned out to be broken, and "the thing we measured it against" was the
+    defect every single time.
+  - **The number that settled it was recall.** Gated to the queries it actually
+    helped, the reranker moved recall@20 by **0.000** -- 0.566 with it, 0.566
+    without. It could not widen a pool, so everything it promoted was already on
+    the page: it reordered queries that had already succeeded. It also never
+    improved the top hit (0.267 against the fused order's 0.278 at k=1), so a
+    caller reading the first result got nothing for 2.17s.
+  - It was already opt-in at deployment -- it needed a model installed and ONNX
+    Runtime present -- so nobody was paying for it by accident. It was removed
+    because carrying a subsystem of that size for +0.047 on a page it could not
+    widen is a bad trade, not because it was costing users latency they had not
+    asked for.
+  - **The judged set shrank from 54 queries to 39** (102 graded judgements to
+    73). Fifteen asked about the deleted code -- `EncodePair`, `LoadWordPiece`,
+    `FindONNXLibrary`, "one batched forward pass over the candidate pool" -- and
+    every one of their judgements named an entity in a deleted file. Against a
+    graph indexed after this change they would score 0 for every variant and drag
+    every mean down by the same amount, measuring the deletion rather than the
+    ranking. They were deleted rather than annotated: a judged set naming code
+    that no longer exists is not a smaller set, it is a wrong one. **Every figure
+    published before this change was measured over the 54-query set and is not
+    comparable with a figure from the 39-query set**; the surviving historical
+    figures in the docs are labelled as such.
+  - `truncateRunes` moved to its own file rather than dying with the reranker:
+    `entityEmbedText` bounds an embedder's input with it, for the same reason the
+    reranker bounded a model's context window.
+  - What survives deliberately: `kg search-eval`, the judgement set, and
+    `kglib.NDCGAtK`/`RecallAtK`. The evaluation harness is what made this
+    decision possible and is worth more than the thing it retired.
+
+- **Search can route each query to the leg that answers it, instead of fusing all
+  four legs equally.** `SearchConfig.ShapeRouting`, measured by `kg search-eval`
+  as the `routed` variant. **Opt-in, not the default** -- see the last bullet for
+  why, which is the most useful thing in this entry. Measured at the shipped page
+  size of 20 against the judged set, corpus pinned and vectors exact: nDCG@20
+  **0.347 against 0.235**, recall@20 **0.558 against 0.372**, 20 wins to 1, sign
+  test **p=0.000**. At a page of 10 it is 0.358 against 0.255, 15-0, p=0.000. It
+  is the only variant in the report significant at either depth.
+  - **Equal-weight fusion RETRIEVES LESS than either of its own legs.** Recall@20
+    is 0.372 fused against 0.423 keyword-only and 0.449 vector-only, so fusing
+    two retrievers returns fewer relevant entities than either alone; on nDCG it
+    is below the better leg (0.235 against 0.261). Dilution cannot produce the
+    recall result, because recall only asks that an item appear somewhere on the
+    page. RRF treats cross-leg agreement as
+    evidence, which needs legs that hunt the same thing and differ at the
+    margin; these legs are complementary (lexical wins identifiers 0.811 to
+    0.589, vector wins every other shape), so there is no agreement to find and
+    RRF interleaves. Two rankings interleaved into twenty slots get about ten
+    each, so whatever each leg held at its own ranks 11-20 is dropped from both.
+  - **`kglib.ClassifyQuery` is the whole classifier**: one whitespace-separated
+    token that is not a plain lowercase word. Written from the definition of an
+    identifier and checked against the judgement file's hand-written `shape`
+    labels afterwards, not tuned to them -- the labels and this package share an
+    author, so a rule fitted to agree with them and then scored on the same
+    queries would be grading its own annotation. It agreed on all 54 labels the set
+    then had, and on all 39 it has now. An
+    all-lowercase single-token identifier is genuinely ambiguous and is routed to
+    the vector legs, which is where the eight such judged queries do better
+    anyway.
+  - **The losing leg is weighted down, never off.** A leg at zero contributes no
+    REACH, so a query whose answer only that leg can see becomes unanswerable
+    rather than mis-ranked. On a natural-language query the lexical legs collapse
+    to a single rank beneath the entire vector ranking: reachable, contributing
+    nothing to the order above them. Their internal orders are worth 0.033 and
+    0.022 nDCG on those queries, so preserving them would encode noise as
+    precedence.
+  - **Two hypotheses were falsified along the way, and both are recorded where
+    they were wrong.** First: "fusion dilutes the vector leg, so raise its
+    weight" -- raising it makes nDCG fall monotonically. Second: "a natural query
+    only needs the vector legs weighted up" -- at 8:1 it still scored
+    0.072/0.027/0.043 on generic, phrase and prose against the vector ranking's
+    own 0.302/0.206/0.224 (both on the 54-query set, which is what existed at the
+    time), because the damage was one level down: the two vector POPULATIONS were
+    being rank-fused against each other. Score-merging them scores 0.322 where
+    rank-fusing them scores 0.169.
+  - **That adopts a comparison `projectIndex` documents as unsound**, on purpose.
+    A short entity name really does outscore the passage that answers a short
+    query, and that argument stands. What the measurement shows is that the two
+    defects are not the same size, and on this corpus the interleaving cost is
+    the larger one. Both orderings stay reachable (`vectorOrders` and
+    `vectorMergedOrder`) so the trade can be re-tested where it tips the other
+    way.
+  - **Known gap, stated rather than tuned away.** On generic single-word terms
+    routing scores 0.178 against the vector ranking's 0.378, and the cause is not
+    yet identified -- the deep-candidate-pool explanation was tested and
+    disproved. Closing it is worth doing; guessing at it on eight queries is not.
+  - **Why it is not the default.** Setting it in `DefaultSearchConfig` fails
+    eight `kglib` tests, and they are right to fail. Four pin cross-encoder
+    mechanics using natural-language queries that routing stops reranking, and
+    would need only `ShapeRouting: false`. The other four are the obstacle:
+    three pin that the two vector populations are ranked separately, named
+    separately and rewarded for agreeing, and one pins that explicit leg weights
+    reach distinct legs -- routing discards the first three and overrides the
+    fourth. Flipping the default therefore replaces a documented design that has
+    its own measurement behind it, on the strength of a few dozen queries judged
+    by one author on one corpus. Enough to ship and recommend; not enough to
+    reverse those tests unilaterally.
+  - `kg search-eval` and `kg search-compare` gain `--exact-vectors`-style
+    reproducibility knobs for this work too: `--limit` (page size, separate from
+    `--k`) and `--keyword-weight` / `--vector-weight`. `--limit` exists because
+    `--k` had been driving `SearchConfig.Limit`, so four "cutoffs" were four
+    different rankings; the tell was `hybrid` scoring 0.272 at k=10 and 0.258 at
+    k=20, which one ranking cannot do when the ideal is fixed. **Its first
+    implementation was itself a no-op** -- parsed, printed in the header, and
+    never passed to the variants, each of which overwrites `cfg.Limit` from its
+    own parameter.
+
 - **Vector search can now be exact, because the approximate index was making the
   evaluation unreproducible — and a published explanation of that was wrong.**
   `kg search-eval` reported that run-to-run instability came from corpus drift:

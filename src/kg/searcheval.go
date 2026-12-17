@@ -20,10 +20,16 @@ import (
 //
 // search-compare answers "how much did this ranking MOVE", which is the right
 // question while changing a ranking and the wrong one for deciding whether a
-// stage earns its cost. A cross-encoder costs a batched forward pass over the
-// whole candidate pool (see BenchmarkRerankPool: ~20ms per candidate, 2.17s for
-// the default pool of 100), and nothing in this repository said whether that
-// buys a better ranking. This does, by scoring each variant against labels.
+// stage earns its cost. This answers the second, by scoring each variant against
+// labels.
+//
+// It was built to settle whether a cross-encoder earned its 2.17s per search,
+// and it settled that: the model was removed, because gated to the queries it
+// helped it moved recall@20 by 0.000 — it reordered pages it could not widen.
+// This comment used to cite BenchmarkRerankPool for the cost figure; that
+// benchmark went with the model. The harness outlasting the question it was
+// built for is the point rather than an accident: every ranking change since
+// has been argued with it.
 //
 // It shares search-compare's variants deliberately: the legs under test have to
 // be the SAME functions the shipped search calls, or the report describes a
@@ -39,6 +45,9 @@ var (
 	evalDB          string
 	evalSnapshot    string
 	evalExact       bool
+	evalLimit       int
+	evalKeywordWt   float64
+	evalVectorWt    float64
 )
 
 // judgmentFile is the on-disk shape of a judgement set.
@@ -152,6 +161,25 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 			k = 10
 		}
 
+		// The page size the search is asked for, which is NOT the metric
+		// cutoff. They were one number until a run at four cutoffs showed why
+		// they must not be: `hybrid` scored 0.272 at k=10 and 0.258 at k=20,
+		// which a cutoff alone cannot do — a deeper cutoff over one ranking can
+		// only add non-negative terms to the DCG while the ideal stays fixed.
+		// What moved was the RANKING. SearchConfig.Limit feeds each leg's fetch
+		// depth, the rerank pool, and the substring tier's uniformRank (which is
+		// literally limit+1), so raising the cutoff silently reconfigured the
+		// thing being measured, and four "depths" were four different rankings.
+		//
+		// Holding this fixed while k varies is what separates "where does a
+		// relevant entity sit in one ranking" from "how good is a search
+		// configured to return n results". Both are worth measuring; conflating
+		// them means neither was.
+		limit, err := resolveEvalLimit(evalLimit, k)
+		if err != nil {
+			return err
+		}
+
 		store, projectID, dbPath, pinnedCorpus, err := openEvalStore()
 		if err != nil {
 			return err
@@ -230,6 +258,11 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 			fmt.Fprintf(out, "# corpus:     unreadable: %v\n", err)
 		}
 		fmt.Fprintf(out, "# k:          %d\n", k)
+		if limit == k {
+			fmt.Fprintf(out, "# limit:      %d (page size, following k)\n", limit)
+		} else {
+			fmt.Fprintf(out, "# limit:      %d (page size, pinned independently of k)\n", limit)
+		}
 		if pinned {
 			fmt.Fprintf(out, "# recency:    pinned by the judgement set, %s\n", now.UTC().Format(time.RFC3339))
 		} else {
@@ -244,7 +277,8 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 				true:  "exhaustive scan (exact, deterministic)",
 				false: "approximate index (NOT deterministic; see the warning below)",
 			}[store.ExactVectorSearch()])
-		fmt.Fprintf(out, "# reranker:   available=%v\n", rerankerAvailable())
+		fmt.Fprintf(out, "# weights:    keyword=%s vector=%s\n",
+			weightLabel(evalKeywordWt), weightLabel(evalVectorWt))
 		fmt.Fprintf(out, "# full-text index present: %v\n", hasFTS)
 		if !pinnedCorpus {
 			fmt.Fprintf(out, "#\n# WARNING: this ran against the LIVE graph, which other processes write\n")
@@ -269,7 +303,13 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 		cfg := kglib.DefaultSearchConfig()
 		cfg.Filter.PublicOnly = searchPublicOnly
 		cfg.Now = now
-		cfg.Limit = k
+		cfg.Limit = limit
+		// Zero is neutral (1.0) in rrfLeg, so an unset flag leaves fusion
+		// exactly as it ships. These exist so a weight ratio can be chosen from
+		// a measured curve rather than asserted, which is what rrfLeg.weight's
+		// own comment asks for.
+		cfg.KeywordWeight = evalKeywordWt
+		cfg.VectorWeight = evalVectorWt
 
 		type agg struct {
 			ndcg    float64
@@ -295,12 +335,13 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 					t.failed++
 					continue
 				}
-				if v.needsReranker && !rerankerAvailable() {
-					t.failed++
-					continue
-				}
 
-				results, err := v.run(store, projectID, jq.Query, k, cfg)
+				// limit, not k: every variant does cfg.Limit = n, so passing the
+				// cutoff here would overwrite the page size and make --limit a
+				// no-op. It was exactly that for one run, which reported a
+				// "fixed 100-result page" whose every figure matched the
+				// varying-page run byte for byte -- the tell that caught it.
+				results, err := v.run(store, projectID, jq.Query, limit, cfg)
 				if err != nil {
 					t.failed++
 					if !evalSummaryOnly {
@@ -470,6 +511,54 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 		fmt.Fprintf(out, "  size effect, not a model effect.\n")
 		return nil
 	},
+}
+
+// weightLabel renders an RRF weight for the report header, naming the zero case
+// rather than printing "0" — a reader seeing weight=0 would reasonably conclude
+// the leg was switched off, when zero means neutral (see rrfLeg.weight).
+func weightLabel(w float64) string {
+	if w == 0 {
+		return "1.0 (neutral)"
+	}
+	return fmt.Sprintf("%.2f", w)
+}
+
+// resolveEvalLimit returns the page size the search is asked for, which is NOT
+// the metric cutoff.
+//
+// They were one number until a run at four cutoffs showed why they must not be:
+// `hybrid` scored 0.272 at k=10 and 0.258 at k=20, which a cutoff alone cannot
+// do — a deeper cutoff over ONE ranking can only add non-negative terms to the
+// DCG while the ideal stays fixed (NDCGAtK sums its ideal over min(k, relevant),
+// and no query here has more than four relevant). What moved was the ranking.
+// SearchConfig.Limit feeds each leg's fetch depth, the rerank pool, and the
+// substring tier's uniformRank — which is literally limit+1 — so raising the
+// cutoff silently reconfigured the thing being measured, and four "depths" were
+// four different rankings.
+//
+// Holding the page fixed while k varies is what separates "where does a relevant
+// entity sit in one ranking" from "how good is a search configured to return n
+// results". Both are worth measuring; conflating them means neither was.
+//
+// Zero means follow k, which is the behaviour every run before this flag had.
+func resolveEvalLimit(limit, k int) (int, error) {
+	if limit <= 0 {
+		return k, nil
+	}
+	if limit < k {
+		// Every rank from limit+1 to k is then guaranteed empty, so both
+		// metrics silently collapse to their own value at `limit` while the
+		// column header goes on claiming k. That is not a measurement with a
+		// caveat, it is a mislabelled one — and it is the exact failure mode
+		// that made the cutoff worth separating from the page in the first
+		// place, so it is refused rather than warned about.
+		return 0, fmt.Errorf(
+			"--limit %d is below --k %d: the page would end before the cutoff, so "+
+				"nDCG@%d and recall@%d would score %d blank ranks and report the "+
+				"value at %d under the wrong name",
+			limit, k, k, k, k-limit, limit)
+	}
+	return limit, nil
 }
 
 // openEvalStore opens the database to measure, and reports whether it is pinned.
@@ -704,6 +793,12 @@ func init() {
 	searchEvalCmd.Flags().BoolVar(&evalExact, "exact-vectors", true, "Search vectors exhaustively instead of through the approximate index (off reports the index's variance as the ranking's)")
 	searchEvalCmd.Flags().StringVar(&evalNow, "now", "", "RFC3339 instant recency is measured from (default: the file's own \"now\", else the newest entity)")
 	searchEvalCmd.Flags().IntVar(&evalK, "k", 0, "Cutoff for nDCG and recall (default: the file's own k, else 10)")
+	searchEvalCmd.Flags().IntVar(&evalLimit, "limit", 0,
+		"Results each variant is asked for, held fixed while --k varies (default: follow --k)")
+	searchEvalCmd.Flags().Float64Var(&evalKeywordWt, "keyword-weight", 0,
+		"RRF weight for the BM25 and substring legs (0 = neutral, which is 1.0)")
+	searchEvalCmd.Flags().Float64Var(&evalVectorWt, "vector-weight", 0,
+		"RRF weight for the entity-name and observation-prose vector legs (0 = neutral)")
 	searchEvalCmd.Flags().StringVar(&evalBaseline, "baseline", "hybrid", "Variant the nDCG delta is measured against")
 	searchEvalCmd.Flags().StringVar(&evalOut, "out", "", "Write the report here instead of stdout")
 	searchEvalCmd.Flags().BoolVar(&evalSummaryOnly, "summary-only", false, "Skip the per-query detail")

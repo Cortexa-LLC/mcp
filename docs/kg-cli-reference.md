@@ -1093,84 +1093,48 @@ kg version
 
 ---
 
-### `kg rerank`
+### Reranking: removed
 
-Report whether search results are reranked, and by what.
+`kg rerank`, the `KG_RERANK_*` environment variables, the ONNX cross-encoder and
+its WordPiece tokenizer were **removed**. This section records why, because the
+reasoning is the useful part and the code is in git history.
 
-```bash
-kg rerank
-```
+Reranking was measured three times against three different baselines, and got
+smaller each time — not because the model changed, but because each baseline it
+had been compared against turned out to be broken:
 
-Reranking is **zero-configuration**. Drop a cross-encoder into `.ai/rerank/`
-(this project) or `~/.kg/rerank/` (every project) and `kg search` uses it; a
-directory holding an `.onnx` file and a `vocab.txt` is all it looks for.
-Case folding and sequence length are read from the model's own
-`tokenizer_config.json`, or inferred from the vocabulary when it ships without
-one, so neither has to be set.
+| baseline it was measured against | apparent gain |
+|---|---:|
+| fusion through the approximate vector index | +0.137 nDCG@10, p=0.002 |
+| fusion with vectors searched exactly | +0.053 nDCG@10, p=0.035 |
+| **routing, which fixes the fusion defect too** | **+0.047 nDCG@20** |
 
-```bash
-brew install onnxruntime          # once
-mkdir -p ~/.kg/rerank && cd ~/.kg/rerank
-curl -LO https://huggingface.co/Xenova/ms-marco-MiniLM-L-6-v2/resolve/main/onnx/model.onnx
-curl -LO https://huggingface.co/Xenova/ms-marco-MiniLM-L-6-v2/resolve/main/vocab.txt
-curl -LO https://huggingface.co/Xenova/ms-marco-MiniLM-L-6-v2/resolve/main/tokenizer_config.json
-kg rerank                         # Status: ready
-```
+At no point was the model failing. On identifier queries it was genuinely the
+best option available — 0.957 nDCG@20 against the lexical legs' 0.811. The
+problem was everything else:
 
-A cross-encoder reads the query and each candidate **together**, which is what
-BM25 and vector similarity cannot do: both score each side independently. It
-runs over a candidate pool several times the result limit and reorders it, so a
-result can be promoted from below the page into it.
+- **It found nothing.** With routing on, recall@20 was **0.566 with the reranker
+  and 0.566 without it** — identical to three decimals. Every relevant entity it
+  promoted was already on the page. It reordered queries that had already
+  succeeded. (All figures in this section are over the 54-query set as it stood
+  before the removal; 15 of those queries asked about the deleted code and went
+  with it.)
+- **It never improved the top hit.** Scored at k=1 it read 0.267 against the
+  fused order's 0.278, so a caller that takes the first result got nothing.
+- **Its remaining gain was confined to the shape that already worked.** On
+  prose, phrase and generic queries the plain vector ranking beat it outright,
+  at roughly 3ms against its 2.17s.
+- **It cost 2.17s per search** at the shipped pool, which with the HNSW build
+  removed made it the dominant term in search latency.
 
-What it costs: the whole candidate pool runs as **one batched forward pass**
-over an `n × maxLen` tensor, not one pass per candidate. The cost is still
-linear in the pool, though, because the batch amortises the *call* and not the
-compute — per-candidate time is flat from a pool of 1 to the cap of 100.
+So: 1,243 lines of non-test code, ~1,745 lines of tests, a native ONNX Runtime
+dependency and a model-discovery path, in exchange for +0.047 nDCG on a page it
+could not widen. The measurement that justified keeping it never survived
+contact with a correct baseline.
 
-Measured with `ms-marco-MiniLM-L-6-v2` at its 512-token window, CPU ONNX
-Runtime, Apple M5 Max. Reproduce with `go test ./ -run '^$' -bench Rerank` in
-`src/kglib` (the benchmarks skip when no model is installed):
-
-| Pool | Added per search | Per candidate |
-|-----:|-----------------:|--------------:|
-|    5 |          0.10 s  |     20.1 ms   |
-|   10 |          0.20 s  |     19.8 ms   |
-|   25 |          0.50 s  |     20.1 ms   |
-|   50 |          1.04 s  |     20.8 ms   |
-|  100 |          2.17 s  |     21.7 ms   |
-
-**The default search pays the bottom row.** The pool is five times the result
-limit capped at 100, and the default limit is 20, so an ordinary `kg search`
-reranks the full 100 candidates. Lower `KG_RERANK_POOL` to trade recall for
-latency.
-
-Nearly all of that is padding rather than text. Every pair is padded to the
-model's full context window, so a twenty-token entity name costs exactly what a
-512-token document costs, and the time tracks `maxLen` almost proportionally:
-
-| `maxLen` | Pool of 50 | Per candidate |
-|---------:|-----------:|--------------:|
-|       64 |    0.11 s  |      2.2 ms   |
-|      128 |    0.21 s  |      4.3 ms   |
-|      256 |    0.45 s  |      9.0 ms   |
-|      512 |    1.03 s  |     20.6 ms   |
-
-Two things that are *not* the cost, measured so they can be ruled out:
-tokenization is 15.6 µs per pair, under 0.1% of a forward pass; and loading the
-model is 47 ms, paid once per process, less than a pool of 5 costs to score.
-
-Nothing is reported when no model is installed — that is the normal case. But a
-model that is present and *unusable* is reported on every search, because a
-search that is not reranked while you believe it is, is the failure worth being
-noisy about.
-
-**Only BERT-family models work.** The tokenizer is WordPiece, and a
-SentencePiece vocabulary (`bge-reranker-v2-m3`, any XLM-RoBERTa model) is
-refused by name rather than mis-tokenized — a tokenizer mismatch does not fail,
-it shifts every token id and the model returns confident scores for text it
-never saw.
-
----
+What survives, deliberately: `kg search-eval`, the judgement set, and
+`kglib.NDCGAtK`/`RecallAtK`. The evaluation harness is what made this decision
+possible and is useful for every future ranking change.
 
 ### `kg search-eval`
 
@@ -1202,40 +1166,40 @@ ids, so an equal add-and-delete cannot pass for the same corpus. **Two runs whos
 headers match are comparable; two whose headers differ are not**, and the header
 is the first thing to check before reading a delta as a ranking change.
 
-**Does reranking earn its 2.17s?** Yes, but by less than this section once
-claimed. Every number below is **reproducible**: two runs against a pinned
-snapshot with `--exact-vectors` returned identical figures in every cell,
-including the per-shape table.
+**What the rankings score.** Every number below is **reproducible**: repeated runs
+against a pinned snapshot with `--exact-vectors` return identical figures in every
+cell, including the per-shape table.
 
 ```bash
 kg search-eval --db <snapshot>/knowledge.db \
-  --judgments docs/eval/kg-judgments.json --summary-only
+  --judgments docs/eval/kg-judgments.json --limit 20 --k 20 --summary-only
 ```
 
-54 queries, 102 graded judgements, k=10, recency pinned by the file, corpus digest
-`5a3894d6`:
+39 queries, 73 graded judgements, recency pinned by the file, corpus digest
+`5a3894d6`, at the shipped page size of 20:
 
-| variant | nDCG@10 | recall@10 | vs `hybrid` | win–loss–tie | sign p |
+| variant | nDCG@20 | recall@20 | vs `hybrid` | win–loss–tie | sign p |
 |---|---:|---:|---:|---:|---:|
-| `contains` | 0.204 | 0.336 | −0.067 | 5–15–34 | 0.041 |
-| `bm25` | 0.268 | 0.358 | −0.003 | 11–7–36 | 0.481 |
-| `fused` | 0.268 | 0.358 | −0.003 | 11–7–36 | 0.481 |
-| `hybrid` | 0.272 | 0.340 | — | — | — |
-| `rerank` | 0.325 | 0.361 | **+0.053** | **12–3–39** | **0.035** |
-| `vector` | 0.318 | **0.432** | +0.046 | 21–12–21 | 0.163 |
-| `legacy` | 0.289 | 0.370 | +0.017 | 10–7–37 | 0.629 |
+| `contains` | 0.187 | 0.363 | −0.048 | 5–13–21 | 0.096 |
+| `bm25` | 0.261 | 0.423 | +0.026 | 13–6–20 | 0.167 |
+| `fused` | 0.261 | 0.423 | +0.026 | 13–6–20 | 0.167 |
+| `hybrid` | 0.235 | 0.372 | — | — | — |
+| `vector` | 0.322 | 0.476 | +0.087 | 18–8–13 | 0.076 |
+| `legacy` | 0.342 | 0.427 | +0.108 | 13–3–23 | 0.021 |
+| `routed` | **0.347** | **0.558** | **+0.112** | **20–1–18** | **0.000** |
 
-**These replace an earlier table that was measured through the approximate vector
-index, and the differences are not small.** That table put `rerank` at +0.137 over
-`hybrid` and `vector` at −0.031 — the worst variant. With the index taken out of
-the instrument, reranking's advantage is **+0.053, under half what was published**,
-and the vector leg is the second-best variant and the best by recall at any cutoff.
-The inflation has a single cause: the baseline was being measured through a broken
-index. `hybrid` scores 0.272 here against 0.187 there, so most of what looked like
-the reranker adding value was the baseline being held down.
+**The set was 54 queries until the cross-encoder was removed.** Fifteen of them
+named entities only in the deleted files, so they were dropped rather than left to
+score 0 for every variant — see the judgement file's own `about`. Figures
+published before that, including every historical figure quoted further down this
+section, were measured over the 54-query set and are **not** comparable with the
+table above.
 
-What survives: reranking still wins, 12–3 on the queries that separate it,
-p=0.035. What does not: the magnitude, and any reading of the vector leg as weak.
+**A `rerank` row used to sit in this table and is gone**, along with the
+cross-encoder itself — see [Reranking: removed](#reranking-removed). Its figure
+was published three times at three different magnitudes (+0.137, +0.053, +0.047),
+shrinking each time a baseline it had been measured against turned out to be
+broken.
 
 Both halves of that table come from the same loop, so the `vs hybrid` column and
 the paired mean are the same quantity — `mean(A) − mean(B)` equals `mean(A − B)`
@@ -1244,36 +1208,39 @@ earlier version of this section came to publish two different deltas for the sam
 comparison.
 
 Read `win–loss–tie` as the sample size. Ties are queries both rankings scored
-identically, and on 54 queries they are most of them, so `rerank`'s 12–3 rests on
-15 informative queries rather than 54.
+identically, and on 39 queries they are most of them, so `routed`'s 20–1 rests on
+21 informative queries rather than 39.
 
 #### What is stable, and what is not
 
 Every figure in this section is now reproducible run to run, which it was not
 before: `--exact-vectors` removed the approximate index from the instrument. Two
 consecutive runs against the pinned snapshot agreed in every cell. What follows is
-therefore about *statistical* confidence on 54 queries, not about whether the tool
+therefore about *statistical* confidence on 39 queries, not about whether the tool
 returns the same answer twice.
 
-**`rerank` beats `hybrid`**, 12–3 on the 15 queries that separate them, p=0.035.
-That is the claim this repository is willing to make — at +0.053, not the +0.137
-published earlier.
+**`routed` beats `hybrid`**, 20–1 on the 21 queries that separate them, p=0.000,
+and at a page of 10 it is 15–0, also p=0.000 — the only comparison here that
+clears 0.05 at both depths. That is the
+claim this repository is willing to make.
 
 **`bm25` versus `hybrid` is settled, and the answer is "no difference".** This
 comparison previously read p=0.007, p=0.078 and p=0.011 across three runs of the
 same judgement set against the same ranking, and the section said the graph could
-not settle it. Measured exactly it is −0.003, 11–7, **p=0.481** — the two rankings
-are indistinguishable on this set. The earlier spread was the index, and the
-published p=0.007 in particular was wrong twice over: wrong anchor, and wrong
+not settle it. Measured exactly it is +0.026, 13–6, **p=0.167** at a page of 20
+and −0.008, 9–7, **p=0.804** at a page of 10 — the two rankings cannot be
+distinguished on this set at either depth. The earlier spread was the index, and
+the published p=0.007 in particular was wrong twice over: wrong anchor, and wrong
 instrument.
 
-**The vector leg is the best single leg, not the worst.** 0.318 nDCG@10 against
-`hybrid`'s 0.272, and recall@10 of 0.432 against everything else's 0.34–0.37 —
+**The vector leg is the best single leg, not the worst.** 0.322 nDCG@20 against
+`hybrid`'s 0.235, and recall@20 of 0.476 against the lexical legs' 0.36–0.42 —
 it finds relevant entities the other legs never return. The earlier reading
 (−0.031, worst variant) was an artifact of searching a graph that finds a quarter
-of its own neighbours. Its advantage is not significant by sign test (21–12,
-p=0.163), so the leg being *best* is a stronger claim than this set supports; the
-leg not being *weak* is now firmly established.
+of its own neighbours. Its advantage over `hybrid` is not significant by sign test
+(18–8, p=0.076), so the leg being *best on its own* is a stronger claim than this
+set supports; the leg not being *weak* is now firmly established, and `routed` is
+what turns it into a significant result.
 
 **Fusion is leaving that on the table.** `hybrid` fuses the vector leg with the
 lexical legs and lands *below* the vector leg alone on both metrics. On this
@@ -1289,7 +1256,7 @@ spread.
 The test: `--snapshot` copies the database, `CorpusFingerprint` proves the copy is
 the same corpus byte for byte, the embedder was verified deterministic (three runs,
 identical sha256 over the query vectors), and the reranker was off. Six runs of the
-54-query set against that one snapshot:
+54-query set (the set as it then stood) against that one snapshot:
 
 | variant | run 1 | run 2 | run 3 | run 4 | run 5 | run 6 | range |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1314,27 +1281,182 @@ reproducible. They do not, and it now says so.
 |---|---:|---:|---|
 | `hybrid` nDCG@10 | 0.183–0.223 | **0.272** | the baseline was held *below* its own range |
 | `vector` nDCG@10 | 0.138–0.190 | **0.318** | worst variant becomes second best |
-| `rerank` vs `hybrid` | +0.137 | **+0.053** | still wins, at under half the published size |
-| `bm25` vs `hybrid` | p = 0.007 / 0.078 / 0.011 | **p = 0.481** | unsettled becomes settled: no difference |
-| rerank pool 10 vs 100 | +0.037 | *not re-measured* | was inside the noise; now answerable |
+| `bm25` vs `hybrid` | p = 0.007 / 0.078 / 0.011 | **p = 0.481** | three contradictory readings become one |
+| cross-encoder vs `hybrid` | +0.137 | **+0.053** | halved — and halved again by routing, then removed |
 
 The pattern is one error, not five. Every arm that reads vectors was measured
 through an index that finds about a quarter of its own nearest neighbours, so every
 such arm was depressed — the baseline most of all, because `hybrid` leans on the
 vector leg more than the lexical variants do. A depressed baseline inflates
-everything measured against it, which is why reranking looked like it was adding
-0.137.
+everything measured against it, which is why the cross-encoder looked like it was
+adding 0.137.
 
-`rerank` vs `hybrid` survived the instability at all, before this, for a reason
-worth keeping in mind: both arms ran in the same process against the same graph
-build, so the index's variance was common to both and cancelled in the pairing.
-That protected the *sign* of the effect. It did nothing for the magnitude, because
-the magnitude depends on where the shared baseline sat.
+The cross-encoder comparison survived the instability at all, before this, for a
+reason worth keeping in mind: both arms ran in the same process against the same
+graph build, so the index's variance was common to both and cancelled in the
+pairing. That protected the *sign* of the effect. It did nothing for the
+magnitude, because the magnitude depends on where the shared baseline sat — and
+that baseline was wrong twice over, which is how +0.137 became +0.053 and then
++0.047.
 
 **The fix is to stop approximating.** `--exact-vectors`, on by default for
 `search-eval` and `search-compare`, scores every stored vector instead of walking
 the graph. It is exact and deterministic, and at this corpus size it is also
 cheaper — see [What the approximate index costs](#what-the-approximate-index-costs).
+
+#### Routing beats fusing
+
+If the legs are complementary, the question is not how to blend them but which
+one to trust for a given query. `SearchConfig.ShapeRouting` does that: it
+classifies the query, sends a symbol query to the lexical legs and a
+natural-language query to the merged vector ranking, and keeps the losing leg as
+reach beneath the winner. It is **opt-in** — `SearchConfig.ShapeRouting`,
+measured here as the `routed` variant — for the reason at the end of this
+section.
+
+(Routing originally gated the cross-encoder to symbol queries too. That is what
+made the model's removal measurable, and it is history rather than behaviour —
+there is no longer a cross-encoder to gate. See
+[Reranking: removed](#reranking-removed).)
+
+**The classifier is one sentence** — a single whitespace-separated token that is
+not a plain lowercase word (`kglib.ClassifyQuery`). `BM25SearchFiltered`,
+`checkEmbedModel` and `FuseRankedLists` are symbols; `embedding`, `search` and
+`vector` are not, and nothing with a space in it is. It is deliberately
+syntactic and deliberately written from the definition of an identifier rather
+than tuned against the judgement file, because the `shape` labels in that file
+were written by the same author as this package — a classifier fitted to agree
+with them and then scored on those same queries would be grading its own
+annotation. Written first and checked after, it agrees with all 54 labels, which
+is evidence the labels are syntactic rather than evidence the classifier is
+clever.
+
+What it knowingly gets wrong: an all-lowercase single-token identifier
+(`journal`, `provenance`, a package name) is indistinguishable from a concept word.
+That case is genuinely ambiguous, not misclassified, and the eight such queries
+in the judged set are better served by the vector legs anyway (0.302 against
+0.191) — so the ambiguity resolves the way the rule already resolves it.
+
+**A natural-language query is answered by the vector ranking, not by a reweighted
+fusion.** Weighting the vector legs 8:1 was the first attempt and it barely
+moved: generic, phrase and prose scored 0.072 / 0.027 / 0.043 against the vector
+ranking's own 0.302 / 0.206 / 0.224 (both measured on the 54-query set, which is
+what existed when that attempt was made). The damage was one level down — `vectorOrders`
+splits the embeddings into an entity-name leg and an observation-prose leg and
+rank-fuses *those two against each other*, which is the same interleaving defect
+applied to two populations. Score-merging them (`vectorMergedOrder`) scores 0.322
+where rank-fusing them scores 0.169, so the routed path uses the merged order as
+a single leg.
+
+That deliberately adopts the cross-population cosine comparison `projectIndex`
+documents as **unsound**. The argument still holds — a short entity name really
+does outscore the passage that answers a short query — but the two defects are
+not the same size, and here the interleaving cost is the larger one. Both
+orderings stay in the code so the trade can be re-tested on a corpus where it
+tips the other way.
+
+**Neither leg is ever switched off.** On a natural query the lexical legs
+collapse to one rank *beneath the entire vector ranking* rather than being
+dropped: a lexical-only entity stays reachable, which weight-zero would destroy,
+while contributing nothing to the order above it. Their internal orders are worth
+0.033 and 0.022 nDCG on those queries, so keeping them would encode noise as
+precedence.
+
+**What it scores**, at the shipped page size of 20, corpus pinned and vectors
+exact:
+
+| variant | nDCG@20 | recall@20 | vs `hybrid` | win–loss–tie | sign p |
+|---|---:|---:|---:|---:|---:|
+| `hybrid` (equal-weight fusion, the default) | 0.235 | 0.372 | — | — | — |
+| `bm25` alone | 0.261 | 0.423 | +0.026 | 13–6–20 | 0.167 |
+| `vector` alone | 0.322 | 0.476 | +0.087 | 18–8–13 | 0.076 |
+| **`routed`** | **0.347** | **0.558** | **+0.112** | **20–1–18** | **0.000** |
+
+Routing is the only one of these that is significant, and the recall column is why:
+0.558 against every single-leg alternative's 0.42–0.48. Picking a leg per query
+recovers what fusing them was destroying.
+
+Per shape, which is where the gain comes from and also where it does not:
+
+| shape | n | `hybrid` | `bm25` | `vector` | `routed` |
+|---|---:|---:|---:|---:|---:|
+| generic | 6 | 0.000 | 0.195 | **0.378** | 0.178 |
+| identifier | 11 | 0.713 | **0.749** | 0.556 | 0.740 |
+| phrase | 8 | 0.028 | 0.017 | 0.166 | **0.177** |
+| prose | 14 | 0.078 | 0.045 | 0.202 | **0.209** |
+
+**Generic single-word terms are the one shape routing does not fix** — 0.178
+against the vector ranking's 0.378. The obvious explanation, that the routed path
+fetched a deeper candidate pool and surfaced spurious short names, was tested and
+disproved: cutting the pool to the page barely moved it and cost accuracy
+overall. The cause is unidentified and is recorded as open rather than guessed at
+on six queries.
+
+**Why it is not the default, despite the numbers.** Turning `ShapeRouting` on in
+`DefaultSearchConfig` failed eight tests in `kglib`, and those tests were right.
+Four pinned cross-encoder mechanics and went with the reranker. **Four remain**:
+three pin that the two vector populations are ranked separately, named
+separately, and rewarded for agreeing, and one pins that explicit leg weights
+reach distinct legs. Routing discards the first three by merging the populations
+and overrides the fourth by design.
+
+So flipping the default is not a flag change, it is replacing a documented design
+that has its own measurement behind it — and the case for replacing it is 54
+queries judged by one author against one corpus. That is enough to ship the
+capability, measure it honestly and recommend it. It is not enough to reverse
+those tests on its own authority. Doing so is a deliberate follow-up with its own
+evidence, starting with a judged set this package's author did not write.
+
+**Routing is what made the cross-encoder's removal measurable.** Routing first
+shipped with the model gated to symbol queries, where it was worth 0.957 against
+the lexical legs' 0.811 and was skipped on the three shapes where the vector
+ranking beat it outright. With that gate in place its marginal contribution was
++0.047 nDCG@20 and **+0.000 recall** — it reordered pages it could not widen. That
+is the measurement the removal rests on; see
+[Reranking: removed](#reranking-removed). The `routed` figures above are
+post-removal, with no model involved at all.
+
+#### Equal-weight fusion loses to both of its own legs
+
+`hybrid` fuses the lexical legs with the vector legs at equal weight. Swept at
+the shipped page size of 20, with the reranker off:
+
+| weighting | nDCG@20 | recall@20 |
+|---|---:|---:|
+| keyword only (1 : 0.001) | **0.261** | 0.423 |
+| **equal (1 : 1) — what ships** | 0.235 | 0.372 |
+| vector only (0.001 : 1) | 0.169 | **0.449** |
+
+**Fusion retrieves fewer relevant entities than either of its own legs.**
+Recall@20 is 0.372 fused against 0.423 and 0.449 for the legs alone — fusing two
+retrievers returns *less* than either retriever. It is also below the better leg
+on nDCG. (An earlier version of this section claimed it was below both legs on
+both metrics; on nDCG it sits between them, 0.235 against 0.261 and 0.169, and
+that overstatement is corrected here.)
+
+The recall result is the one that cannot be explained by dilution. Dilution moves
+a score toward the weaker input; it cannot make a combination retrieve less than
+either input, because recall only requires an item to appear somewhere on the
+page. Nor does a ratio fix it: nDCG falls monotonically as the vector legs are
+favoured (0.235 → 0.165 → 0.159 at 1:2 and 1:4) and barely moves when the lexical
+legs are (0.234, 0.238 at 2:1 and 4:1). There is no point on this curve that beats
+picking a side.
+
+The mechanism is the page. RRF treats agreement across legs as evidence, which
+needs the legs to be hunting the same thing and differing at the margin. These
+legs are **complementary, not redundant** — the per-shape table below shows them
+as near mirror images — so there is no agreement to find, and RRF interleaves.
+Interleaving two rankings into twenty slots gives each about ten, so whatever
+each leg held at its own ranks 11–20 is dropped from both. Hence a fused page
+that is simultaneously less precise than the lexical page and shallower than the
+vector page.
+
+The honest conclusion is that the knob was the wrong thing to look for.
+`rrfLeg.weight` has always carried the note that equal weights were "the only
+setting with anything behind them, which is to say no evidence against", and that
+`kg search-compare` was how another ratio would be justified. The sweep is that
+measurement, and its answer is that no global ratio is the fix — see
+[Routing beats fusing](#routing-beats-fusing).
 
 #### What the approximate index costs
 
@@ -1417,36 +1539,38 @@ is a separate decision with its own evidence to gather.
 
 #### The legs are complementary, which the aggregate hides
 
-| shape | n | `contains` | `bm25` | `hybrid` | `vector` | `rerank` |
+| shape | n | `contains` | `bm25` | `hybrid` | `vector` | `routed` |
 |---|---:|---:|---:|---:|---:|---:|
-| generic | 8 | 0.135 | 0.126 | 0.012 | **0.302** | 0.048 |
-| identifier | 16 | 0.619 | 0.811 | 0.847 | 0.589 | **0.957** |
-| phrase | 10 | 0.004 | 0.011 | 0.000 | **0.184** | 0.050 |
-| prose | 20 | 0.000 | 0.020 | 0.050 | **0.173** | 0.067 |
+| generic | 6 | 0.181 | 0.195 | 0.000 | **0.378** | 0.178 |
+| identifier | 11 | 0.522 | **0.749** | 0.713 | 0.556 | 0.740 |
+| phrase | 8 | 0.005 | 0.017 | 0.028 | 0.166 | **0.177** |
+| prose | 14 | 0.031 | 0.045 | 0.078 | 0.202 | **0.209** |
 
 The vector leg is the **best** variant on prose, phrase and generic terms and the
 **worst** on identifiers; the lexical legs are the mirror image. The direction held
 across every run even while the magnitudes were still moving, which is why earlier
 versions of this section stated it as a direction only. The magnitudes above are
-now reproducible, and they make the split wider than it looked: 0.302 against
-0.126 on generic terms, 0.184 against 0.011 on phrases, and 0.173 against 0.020 on
-prose, with identifiers running the other way at 0.589 against 0.811.
+now reproducible, and they make the split wider than it looked: 0.378 against
+0.195 on generic terms, 0.166 against 0.017 on phrases, and 0.202 against 0.045 on
+prose, with identifiers running the other way at 0.556 against 0.749.
 
 So the vector leg is complementary rather than weak, and an equal-weight fusion
 cannot express that: the leg that is wrong for a query shape places results at
 full weight beside the leg that is right for it. `hybrid` scoring below `vector`
-overall is what that costs. Shape-aware weighting is where this points; nothing
-has been changed on the strength of 54 queries, which is a confidence limit rather
-than a reproducibility one now.
+overall is what that costs, and the `routed` column is what acting on it looks
+like — see [Routing beats fusing](#routing-beats-fusing).
 
 It also corrects something: prose queries are **not** unanswerable here. Every
-lexical leg scores 0.000 or 0.020 on them; the vector leg reaches 0.173.
+lexical leg scores 0.031 or 0.045 on them; the vector leg reaches 0.202 and
+`routed` 0.209.
 
 Two readings that are *not* available from these tables:
 
-- **Recall is not evidence about the model.** A reranker reorders a candidate
-  pool; it does not widen one. `rerank`'s higher recall@10 comes from scoring a
-  pool of 100 and returning the best 10 of it, so it is a pool-size effect.
+- **Recall is not evidence about a re-scoring stage.** Any stage that reorders a
+  candidate pool without widening it cannot change recall, so a recall difference
+  between two such variants is a pool-size effect. This is what ultimately
+  retired the cross-encoder: gated to the queries it helped, it moved recall@20
+  by 0.000 (measured on the 54-query set, before removal).
 - **`fused` is not broken despite matching `bm25` exactly.** It is RRF over BM25
   plus a substring tier pinned at `uniformRank: limit + 1`, strictly beneath every
   BM25 rank, so it contributes only entities BM25 missed — and on these queries
@@ -1456,41 +1580,26 @@ Two readings that are *not* available from these tables:
 
 
 
-#### A second check, on a public dataset
+#### A second check, on a public dataset — removed with the model
 
-`TestSWEbenchLiteRRReranking` in `src/kglib` scores the same cross-encoder
-against [`mteb/SWEbenchLiteRR`](https://huggingface.co/datasets/mteb/SWEbenchLiteRR)
-(MIT): 274 GitHub issues, each with a pool of repository functions, one of which
-the fixing patch touched. Prepare it with `tools/swebench_rr_prep.py`; the test
-**skips** when the prepared file is absent, so nothing here runs in CI. Each pool
-is truncated to 100 candidates, mirroring `rerankPoolMax`.
+`TestSWEbenchLiteRRReranking` scored the cross-encoder against
+[`mteb/SWEbenchLiteRR`](https://huggingface.co/datasets/mteb/SWEbenchLiteRR) and
+has gone with it. Two findings from it are worth keeping, because they are about
+measurement rather than about the model:
 
-| ordering   | nDCG@10 | recall@10 |
-|------------|--------:|----------:|
-| `given`    |  1.0000 |    1.0000 |
-| `shuffled` |  0.0538 |    0.1071 |
-| `reranked` |  0.8687 |    0.9361 |
-
-Read that as: **given a 100-candidate pool that contains the answer, the
-cross-encoder pulls a relevant function onto a 10-row page for 94% of queries,
-where a random ordering of the same pool manages 11%.**
-
-**Two limits, and the first one is a trap.** `given` is the dataset's own
-`top_ranked` order, and it is an **oracle, not a retrieval baseline**: all 274
+**The dataset's own `top_ranked` order is an oracle, not a baseline.** All 274
 lists are in exact alphabetical order of corpus id, and the ids encode their own
 label (`apositive_…` sorts before `negative_…`), so all 318 positives already sit
-in the first five slots. Scoring it yields a perfect 1.0, and quoting it as a
-baseline would produce a chart claiming the reranker *destroys* ranking quality.
-Hence the `shuffled` arm. Second: because the dataset ships no retrieval scores,
-this measurement **cannot** compare the cross-encoder against BM25 or the
-bi-encoder — it is a floor comparison against chance. The comparison against our
-actual retrieval legs is the in-repo table above, and it is the weaker result of
-the two.
+in the first five slots. Scoring it yields a perfect 1.0, and quoting it as the
+"before" would have produced a chart claiming re-ranking *destroys* quality. A
+baseline nobody checked is the recurring defect in this whole section's history.
 
-Also note what the queries are: **GitHub issue reports, not developer search
-queries** — tracebacks, repro snippets, version strings. A win here is evidence
-about issue localization, which transfers to `kg search`'s workload by argument
-rather than by measurement.
+**It could not answer the question that mattered.** The dataset ships no retrieval
+scores, so the only available comparison was against a shuffled pool — a floor,
+not a comparison against BM25 or the bi-encoder. The in-repo measurement is what
+decided the model's fate; the external check neither contradicted nor rescued it.
+Its queries were also GitHub issue reports rather than developer search queries,
+so it transferred to this workload by argument rather than by measurement.
 
 **What the numbers are worth.** Both metrics are computed over the **judged set,
 not the corpus**: an entity nobody labelled counts as irrelevant whether or not
@@ -1670,12 +1779,6 @@ has nothing to replay. The two most recent are kept; older ones are pruned.
 | `OLLAMA_HOST` | Where Ollama embeddings are sent (default: `http://localhost:11434`) |
 | `KNOWLEDGE_EMBED_MODEL` | Embedding model for this shell; overrides `kg config set-embed-model`, overridden by `--model` |
 | `KG_HOME` | Directory holding the personal knowledge store (default: `~/.kg`) |
-| `KG_RERANK_OFF` | Set to `1` to switch reranking off without removing the model |
-| `KG_RERANK_POOL` | Candidates to rerank (default: 5x the result limit, capped at 100) |
-| `KG_RERANK_MODEL` / `KG_RERANK_VOCAB` | Use a model from an explicit path instead of discovery; both or neither |
-| `KG_RERANK_LOWERCASE` | Case folding for the explicit path only; discovery reads it from the model |
-| `KG_RERANK_LIB` | ONNX Runtime library for the explicit path only; overrides `ONNXRUNTIME_LIB` and the standard-location search. Ignored on the discovery path |
-| `ONNXRUNTIME_LIB` | Path to the ONNX Runtime shared library, if it is not in a standard location |
 | `KG_HUB_HOME` | Data directory for `kg hub serve` (default: `~/.kg-hub`) |
 | `KG_HUB_READ_TOKEN` | Read token: required by `kg hub serve` clients, sent by `kg hub list` |
 | `KG_HUB_SEED_TOKEN` | Seed token: enables seeding on `kg hub serve`, required by `kg push` |
