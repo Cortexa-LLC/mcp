@@ -49,7 +49,16 @@ const (
 	// One leg over both vector populations, score-merged rather than
 	// rank-fused. Named distinctly so a result's MatchType says which of the
 	// two vector orderings produced it.
-	legVectorMerged = "vector"
+	//
+	// "vector-merged", not "vector": the shorter name is a substring of both
+	// legVectorName and legVectorProse, so any `strings.Contains(matchType,
+	// legVectorMerged)` check would also match a split-leg result. Harmless
+	// while the two paths are mutually exclusive per query and MatchType is
+	// joined with "+", but the trap was already live in this package's own
+	// routing test, which asserts the merged leg with exactly that Contains
+	// call and was saved only by a paired negative assertion. A name that
+	// cannot collide is cheaper than remembering why it does not.
+	legVectorMerged = "vector-merged"
 )
 
 // errNoFTSIndex means this database carries no full-text index, which is a

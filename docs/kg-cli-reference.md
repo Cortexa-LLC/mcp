@@ -1309,10 +1309,15 @@ cheaper — see [What the approximate index costs](#what-the-approximate-index-c
 If the legs are complementary, the question is not how to blend them but which
 one to trust for a given query. `SearchConfig.ShapeRouting` does that: it
 classifies the query, sends a symbol query to the lexical legs and a
-natural-language query to the merged vector ranking, keeps the losing leg as
-reach beneath the winner, and runs the cross-encoder only where the
-cross-encoder earns it. It is **opt-in** — `SearchConfig.ShapeRouting`, measured
-here as the `routed` variant — for the reason at the end of this section.
+natural-language query to the merged vector ranking, and keeps the losing leg as
+reach beneath the winner. It is **opt-in** — `SearchConfig.ShapeRouting`,
+measured here as the `routed` variant — for the reason at the end of this
+section.
+
+(Routing originally gated the cross-encoder to symbol queries too. That is what
+made the model's removal measurable, and it is history rather than behaviour —
+there is no longer a cross-encoder to gate. See
+[Reranking: removed](#reranking-removed).)
 
 **The classifier is one sentence** — a single whitespace-separated token that is
 not a plain lowercase word (`kglib.ClassifyQuery`). `BM25SearchFiltered`,

@@ -34,23 +34,18 @@ type SearchConfig struct {
 	KeywordWeight float64
 	VectorWeight  float64
 
-	// ShapeRouting weights the legs per query instead of equally, routes a
-	// natural-language query to the merged vector ranking, and gates the
-	// reranker on the same classification. See ClassifyQuery for the
-	// measurement that motivates it and for what the rule gets wrong.
+	// ShapeRouting weights the legs per query instead of equally, and routes a
+	// natural-language query to the merged vector ranking. See ClassifyQuery
+	// for the measurement that motivates it and for what the rule gets wrong.
 	//
 	// OPT-IN, despite measuring better. At the shipped page size of 20 against
-	// the judged set, routing scores nDCG@20 of 0.434 against equal-weight
-	// fusion's 0.258 — 35 wins to 2, sign test p=0.000 — with recall@20 of
-	// 0.566 against 0.373, and it costs LESS because the cross-encoder stops
-	// running on the 70% of queries where a 3ms leg beats it.
+	// the judged set, routing scores nDCG@20 of 0.347 against equal-weight
+	// fusion's 0.235 — 20 wins to 1, sign test p=0.000 — with recall@20 of
+	// 0.558 against 0.372. At a page of 10 it is 0.358 against 0.255, 15-0,
+	// also p=0.000; the only variant significant at both depths.
 	//
-	// It is still off by default because turning it on fails eight tests in
-	// this package, and those tests are right. Four pin reranker mechanics —
-	// the pool, the head/tail scale, a single-result pass — using
-	// natural-language queries that routing deliberately stops reranking; those
-	// would only need ShapeRouting: false to keep testing what they are about.
-	// The other four are the real obstacle. Three pin that the two vector
+	// It is still off by default because turning it on fails four tests in
+	// this package, and those tests are right. Three pin that the two vector
 	// populations are ranked separately, named separately, and rewarded for
 	// agreeing (see projectIndex), which the routed path discards by merging
 	// them; one pins that explicit leg weights reach distinct legs, which
@@ -58,9 +53,19 @@ type SearchConfig struct {
 	//
 	// So defaulting this on is not a flag flip, it is replacing a documented
 	// design that has its own measurement behind it — and the evidence for
-	// replacing it is 54 queries judged by one author on one corpus. That is
+	// replacing it is 39 queries judged by one author on one corpus. That is
 	// enough to ship the capability and recommend it. It is not enough to
 	// reverse those tests unilaterally.
+	//
+	// Two things this comment used to say and no longer can. It claimed routing
+	// also "gates the reranker on the same classification" and saved its cost on
+	// 70% of queries: true when written, and this PR's next commit deletes the
+	// cross-encoder outright, so there is nothing left to gate. And it quoted
+	// 0.434/0.258 over 54 queries, from before the judged set dropped the 15
+	// queries that asked only about the deleted code. Gating the model is what
+	// made its removal measurable — recall@20 moved 0.000 — which is history
+	// worth keeping in the CHANGELOG and not a present-tense behaviour of this
+	// field.
 	//
 	// It OVERRIDES KeywordWeight and VectorWeight when set, rather than
 	// multiplying with them. Two mechanisms both scaling the same legs would

@@ -121,8 +121,11 @@ func compareVariants() []compareVariant {
 		{
 			// Per-query leg routing: a symbol query to the lexical legs, a
 			// natural-language query to the merged vector ranking, the losing
-			// leg kept as reach beneath the winner, and the cross-encoder run
-			// only on symbol queries. See kglib.ClassifyQuery.
+			// leg kept as reach beneath the winner. See kglib.ClassifyQuery.
+			//
+			// This comment also said "and the cross-encoder run only on symbol
+			// queries", which was true when written and is not now: the commit
+			// after it deletes the model. Routing no longer gates anything.
 			//
 			// Carries the flag explicitly because ShapeRouting is opt-in, so
 			// "hybrid" -- documented to follow the shipped default, whatever it
