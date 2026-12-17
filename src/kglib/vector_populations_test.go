@@ -8,9 +8,20 @@ import (
 
 // vectorOnly is a config for searching with no query text, so the vector legs
 // are the only ones contributing and a result cannot arrive lexically.
+//
+// ShapeRouting is turned OFF explicitly, and that is the whole subject of the
+// tests below rather than a detail of their setup. They pin the two-population
+// fused design: entity-name and observation-prose vectors ranked separately,
+// named separately, and rewarded for agreeing. Routing deliberately discards
+// that by merging the two populations into one ranking -- see vectorMergedOrder
+// -- so a routed config cannot express what these tests assert, and leaving
+// them on the default would measure the wrong ranking and call the difference a
+// regression. The fused path is still reachable, still correct, and still what
+// a caller gets by asking for it; this says so in the one place that decides.
 func vectorOnly(limit int) SearchConfig {
 	cfg := DefaultSearchConfig()
 	cfg.Limit = limit
+	cfg.ShapeRouting = false
 	return cfg
 }
 

@@ -186,7 +186,13 @@ func TestFusedRankingAppliesTheConfiguredLegWeights(t *testing.T) {
 
 	query := unitVec(0)
 
+	// ShapeRouting off: it OVERRIDES KeywordWeight and VectorWeight by design
+	// rather than multiplying with them, so a routed config is the one state in
+	// which this test's premise -- that the two weights reach distinct legs --
+	// is not supposed to hold. Testing it under routing would assert that a
+	// documented override does not happen.
 	favourVector := DefaultSearchConfig()
+	favourVector.ShapeRouting = false
 	favourVector.KeywordWeight = 1
 	favourVector.VectorWeight = 10
 	got, err := store.HybridSearch(pid, "marmalade", query, favourVector)
@@ -202,6 +208,7 @@ func TestFusedRankingAppliesTheConfiguredLegWeights(t *testing.T) {
 	}
 
 	favourKeyword := DefaultSearchConfig()
+	favourKeyword.ShapeRouting = false
 	favourKeyword.KeywordWeight = 10
 	favourKeyword.VectorWeight = 1
 	got, err = store.HybridSearch(pid, "marmalade", query, favourKeyword)
