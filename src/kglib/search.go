@@ -803,17 +803,33 @@ func (s *Store) fusedHybridSearch(projectID, query string, queryEmbedding []floa
 			return nil, err
 		}
 		if routeToVectors {
-			// Reach, not order: a lexical-only entity stays reachable — the
-			// thing a weight of zero would throw away — while contributing
-			// nothing above the vector ranking.
+			// Reach for a lexical-ONLY entity, which stays reachable — the
+			// thing a weight of zero would throw away — while never displacing
+			// a vector hit. What enforces that is the WEIGHT, not this rank:
+			// setting uniformRank to 1, the lexical tier at the very top,
+			// changes no order at all, because at 8:1 a lexical hit scores 1/81
+			// against a vector hit's 8/100 even far down the page.
 			//
-			// What enforces that is the WEIGHT, not this rank. An earlier
-			// version of this comment credited the collapse, and mutation
-			// testing disproved it: setting uniformRank to 1 — the lexical tier
-			// at the very top — changes no order at all, because at 8:1 a
-			// lexical hit scores 1/61 against a vector hit's 8/100 even forty
-			// ranks down. Within any page RRF can return, the ratio dominates
-			// the rank.
+			// THAT IS ONLY TRUE OF LEXICAL-ONLY ENTITIES, and this comment used
+			// to stop there and claim "reach, not order" outright. It does not
+			// follow, because RRF SUMS across legs. An entity in a lexical leg
+			// AND the vector leg collects both terms, and the bonus is large
+			// against the spread it competes in: one lexical leg contributes
+			// 1/81 = 0.0123, while the vector leg's entire twenty ranks span
+			// only 8/61 - 8/80 = 0.0311. At 40% of the whole spread, one
+			// lexical match promotes an entity past SEVEN better vector matches
+			// and a match in both legs past FIFTEEN.
+			//
+			// Measured cost: on the six generic queries in the judged set --
+			// single lowercase words, all routed here -- this scores 0.175
+			// nDCG@20 where searching the same candidates by similarity alone
+			// scores 0.377. See "The lexical tier reorders the vector page" in
+			// docs/kg-cli-reference.md for the worked case.
+			//
+			// The uniformRank mutation above does not catch it: it varies the
+			// bonus's SIZE and leaves its EXISTENCE alone, and existence is what
+			// reorders. Left as it stands rather than patched blind — the fix is
+			// a ranking change and needs its own measurement, not a guess.
 			//
 			// The collapse earns its place on the other axis: it discards the
 			// lexical legs' INTERNAL order, which would otherwise break ties

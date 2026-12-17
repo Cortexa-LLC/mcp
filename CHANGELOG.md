@@ -9,6 +9,42 @@ below an install actually has.
 
 ## [Unreleased]
 
+### Documented
+
+- **The routed path's lexical tier reorders the vector page, and the code said it does
+  not.** Diagnosed and recorded, not yet fixed; `TestRoutedLexicalBonusReordersTheVectorPage`
+  is a characterisation test that fails when the defect is fixed, so the fix cannot land
+  silently.
+  - `fusedHybridSearch` collapses the lexical legs beneath the vector leg on a
+    natural-language query and argued, correctly, that a lexical-ONLY entity cannot
+    displace a vector one: at 8:1 it scores 1/81 against a vector hit's 8/100 even far
+    down the page. From that it concluded the lexical legs supply "reach, not order".
+    **The conclusion does not follow, because RRF sums across legs.** An entity in a
+    lexical leg AND the vector leg collects both terms.
+  - One lexical leg contributes 1/81 = 0.0123 while the vector leg's entire twenty
+    ranks span 8/61 - 8/80 = 0.0311, so a single bonus is **40% of the whole spread**:
+    one lexical match promotes an entity past SEVEN better vector matches, a match in
+    both legs past FIFTEEN. Worked case: `SearchEmbedding` at vector rank 4, present in
+    `contains`, scores 8/64 + 1/81 = 0.1373 against rank 1's 8/61 = 0.1311 and is
+    promoted to first -- which is what `kg search-compare "embedding"` prints.
+  - **Measured cost: 0.175 nDCG@20 on the judged set's six generic queries, where
+    ranking the same candidates by similarity alone scores 0.377.** It is not a
+    retrieval difference -- `VectorSearchFiltered` and `vectorMergedOrder` share
+    `mergedVectorCandidates`, so the candidate set and its order are identical. The
+    fusion introduces the divergence.
+  - **The defect is symmetric.** On a symbol route the vector legs are appended at
+    their real ranks with weight 1 and get no collapse, so an entity in both collects
+    8/(60+r_lex) + 1/(60+r_vec). With two vector populations contributing, that bonus
+    reaches 2/61 = 0.0328 and *exceeds* the lexical leg's whole spread. The identifier
+    column corroborates it: routed 0.745 against `bm25` alone at 0.748.
+  - **Tuning the ratio cannot fix it.** The 4:1-10:1 plateau is real but measures the
+    wrong parameter: the lever is `rrfK = 60` damping the winner's internal order into
+    a 24% spread while an undamped bonus sits on top of it.
+  - **Why the existing mutation test missed it.** It set `uniformRank` to 1 and saw no
+    order change -- which varies the bonus's SIZE (1/61 against 1/81) and leaves its
+    EXISTENCE untouched, and existence is what reorders. Testing the artifact, not the
+    property.
+
 ### Changed
 
 - **Query-shape routing is now the default** (`SearchConfig.ShapeRouting`), so `kg
