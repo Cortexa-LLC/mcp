@@ -39,7 +39,53 @@ below an install actually has.
     benchmark **skips** when no model is installed; `go test -bench .` stays green
     without one. `KG_RERANK_BENCH_DIR` points them at a specific directory.
   - **These measure cost, not benefit.** Whether reranking earns its forward passes
-    is a question about ranking quality, and nothing here answers it.
+    is a question about ranking quality, and `kg search-eval` below is what answers
+    it.
+
+- **`kg search-eval`, which scores the rankings against relevance judgements**, plus
+  `kglib.NDCGAtK`/`RecallAtK` and a 54-query graded judgement set at
+  `docs/eval/kg-judgments.json`. `kg search-compare` could only report how much a
+  ranking *moved*; nothing could report whether it got *better*. It runs the same
+  variants `search-compare` does — the functions the shipped search really calls —
+  so the report cannot describe a ranking nobody runs.
+  - **Reranking does earn its cost against the shipped default**: +0.105 mean
+    nDCG@10 over `hybrid`, 18 wins to 3 losses across 54 queries, sign test
+    p=0.001.
+  - **But the default is the weak part.** `bm25` alone beats `hybrid` 17–4
+    (p=0.007) — on this set, adding the vector leg to BM25 makes the ranking
+    *worse*. And `rerank` versus `bm25` alone is 13–6, **p=0.167, not
+    significant**. The defensible claim is therefore narrow: reranking recovers
+    what the vector leg costs, rather than beating lexical search. The 0.167
+    belongs next to the 0.105 wherever either is quoted.
+  - Judgements name deterministic entity IDs only; the loader **refuses** a file
+    naming a hand-written note's UUID, which is neither stable across a rewrite
+    nor the author's to publish.
+  - **What these numbers are not.** Both metrics are over the judged set rather
+    than the corpus, the judgements are one author's reading rather than an
+    independent annotation, and they cover code-derived entities only.
+
+- **An external check of the reranker on a public dataset**
+  (`TestSWEbenchLiteRRReranking` plus `tools/swebench_rr_prep.py`), against
+  `mteb/SWEbenchLiteRR` (MIT): 274 GitHub issues, each with a pool of repository
+  functions. Given a 100-candidate pool containing the answer, the cross-encoder
+  pulls a relevant function onto a 10-row page for **94%** of queries
+  (recall@10 0.936, nDCG@10 0.869) where a random ordering of the same pool
+  manages 11%. The dataset is never committed and the test skips without it, so
+  CI is unaffected.
+  - **The dataset's own candidate order is an ORACLE, not a baseline**, and this
+    is worth knowing before building any harness on a BEIR-style set: all 274
+    `top_ranked` lists are in exact alphabetical order of corpus id, and the ids
+    encode their own label (`apositive_` sorts before `negative_`), so all 318
+    positives already sit in the first five slots and the given order scores a
+    perfect 1.0. Measuring against it would have produced a chart claiming the
+    reranker *destroys* ranking quality. The comparison is therefore against a
+    fixed-seed shuffle.
+  - **This cannot compare the cross-encoder against BM25 or the bi-encoder**: the
+    dataset ships no retrieval scores, so it is a floor comparison against
+    chance. The comparison against the real retrieval legs is the in-repo one
+    above, and it is the weaker of the two results. The queries are also issue
+    reports rather than developer search queries, so a win here is evidence about
+    issue localization.
 
 ## [v0.2.0] — 2026-12-14
 

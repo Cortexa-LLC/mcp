@@ -32,11 +32,11 @@ import (
 // KG_RERANK_BENCH_DIR names a different directory to look in.
 const benchRerankDirEnv = "KG_RERANK_BENCH_DIR"
 
-// benchRerankerFiles locates an installed cross-encoder, or skips.
+// rerankerFilesForTB locates an installed cross-encoder, or skips.
 //
 // Discovery rather than a fixture: the point is to measure the model a user
 // actually installed, and the files are far too large to commit.
-func benchRerankerFiles(tb testing.TB) *RerankerFiles {
+func rerankerFilesForTB(tb testing.TB) *RerankerFiles {
 	tb.Helper()
 
 	var dirs []string
@@ -58,15 +58,15 @@ func benchRerankerFiles(tb testing.TB) *RerankerFiles {
 	return files
 }
 
-// benchReranker loads the installed model at an explicit sequence length.
+// rerankerForTB loads the installed model at an explicit sequence length.
 //
 // maxLen is a parameter because it is the single biggest lever on cost and the
 // one a user cannot see: EncodePair pads every pair to maxLen, so a 512-token
 // model pays 512 tokens of compute for a twenty-token entity name.
-func benchReranker(tb testing.TB, maxLen int) *ONNXReranker {
+func rerankerForTB(tb testing.TB, maxLen int) *ONNXReranker {
 	tb.Helper()
 
-	files := benchRerankerFiles(tb)
+	files := rerankerFilesForTB(tb)
 	reranker, err := NewONNXReranker(ONNXRerankerConfig{
 		ModelPath:   files.ModelPath,
 		VocabPath:   files.VocabPath,
@@ -116,7 +116,7 @@ func benchDocuments(n int) []string {
 // cannot show whether batching actually amortises: a per-candidate loop would
 // hold that metric flat, and a real batch drives it down.
 func BenchmarkRerankPool(b *testing.B) {
-	reranker := benchReranker(b, onnxDefaultSeqLen)
+	reranker := rerankerForTB(b, onnxDefaultSeqLen)
 	ctx := context.Background()
 
 	for _, pool := range []int{1, 5, 10, 25, 50, rerankPoolMax} {
@@ -151,7 +151,7 @@ func BenchmarkRerankMaxSeqLen(b *testing.B) {
 
 	for _, maxLen := range []int{64, 128, 256, onnxDefaultSeqLen} {
 		b.Run(fmt.Sprintf("maxLen=%d", maxLen), func(b *testing.B) {
-			reranker := benchReranker(b, maxLen)
+			reranker := rerankerForTB(b, maxLen)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -170,7 +170,7 @@ func BenchmarkRerankMaxSeqLen(b *testing.B) {
 // slow" from "getting text into the model is slow". Tokenization is pure Go
 // and runs per pair; inference is one batched call into ONNX Runtime.
 func BenchmarkRerankTokenizePair(b *testing.B) {
-	reranker := benchReranker(b, onnxDefaultSeqLen)
+	reranker := rerankerForTB(b, onnxDefaultSeqLen)
 	doc := benchDocuments(1)[0]
 
 	b.ReportAllocs()
@@ -193,7 +193,7 @@ func BenchmarkRerankTokenizePair(b *testing.B) {
 // ONNX Runtime's environment initialises once per process (ortInit), so only
 // the first iteration here pays for that part.
 func BenchmarkRerankModelLoad(b *testing.B) {
-	files := benchRerankerFiles(b)
+	files := rerankerFilesForTB(b)
 	lib := FindONNXLibrary()
 
 	b.ReportAllocs()

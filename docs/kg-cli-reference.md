@@ -1172,6 +1172,103 @@ never saw.
 
 ---
 
+### `kg search-eval`
+
+Score the rankings against relevance judgements.
+
+```bash
+kg search-eval --judgments docs/eval/kg-judgments.json
+kg search-eval --judgments docs/eval/kg-judgments.json --summary-only
+```
+
+`kg search-compare` reports how much a ranking *moved*; this reports whether it
+got *better*, which is the only thing that justifies a stage's cost. It runs the
+same variants `search-compare` does — the functions the shipped search actually
+calls — and scores each against labels, reporting nDCG@k and recall@k.
+
+**Does reranking earn its 2.17s?** Against the shipped default, yes, and it is
+the clearest result in the set. Measured on this repository's own graph with
+`docs/eval/kg-judgments.json` (54 queries, 102 graded judgements, k=10):
+
+| variant    | nDCG@10 | recall@10 | vs `hybrid` | win–loss–tie | sign test |
+|------------|--------:|----------:|------------:|-------------:|----------:|
+| `contains` |   0.205 |     0.336 |      −0.021 |        8–12–34 |    p=0.50 |
+| `bm25`     |   0.268 |     0.358 |      **+0.085** |    17–4–33 | **p=0.007** |
+| `fused`    |   0.268 |     0.358 |      +0.085 |       17–4–33 |   p=0.007 |
+| `hybrid`   |   0.226 |     0.346 |           — |            — |         — |
+| `rerank`   |   0.331 |     0.398 |      **+0.105** |  **18–3–33** | **p=0.001** |
+| `legacy`   |   0.241 |     0.352 |      +0.015 |            — |         — |
+
+**The uncomfortable part is not the reranker, it is the default.** `bm25` alone
+beats the shipped `hybrid` ranking (17 wins to 4, p=0.007): on this set, adding
+the vector leg to BM25 makes the ranking *worse*. And `rerank` against `bm25`
+alone is 13–6, p=0.167 — **not** significant. So the defensible claim is narrow:
+reranking recovers what the vector leg costs, rather than beating lexical search.
+Anyone quoting the +0.105 should quote the 0.167 beside it.
+
+Two readings that are *not* available from this table:
+
+- **Recall is not evidence about the model.** A reranker reorders a candidate
+  pool; it does not widen one. `rerank`'s higher recall@10 comes from scoring a
+  pool of 100 and returning the best 10 of it, so it is a pool-size effect.
+- **`fused` is not broken despite matching `bm25` on all 54 queries.** It is RRF
+  over BM25 plus a substring tier that ranks *beneath* it, so it only contributes
+  entities BM25 missed — and on these queries those are unjudged. The result sets
+  differ; the judged ranks do not. It also means this judgement set does not
+  discriminate the substring tier at all.
+
+#### A second check, on a public dataset
+
+`TestSWEbenchLiteRRReranking` in `src/kglib` scores the same cross-encoder
+against [`mteb/SWEbenchLiteRR`](https://huggingface.co/datasets/mteb/SWEbenchLiteRR)
+(MIT): 274 GitHub issues, each with a pool of repository functions, one of which
+the fixing patch touched. Prepare it with `tools/swebench_rr_prep.py`; the test
+**skips** when the prepared file is absent, so nothing here runs in CI. Each pool
+is truncated to 100 candidates, mirroring `rerankPoolMax`.
+
+| ordering   | nDCG@10 | recall@10 |
+|------------|--------:|----------:|
+| `given`    |  1.0000 |    1.0000 |
+| `shuffled` |  0.0538 |    0.1071 |
+| `reranked` |  0.8687 |    0.9361 |
+
+Read that as: **given a 100-candidate pool that contains the answer, the
+cross-encoder pulls a relevant function onto a 10-row page for 94% of queries,
+where a random ordering of the same pool manages 11%.**
+
+**Two limits, and the first one is a trap.** `given` is the dataset's own
+`top_ranked` order, and it is an **oracle, not a retrieval baseline**: all 274
+lists are in exact alphabetical order of corpus id, and the ids encode their own
+label (`apositive_…` sorts before `negative_…`), so all 318 positives already sit
+in the first five slots. Scoring it yields a perfect 1.0, and quoting it as a
+baseline would produce a chart claiming the reranker *destroys* ranking quality.
+Hence the `shuffled` arm. Second: because the dataset ships no retrieval scores,
+this measurement **cannot** compare the cross-encoder against BM25 or the
+bi-encoder — it is a floor comparison against chance. The comparison against our
+actual retrieval legs is the in-repo table above, and it is the weaker result of
+the two.
+
+Also note what the queries are: **GitHub issue reports, not developer search
+queries** — tracebacks, repro snippets, version strings. A win here is evidence
+about issue localization, which transfers to `kg search`'s workload by argument
+rather than by measurement.
+
+**What the numbers are worth.** Both metrics are computed over the **judged set,
+not the corpus**: an entity nobody labelled counts as irrelevant whether or not
+it is. So compare variants within one file and never quote an absolute as though
+it described the graph. The judgements in this repository were written by one
+author reading the code, not independently annotated or validated by a second
+judge — enough to rank the variants against each other, not enough to publish as
+a benchmark. The set covers code-derived entities only.
+
+Judgements name deterministic entity IDs (`function:src/kglib/rrf.go:FuseRankedLists`),
+graded 3 (the answer) to 0 (judged, not relevant). They may **not** name the
+UUIDs of hand-written notes, and the loader refuses a file that does: those IDs
+are minted per row, so the judgement silently stops matching once the note is
+rewritten, and a note's content is its author's rather than public source.
+
+---
+
 ## Typical Workflow
 
 ```bash
