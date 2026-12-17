@@ -53,13 +53,16 @@ const onnxDefaultSeqLen = 512
 
 // ONNXReranker runs a cross-encoder in this process.
 //
-// One session is created and reused. Loading costs 47ms (BenchmarkRerankModelLoad)
-// against 20.7ms for a single pair, so a per-search session would roughly
-// triple the cost of a one-candidate rerank — though against a default pool of
-// 100 at 2.17s it is only a couple of percent, so this buys less than the
-// earlier claim here ("far more than a forward pass") implied. ONNX Runtime sessions are not safe for
-// concurrent Run calls through this binding, hence the mutex — the hub serves
-// searches concurrently and would otherwise race on the first two queries.
+// One session is created and reused. Loading costs 47ms
+// (BenchmarkRerankModelLoad) against 20.7ms for a single pair, so a per-search
+// session would roughly triple the cost of a one-candidate rerank — though
+// against a default pool of 100 at 2.17s it is only a couple of percent, so
+// this buys less than the earlier claim here ("far more than a forward pass")
+// implied.
+//
+// ONNX Runtime sessions are not safe for concurrent Run calls through this
+// binding, hence the mutex — the hub serves searches concurrently and would
+// otherwise race on the first two queries.
 type ONNXReranker struct {
 	mu        sync.Mutex
 	session   *ort.DynamicAdvancedSession
