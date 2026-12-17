@@ -9,7 +9,127 @@ below an install actually has.
 
 ## [Unreleased]
 
-_Nothing yet._
+### Fixed
+
+- **The documented cost of reranking was wrong in both directions, and is now
+  measured.** `docs/kg-cli-reference.md` described the cost as "one model forward
+  pass per candidate" and put the figure at "roughly 0.5–1.1s"; neither survived
+  measurement. The pool runs as a single batched pass, not one per candidate — but
+  the batch amortises the call rather than the compute, so per-candidate time is
+  flat at ~20ms from a pool of 1 to the cap of 100, and the cost is linear in the
+  pool regardless. The stated range also understated the common case: the pool is
+  5× the result limit capped at 100 and the default limit is 20, so an ordinary
+  `kg search` reranks the full 100 candidates and pays **2.17s**, not 1.1s. Two
+  source comments claiming batching is "where most of the speed comes from" and
+  that loading "costs far more than a forward pass" have been corrected against the
+  same numbers.
+
+### Added
+
+- **Benchmarks for the ONNX cross-encoder**, so the figures above have provenance
+  and can be re-measured (`src/kglib/rerank_bench_test.go`). They were the
+  repository's first benchmarks of any kind. The pool sweep reports ns/candidate
+  next to ns/op, which is what shows batching failing to amortise; the `maxLen`
+  sweep prices the padding, since `EncodePair` pads every pair to the model's full
+  context window — at a pool of 50, `maxLen` 64 scores in 0.11s where 512 takes
+  1.03s for the same candidates, making a tensor sized to the longest pair in the
+  batch the obvious open optimisation. Tokenization (15.6µs/pair) and model load
+  (47ms, once per process) are measured so they can be ruled out as suspects.
+  - A real cross-encoder is required and this repository ships none, so every
+    benchmark **skips** when no model is installed; `go test -bench .` stays green
+    without one. `KG_RERANK_BENCH_DIR` points them at a specific directory.
+  - **These measure cost, not benefit.** Whether reranking earns its forward passes
+    is a question about ranking quality, and `kg search-eval` below is what answers
+    it.
+
+- **`kg search-eval`, which scores the rankings against relevance judgements**, plus
+  `kglib.NDCGAtK`/`RecallAtK` and a 54-query graded judgement set at
+  `docs/eval/kg-judgments.json`. `kg search-compare` could only report how much a
+  ranking *moved*; nothing could report whether it got *better*. It runs the same
+  variants `search-compare` does — the functions the shipped search really calls —
+  so the report cannot describe a ranking nobody runs.
+  - **Reranking does earn its cost against the shipped default**, and it is the one
+    result that has held across every run: +0.137 mean nDCG@10 over `hybrid`, 20
+    wins to 4, sign test p=0.002 (and p=0.001 and p=0.017 in two earlier runs).
+  - **`bm25` versus `hybrid` is NOT stable and should not be quoted.** The same
+    comparison has read p=0.007, p=0.078 and p=0.011 across three runs of the same
+    judgement set against the same ranking. It straddles 0.05, so this graph cannot
+    presently settle whether the shipped default is behind BM25 alone.
+  - **The cause is corpus drift, which pinning `now` does not fix.** The recency
+    anchor is pinned, but the graph keeps changing -- hand-written notes added
+    between runs enter result sets, and `hybrid`'s mean has read 0.250, 0.222 and
+    0.187 with no ranking change at all. A reproducible number needs the corpus
+    pinned too (a snapshot, or an eval restricted to code-derived entities);
+    neither is implemented.
+  - **The paired statistics are computed by the tool, not by hand.** An earlier
+    version of this PR published an aggregate table from one run and sign tests
+    from a later one; because the corpus had drifted between them, the two
+    disagreed by 0.027 on every comparison involving the baseline. `search-eval`
+    now prints win/loss/tie and an exact two-sided sign test from the same loop as
+    the means, where `mean(A) - mean(B)` equals `mean(A - B)` by construction --
+    so the two can no longer disagree, and a disagreement would itself be the
+    signal that two runs got mixed.
+  - **The legs are complementary, and the aggregate hides it.** Per shape, the
+    vector leg is the BEST variant on prose, phrase and generic terms and by far
+    the worst on identifiers; the lexical legs are the mirror image. Stated as a
+    direction and not as magnitudes, deliberately: the direction has held across
+    every run while the magnitudes moved with the corpus, and the per-shape table
+    in `docs/kg-cli-reference.md` carries the figures from one run where they can
+    be regenerated together. An equal-weight fusion cannot express that: the
+    leg that is wrong for a query shape contributes placements at full weight
+    beside the leg that is right for it. Shape-aware weighting is the direction
+    this points; nothing was changed on the strength of 54 queries. A new
+    `vector` variant measures the leg on its own, which is what made this
+    visible — before it, a weak leg and a badly fused good one were
+    indistinguishable from outside.
+  - **Prose queries are not unanswerable after all**, which an earlier reading of
+    this data got wrong: every lexical leg scores 0.000 on them and the vector leg
+    reaches them. (Magnitude omitted for the reason above.)
+  - Judgements name deterministic entity IDs only; the loader **refuses** a file
+    naming a hand-written note's UUID, which is neither stable across a rewrite
+    nor the author's to publish.
+  - **The judgement file pins `now`, and an earlier published number is why.**
+    Recency is part of the shipped ranking and the anchor used to be "the newest
+    entity in the graph", so ANY write to the graph moved it. Between two runs of
+    this set with no ranking change at all, an unrelated note written by another
+    process moved `hybrid` from nDCG@10 0.226 to 0.202 and `bm25` vs `hybrid`
+    from p=0.007 to p=0.078. **The p=0.007 was published before the anchor was
+    pinned, and it was wrong** — the apparent "BM25 beats the shipped default"
+    result does not survive a reproducible measurement. A set with no `now` now
+    gets a warning in the report header.
+  - **What these numbers are not.** Both metrics are over the judged set rather
+    than the corpus, the judgements are one author's reading rather than an
+    independent annotation, and they cover code-derived entities only. Pinning
+    the anchor does not pin the corpus: notes added later still enter result
+    sets, so two runs compare strictly only against the same graph.
+  - **A falsified comment went with it.** `search-compare`'s query-set note
+    claimed camelCase identifiers are ones "BM25 cannot tokenize and only the
+    substring leg reaches". Measured false here: BM25 scores 0.811 on the 16
+    identifier queries against the substring leg's 0.619, and `fused` differs
+    from `bm25` on none of them.
+
+- **An external check of the reranker on a public dataset**
+  (`TestSWEbenchLiteRRReranking` plus `tools/swebench_rr_prep.py`), against
+  `mteb/SWEbenchLiteRR` (MIT): 274 GitHub issues, each with a pool of repository
+  functions. Given a 100-candidate pool containing the answer, the cross-encoder
+  pulls a relevant function onto a 10-row page for **94%** of queries
+  (recall@10 0.936, nDCG@10 0.869) where a random ordering of the same pool
+  manages 11%. The dataset is never committed and the test skips without it, so
+  CI is unaffected.
+  - **The dataset's own candidate order is an ORACLE, not a baseline**, and this
+    is worth knowing before building any harness on a BEIR-style set: all 274
+    `top_ranked` lists are in exact alphabetical order of corpus id, and the ids
+    encode their own label (`apositive_` sorts before `negative_`), so all 318
+    positives already sit in the first five slots and the given order scores a
+    perfect 1.0. Measuring against it would have produced a chart claiming the
+    reranker *destroys* ranking quality. The comparison is therefore against a
+    fixed-seed shuffle.
+  - **This cannot compare the cross-encoder against BM25 or the bi-encoder**: the
+    dataset ships no retrieval scores, so it is a floor comparison against
+    chance. The comparison against the real retrieval legs is the in-repo one
+    above, and it is the weaker of the two results. The queries are also issue
+    reports rather than developer search queries, so a win here is evidence about
+    issue localization.
 
 ## [v0.2.0] — 2026-12-14
 

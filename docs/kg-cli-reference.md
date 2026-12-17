@@ -1122,9 +1122,42 @@ BM25 and vector similarity cannot do: both score each side independently. It
 runs over a candidate pool several times the result limit and reorders it, so a
 result can be promoted from below the page into it.
 
-What it costs: one model forward pass per candidate. Measured on this
-repository's graph, reranking adds roughly 0.5–1.1s to a search depending on
-the pool size. Lower `KG_RERANK_POOL` to trade recall for latency.
+What it costs: the whole candidate pool runs as **one batched forward pass**
+over an `n × maxLen` tensor, not one pass per candidate. The cost is still
+linear in the pool, though, because the batch amortises the *call* and not the
+compute — per-candidate time is flat from a pool of 1 to the cap of 100.
+
+Measured with `ms-marco-MiniLM-L-6-v2` at its 512-token window, CPU ONNX
+Runtime, Apple M5 Max. Reproduce with `go test ./ -run '^$' -bench Rerank` in
+`src/kglib` (the benchmarks skip when no model is installed):
+
+| Pool | Added per search | Per candidate |
+|-----:|-----------------:|--------------:|
+|    5 |          0.10 s  |     20.1 ms   |
+|   10 |          0.20 s  |     19.8 ms   |
+|   25 |          0.50 s  |     20.1 ms   |
+|   50 |          1.04 s  |     20.8 ms   |
+|  100 |          2.17 s  |     21.7 ms   |
+
+**The default search pays the bottom row.** The pool is five times the result
+limit capped at 100, and the default limit is 20, so an ordinary `kg search`
+reranks the full 100 candidates. Lower `KG_RERANK_POOL` to trade recall for
+latency.
+
+Nearly all of that is padding rather than text. Every pair is padded to the
+model's full context window, so a twenty-token entity name costs exactly what a
+512-token document costs, and the time tracks `maxLen` almost proportionally:
+
+| `maxLen` | Pool of 50 | Per candidate |
+|---------:|-----------:|--------------:|
+|       64 |    0.11 s  |      2.2 ms   |
+|      128 |    0.21 s  |      4.3 ms   |
+|      256 |    0.45 s  |      9.0 ms   |
+|      512 |    1.03 s  |     20.6 ms   |
+
+Two things that are *not* the cost, measured so they can be ruled out:
+tokenization is 15.6 µs per pair, under 0.1% of a forward pass; and loading the
+model is 47 ms, paid once per process, less than a pool of 5 costs to score.
 
 Nothing is reported when no model is installed — that is the normal case. But a
 model that is present and *unusable* is reported on every search, because a
@@ -1136,6 +1169,150 @@ SentencePiece vocabulary (`bge-reranker-v2-m3`, any XLM-RoBERTa model) is
 refused by name rather than mis-tokenized — a tokenizer mismatch does not fail,
 it shifts every token id and the model returns confident scores for text it
 never saw.
+
+---
+
+### `kg search-eval`
+
+Score the rankings against relevance judgements.
+
+```bash
+kg search-eval --judgments docs/eval/kg-judgments.json
+kg search-eval --judgments docs/eval/kg-judgments.json --summary-only
+```
+
+`kg search-compare` reports how much a ranking *moved*; this reports whether it
+got *better*, which is the only thing that justifies a stage's cost. It runs the
+same variants `search-compare` does — the functions the shipped search actually
+calls — and scores each against labels, reporting nDCG@k and recall@k.
+
+**Does reranking earn its 2.17s?** Yes, and it is the one result here that holds
+up across repeated measurement. Every number below comes from a **single run** of
+`kg search-eval --judgments docs/eval/kg-judgments.json` (54 queries, 102 graded
+judgements, k=10, recency pinned by the file):
+
+| variant | nDCG@10 | recall@10 | vs `hybrid` | win–loss–tie | sign p |
+|---|---:|---:|---:|---:|---:|
+| `contains` | 0.204 | 0.336 | +0.017 | 12–9–33 | 0.664 |
+| `bm25` | 0.268 | 0.358 | +0.082 | 18–5–31 | 0.011 |
+| `fused` | 0.268 | 0.358 | +0.082 | 18–5–31 | 0.011 |
+| `hybrid` | 0.187 | 0.312 | — | — | — |
+| `rerank` | 0.323 | 0.389 | **+0.137** | **20–4–30** | **0.002** |
+| `vector` | 0.156 | 0.179 | −0.031 | 11–12–31 | 1.000 |
+| `legacy` | 0.259 | 0.352 | +0.072 | 14–6–34 | 0.115 |
+
+Both halves of that table come from the same loop, so the `vs hybrid` column and
+the paired mean are the same quantity — `mean(A) − mean(B)` equals `mean(A − B)`
+over one query set. **If they ever disagree, two runs got mixed**, which is how an
+earlier version of this section came to publish two different deltas for the same
+comparison.
+
+Read `win–loss–tie` as the sample size. Ties are queries both rankings scored
+identically, and on 54 queries they are most of them, so `rerank`'s 20–4 rests on
+24 informative queries rather than 54.
+
+#### What is stable, and what is not
+
+**`rerank` beats `hybrid` in every run taken so far** (p = 0.001, 0.017, 0.002).
+That is the claim this repository is willing to make.
+
+**`bm25` versus `hybrid` is not stable.** The same comparison has read p=0.007,
+p=0.078 and p=0.011 across three runs of the same judgement set against the same
+ranking. It straddles 0.05, so **this graph cannot presently settle whether the
+shipped default is behind BM25 alone** — and a single run that happens to land on
+either side of the line should not be quoted as if it had.
+
+The cause is corpus drift. Pinning `now` fixes the recency anchor, but the graph
+itself keeps changing: hand-written notes are added between runs, and they enter
+result sets. `hybrid`'s mean has read 0.250, 0.222 and 0.187 across those runs
+with no ranking change at all. A genuinely reproducible number needs the corpus
+pinned too — a snapshot, or an eval restricted to code-derived entities, neither of
+which is implemented.
+
+#### The legs are complementary, which the aggregate hides
+
+| shape | n | `contains` | `bm25` | `hybrid` | `vector` | `rerank` |
+|---|---:|---:|---:|---:|---:|---:|
+| generic | 8 | 0.135 | 0.126 | 0.042 | **0.243** | 0.133 |
+| identifier | 16 | 0.619 | **0.811** | 0.593 | 0.232 | **0.962** |
+| phrase | 10 | 0.004 | 0.011 | 0.000 | **0.110** | 0.051 |
+| prose | 20 | 0.000 | 0.020 | 0.013 | **0.083** | 0.025 |
+
+The vector leg is the **best** variant on prose, phrase and generic terms and the
+**worst** on identifiers; the lexical legs are the mirror image. This direction
+has held across every run even as the magnitudes moved, which is why it is stated
+as a direction and not a number. So the vector leg is complementary rather than
+weak, and an equal-weight fusion cannot express that: the leg that is wrong for a
+query shape places results at full weight beside the leg that is right for it.
+Shape-aware weighting is where this points; nothing has been changed on the
+strength of 54 drifting queries.
+
+It also corrects something: prose queries are **not** unanswerable here. Every
+lexical leg scores 0.000 on them; the vector leg reaches them.
+
+Two readings that are *not* available from these tables:
+
+- **Recall is not evidence about the model.** A reranker reorders a candidate
+  pool; it does not widen one. `rerank`'s higher recall@10 comes from scoring a
+  pool of 100 and returning the best 10 of it, so it is a pool-size effect.
+- **`fused` is not broken despite matching `bm25` exactly.** It is RRF over BM25
+  plus a substring tier pinned at `uniformRank: limit + 1`, strictly beneath every
+  BM25 rank, so it contributes only entities BM25 missed — and on these queries
+  those are unjudged. The result sets differ; the judged ranks do not. It also
+  means this set cannot discriminate the substring tier, and that the tier cannot
+  rescue a query where BM25 fills the page.
+
+
+
+#### A second check, on a public dataset
+
+`TestSWEbenchLiteRRReranking` in `src/kglib` scores the same cross-encoder
+against [`mteb/SWEbenchLiteRR`](https://huggingface.co/datasets/mteb/SWEbenchLiteRR)
+(MIT): 274 GitHub issues, each with a pool of repository functions, one of which
+the fixing patch touched. Prepare it with `tools/swebench_rr_prep.py`; the test
+**skips** when the prepared file is absent, so nothing here runs in CI. Each pool
+is truncated to 100 candidates, mirroring `rerankPoolMax`.
+
+| ordering   | nDCG@10 | recall@10 |
+|------------|--------:|----------:|
+| `given`    |  1.0000 |    1.0000 |
+| `shuffled` |  0.0538 |    0.1071 |
+| `reranked` |  0.8687 |    0.9361 |
+
+Read that as: **given a 100-candidate pool that contains the answer, the
+cross-encoder pulls a relevant function onto a 10-row page for 94% of queries,
+where a random ordering of the same pool manages 11%.**
+
+**Two limits, and the first one is a trap.** `given` is the dataset's own
+`top_ranked` order, and it is an **oracle, not a retrieval baseline**: all 274
+lists are in exact alphabetical order of corpus id, and the ids encode their own
+label (`apositive_…` sorts before `negative_…`), so all 318 positives already sit
+in the first five slots. Scoring it yields a perfect 1.0, and quoting it as a
+baseline would produce a chart claiming the reranker *destroys* ranking quality.
+Hence the `shuffled` arm. Second: because the dataset ships no retrieval scores,
+this measurement **cannot** compare the cross-encoder against BM25 or the
+bi-encoder — it is a floor comparison against chance. The comparison against our
+actual retrieval legs is the in-repo table above, and it is the weaker result of
+the two.
+
+Also note what the queries are: **GitHub issue reports, not developer search
+queries** — tracebacks, repro snippets, version strings. A win here is evidence
+about issue localization, which transfers to `kg search`'s workload by argument
+rather than by measurement.
+
+**What the numbers are worth.** Both metrics are computed over the **judged set,
+not the corpus**: an entity nobody labelled counts as irrelevant whether or not
+it is. So compare variants within one file and never quote an absolute as though
+it described the graph. The judgements in this repository were written by one
+author reading the code, not independently annotated or validated by a second
+judge — enough to rank the variants against each other, not enough to publish as
+a benchmark. The set covers code-derived entities only.
+
+Judgements name deterministic entity IDs (`function:src/kglib/rrf.go:FuseRankedLists`),
+graded 3 (the answer) to 0 (judged, not relevant). They may **not** name the
+UUIDs of hand-written notes, and the loader refuses a file that does: those IDs
+are minted per row, so the judgement silently stops matching once the note is
+rewritten, and a note's content is its author's rather than public source.
 
 ---
 

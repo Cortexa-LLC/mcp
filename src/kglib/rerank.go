@@ -15,8 +15,9 @@ import (
 // query and the document independently and compares the two points, so each
 // side is compressed to a fixed vector with no knowledge of the other. A
 // cross-encoder sees the pair together and can answer the question the other
-// two cannot: does THIS text answer THIS query. That costs a forward pass per
-// candidate, which is why it reranks a short list instead of searching.
+// two cannot: does THIS text answer THIS query. The pool is scored in one
+// batched forward pass, but that pass costs time linear in the pool, which is
+// why it reranks a short list instead of searching.
 //
 // It also solves, directly, the problem the vector-population split works
 // around: scores from a cross-encoder are comparable across candidates by
@@ -45,9 +46,11 @@ type Reranker interface {
 // a constant, and it is deliberately not tuned here against a corpus of one.
 const rerankPoolDefault = 5
 
-// rerankPoolMax caps how many candidates get a forward pass, however large the
-// limit is, because the cost is one model pass per candidate and a caller
-// asking for 200 results should not silently buy 1000 of them.
+// rerankPoolMax caps how many candidates get scored, however large the limit
+// is. The cost is linear in the pool — the whole pool is one batched forward
+// pass, but its per-candidate time is flat at ~20ms from a pool of 1 to this
+// cap (BenchmarkRerankPool) — so a caller asking for 200 results should not
+// silently buy 1000 candidates' worth of scoring.
 //
 // It does NOT bound how many results come back. The page size is the caller's
 // limit; this is only the budget for scoring it. Conflating the two meant a

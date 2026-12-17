@@ -53,11 +53,16 @@ const onnxDefaultSeqLen = 512
 
 // ONNXReranker runs a cross-encoder in this process.
 //
-// One session is created and reused: loading a model costs far more than a
-// forward pass, so a per-search session would make reranking look slow when
-// what is slow is the loading. ONNX Runtime sessions are not safe for
-// concurrent Run calls through this binding, hence the mutex — the hub serves
-// searches concurrently and would otherwise race on the first two queries.
+// One session is created and reused. Loading costs 47ms
+// (BenchmarkRerankModelLoad) against 20.7ms for a single pair, so a per-search
+// session would roughly triple the cost of a one-candidate rerank — though
+// against a default pool of 100 at 2.17s it is only a couple of percent, so
+// this buys less than the earlier claim here ("far more than a forward pass")
+// implied.
+//
+// ONNX Runtime sessions are not safe for concurrent Run calls through this
+// binding, hence the mutex — the hub serves searches concurrently and would
+// otherwise race on the first two queries.
 type ONNXReranker struct {
 	mu        sync.Mutex
 	session   *ort.DynamicAdvancedSession
@@ -167,11 +172,21 @@ func (r *ONNXReranker) Model() string { return "onnx:" + r.model }
 
 // Rerank scores every (query, document) pair.
 //
-// The pairs run as one batch. A batch of n is one forward pass over an
-// n×maxLen tensor rather than n passes, which is where most of the speed of a
-// small cross-encoder comes from — and it is the reason the rerank pool is
-// capped: the tensor is allocated in full, so a pool of 1000 at 512 tokens is
-// a 2MB int64 allocation per input before any compute.
+// The pairs run as one batch: a batch of n is one forward pass over an
+// n×maxLen tensor rather than n separate passes. That amortises the CALL, not
+// the compute — measured per-candidate time is flat at ~20ms from a pool of 1
+// to the cap of 100 (BenchmarkRerankPool), so a search's rerank cost is linear
+// in the pool however it is batched. Do not read the single Run call as a
+// reason the pool is cheap.
+//
+// It is also the reason the pool is capped: the tensor is allocated in full,
+// so a pool of 1000 at 512 tokens is a 2MB int64 allocation per input before
+// any compute.
+//
+// Every pair is padded to maxLen, so cost tracks the model's context window
+// and not the documents: at a pool of 50, maxLen 64 scores in 0.11s where
+// maxLen 512 takes 1.03s for the same candidates (BenchmarkRerankMaxSeqLen).
+// Sizing the tensor to the longest pair in the batch is the open optimisation.
 func (r *ONNXReranker) Rerank(ctx context.Context, query string, documents []string) ([]float64, error) {
 	if len(documents) == 0 {
 		return nil, nil

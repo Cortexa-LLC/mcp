@@ -43,8 +43,8 @@ type SearchConfig struct {
 	// Reranker, when set, re-scores the fused candidates by reading their text
 	// instead of comparing vectors. Nil means no reranking, which is the
 	// default: a cross-encoder is a model the caller has to supply and pay a
-	// forward pass per candidate for, so it is opt-in per search rather than
-	// something a Store carries.
+	// batched forward pass over the whole candidate pool for, so it is opt-in
+	// per search rather than something a Store carries.
 	//
 	// A reranker that fails does not fail the search. See rerank.
 	Reranker Reranker
