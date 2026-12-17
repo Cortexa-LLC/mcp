@@ -4,108 +4,141 @@ import (
 	"testing"
 )
 
-// A CHARACTERISATION test for a known defect, not a specification of desired
-// behaviour. It fails if the defect is fixed, and that is the point: the fix is
-// a ranking change that needs its own measurement, so it should have to come
-// past this test deliberately rather than silently.
+// Routing picks a leg to trust for a query; reachOnly is what makes that choice
+// stick. These two tests pin its two halves, which pull in opposite directions
+// and are both required:
 //
-// THE DEFECT. Routing sends a natural-language query to the vector ranking and
-// collapses the lexical legs to one rank beneath it, which fusedHybridSearch
-// describes as supplying "reach, not order". That holds for a lexical-ONLY
-// entity, which cannot displace a vector hit at 8:1. It does not hold for an
-// entity in BOTH, because RRF sums across legs: the entity collects the vector
-// term AND the lexical bonus.
+//   - ORDER. The leg routing trusted decides the page. A subordinate leg must
+//     not reorder it, including by agreeing with it.
+//   - REACH. A subordinate leg still contributes entities no dominant leg
+//     found, beneath them. This is the whole reason the losing leg is held at
+//     weight 1 rather than switched off, and it is the case for routing being
+//     the default at all (recall@20 0.558 against equal-weight fusion's 0.372).
 //
-// The bonus is large against the spread it competes in. One lexical leg
-// contributes 1/(rrfK+fetch+1) = 1/81 = 0.0123, while the vector leg's entire
-// twenty ranks span 8/61 - 8/80 = 0.0311. At 40% of the whole spread, one
-// lexical match promotes an entity past seven better vector matches.
-//
-// Measured consequence: on the judged set's six generic queries this scores
-// 0.175 nDCG@20 where ranking the same candidates by similarity alone scores
-// 0.377. See "The lexical tier reorders the vector page" in
-// docs/kg-cli-reference.md.
-func TestRoutedLexicalBonusReordersTheVectorPage(t *testing.T) {
-	store := bm25Store(t)
-	if err := store.EnsureFTSIndexes(); err != nil {
-		t.Fatalf("EnsureFTSIndexes: %v", err)
-	}
-	const pid = "p"
+// Before reachOnly, only the second held. RRF sums across legs, so an entity in
+// both a lexical and the vector leg collected both terms: one lexical leg
+// contributes 1/81 = 0.0123 where the vector leg's whole twenty ranks span
+// 8/61 - 8/80 = 0.0311, so a single match promoted an entity past seven better
+// vector matches. The weight ratio bounds DISPLACEMENT by a subordinate-only
+// entity and says nothing about AGREEMENT, which was the axis that moved.
 
-	// Six entities on a widening arc from the query vector, so their similarity
-	// order is their creation order and nothing else decides it. Prose is
-	// deliberately free of the query's tokens, so none of them matches
-	// lexically...
-	type seed struct {
-		name  string
-		prose string
-		theta float64
-	}
-	seeds := []seed{
-		{"alpha", "the nearest neighbour by cosine", 0.00},
-		{"bravo", "second nearest by cosine", 0.05},
-		{"charlie", "third nearest by cosine", 0.10},
-		// ...except this one, which carries the query's own word. It sits at
-		// vector rank 4, comfortably inside the seven-rank promotion window.
-		{"delta", "a note about marmalade", 0.15},
-		{"echo", "fifth nearest by cosine", 0.20},
-		{"foxtrot", "sixth nearest by cosine", 0.25},
-	}
-
+// seedArc builds entities on a widening arc from the query vector, so their
+// similarity order is their declaration order and nothing else decides it.
+func seedArc(t *testing.T, store *Store, pid string, seeds []struct {
+	name  string
+	prose string
+	theta float64
+},
+) {
+	t.Helper()
 	for _, sd := range seeds {
 		e := addTopic(t, store, sd.name, sd.prose, pid)
 		if err := store.SetEmbedding(e.ID, pid, unitVec(sd.theta)); err != nil {
 			t.Fatalf("SetEmbedding(%s): %v", sd.name, err)
 		}
 	}
+}
+
+// ORDER: an entity that matches lexically must not be promoted above entities
+// strictly closer to the query vector, on a route documented to be ordered by
+// that vector.
+func TestRoutedPageKeepsTheTrustedLegsOrder(t *testing.T) {
+	store := bm25Store(t)
+	if err := store.EnsureFTSIndexes(); err != nil {
+		t.Fatalf("EnsureFTSIndexes: %v", err)
+	}
+	const pid = "p"
+
+	seedArc(t, store, pid, []struct {
+		name  string
+		prose string
+		theta float64
+	}{
+		{"alpha", "the nearest neighbour by cosine", 0.00},
+		{"bravo", "second nearest by cosine", 0.05},
+		{"charlie", "third nearest by cosine", 0.10},
+		// Carries the query's own word, at vector rank 4 -- inside the seven-rank
+		// window the old bonus could promote through.
+		{"delta", "a note about marmalade", 0.15},
+		{"echo", "fifth nearest by cosine", 0.20},
+		{"foxtrot", "sixth nearest by cosine", 0.25},
+	})
 
 	query := unitVec(0)
+	const q = "marmalade preserve recipe"
+	if shape := ClassifyQuery(q); shape != ShapeNatural {
+		t.Fatalf("ClassifyQuery(%q) = %v, want ShapeNatural", q, shape)
+	}
 
-	// The ranking routing CLAIMS to deliver for a natural-language query: the
-	// merged vector order, by similarity.
+	// The order routing promises to deliver, from the same candidates.
 	pure, err := store.VectorSearchFiltered(pid, query, 20, SearchFilter{})
 	if err != nil {
 		t.Fatalf("VectorSearchFiltered: %v", err)
 	}
-	if len(pure) < 4 {
-		t.Fatalf("vector search returned %d results, want the seeded page", len(pure))
-	}
-
-	// Two spaces make it ShapeNatural, so this is the routed-to-vectors path.
-	const q = "marmalade preserve recipe"
-	if shape := ClassifyQuery(q); shape != ShapeNatural {
-		t.Fatalf("ClassifyQuery(%q) = %v, want ShapeNatural — this test is about "+
-			"the natural-language route", q, shape)
-	}
-
 	routed, err := store.HybridSearch(pid, q, query, DefaultSearchConfig())
 	if err != nil {
 		t.Fatalf("HybridSearch: %v", err)
 	}
-	if len(routed) == 0 {
-		t.Fatal("no routed results")
+	if len(pure) < 6 || len(routed) < 6 {
+		t.Fatalf("got %d pure and %d routed results, want the six seeded entities",
+			len(pure), len(routed))
 	}
 
-	// The defect, stated as the property rather than as a rank number: the
-	// lexical matcher outranks entities that are strictly closer to the query
-	// vector, on a route documented to be ordered by that vector.
-	if routed[0].Entity.Name != "delta" {
-		t.Errorf("routed top hit = %q (page %v); want %q.\n"+
-			"If this now fails because the lexical bonus no longer reorders the "+
-			"vector page, the defect is FIXED — re-measure the generic shape in "+
-			"kg search-eval and replace this characterisation test with a "+
-			"specification of the new order.",
-			routed[0].Entity.Name, names(routed), "delta")
+	for i := 0; i < 6; i++ {
+		if routed[i].Entity.Name != pure[i].Entity.Name {
+			t.Fatalf("routed page = %v\n      similarity order = %v\n"+
+				"first divergence at %d: a subordinate leg reordered the leg "+
+				"routing trusted", names(routed), names(pure), i)
+		}
+	}
+}
+
+// REACH: an entity only the subordinate leg can see still reaches the page,
+// beneath everything the trusted leg found. Removing the id is what preserves
+// this; zeroing the weight would have taken it away.
+func TestRoutedPageStillReachesLexicalOnlyEntities(t *testing.T) {
+	store := bm25Store(t)
+	if err := store.EnsureFTSIndexes(); err != nil {
+		t.Fatalf("EnsureFTSIndexes: %v", err)
+	}
+	const pid = "p"
+
+	seedArc(t, store, pid, []struct {
+		name  string
+		prose string
+		theta float64
+	}{
+		{"alpha", "the nearest neighbour by cosine", 0.00},
+		{"bravo", "second nearest by cosine", 0.05},
+		{"charlie", "third nearest by cosine", 0.10},
+	})
+
+	// No vector at all, so no vector leg can ever find it. Only the lexical legs
+	// can, and only because it carries the query's word.
+	addTopic(t, store, "unvectored", "a note about marmalade", pid)
+
+	routed, err := store.HybridSearch(pid, "marmalade preserve recipe", unitVec(0),
+		DefaultSearchConfig())
+	if err != nil {
+		t.Fatalf("HybridSearch: %v", err)
 	}
 
-	// And the thing the fused path's own comment asserts, which this does not
-	// contradict: a lexical-ONLY entity still cannot displace a vector hit. Here
-	// every entity has a vector, so the check that matters is that "delta" was
-	// promoted by AGREEMENT rather than by the lexical leg outranking anything:
-	// it must appear above where similarity alone puts it, not at the bottom.
-	if pure[0].Entity.Name != "alpha" {
-		t.Errorf("similarity order starts with %q, want %q — the seeds' arc did "+
-			"not produce the intended vector ranking, so the promotion above is "+
-			"not evidence of anything", pure[0].Entity.Name, "alpha")
+	at := -1
+	for i, r := range routed {
+		if r.Entity.Name == "unvectored" {
+			at = i
+			break
+		}
+	}
+	if at < 0 {
+		t.Fatalf("routed page = %v; %q is absent. Stripping it from the "+
+			"subordinate leg took its REACH with it, which is the failure mode "+
+			"reachOnly exists to avoid -- an entity no dominant leg can find "+
+			"must still be findable", names(routed), "unvectored")
+	}
+	if at < 3 {
+		t.Errorf("routed page = %v; %q is at %d, above entities the trusted leg "+
+			"ranked — reach must sit BENEATH the winner, not inside it",
+			names(routed), "unvectored", at)
 	}
 }

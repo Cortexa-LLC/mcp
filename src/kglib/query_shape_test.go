@@ -194,19 +194,59 @@ func TestShapeRoutingWiresTheLegsItClaims(t *testing.T) {
 		if len(got) == 0 {
 			t.Fatal("no results")
 		}
-		mt := got[0].MatchType
 		// Assert the SPLIT legs are present, which is the positive form. An
 		// earlier version of this checked that legVectorMerged was absent by
 		// testing for `"vector+"` or exact equality — and "bm25+vector" contains
 		// neither, so an inverted classifier that routed EVERY query to the
 		// merged ranking passed it. A negative assertion about one leg name is
 		// not the same as a positive one about the two that should be there.
-		if !strings.Contains(mt, legVectorName) && !strings.Contains(mt, legVectorProse) {
-			t.Errorf("MatchType = %q, want %q or %q — a symbol query must keep the "+
-				"populations ranked separately, not merged",
-				mt, legVectorName, legVectorProse)
+		//
+		// OBSERVED ON A VECTOR-ONLY ENTITY, not on the top hit. reachOnly strips
+		// a subordinate leg's id when a dominant leg already ranked it, so on a
+		// symbol query the top hit — reachable by both sides — now reports its
+		// lexical legs alone. That is the routing working, not the wiring
+		// missing: a subordinate leg is supposed to contribute nothing to an
+		// entity the trusted leg found. The only place a subordinate leg can
+		// still be OBSERVED is an entity nothing else reached, which is what
+		// this seeds. Reading the top hit instead would make this test fail
+		// whenever reach-only semantics are correct.
+		vecOnly, err := store.CreateEntity("zzzNoSharedTokens", "function", pid)
+		if err != nil {
+			t.Fatalf("CreateEntity: %v", err)
 		}
-		if !strings.Contains(mt, legBM25) && !strings.Contains(mt, legContains) {
+		if err := store.SetEmbedding(vecOnly.ID, pid, unitVec(0.02)); err != nil {
+			t.Fatalf("SetEmbedding: %v", err)
+		}
+
+		got, err = routed("checkEmbedModel")
+		if err != nil {
+			t.Fatalf("HybridSearch: %v", err)
+		}
+
+		var sawSplit bool
+		for _, r := range got {
+			if strings.Contains(r.MatchType, legVectorName) ||
+				strings.Contains(r.MatchType, legVectorProse) {
+				sawSplit = true
+			}
+			// The inverted-classifier guard, and the reason this loop reads
+			// every row rather than one: if a symbol query were routed to the
+			// merged ranking, that leg would be DOMINANT and would name itself
+			// on whatever it ranked.
+			if strings.Contains(r.MatchType, legVectorMerged) {
+				t.Errorf("MatchType = %q on %q — a symbol query reached the MERGED "+
+					"vector ranking, so the classifier or the route is inverted",
+					r.MatchType, r.Entity.Name)
+			}
+		}
+		if !sawSplit {
+			t.Errorf("no %q or %q leg anywhere in %v — a symbol query must keep the "+
+				"populations ranked separately, and a vector-only entity is where "+
+				"that is visible", legVectorName, legVectorProse, names(got))
+		}
+
+		if mt := got[0].MatchType; !strings.Contains(mt, legBM25) &&
+			!strings.Contains(mt, legContains) {
 			t.Errorf("MatchType = %q, want a lexical leg — a symbol query is routed to "+
 				"the lexical side", mt)
 		}

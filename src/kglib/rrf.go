@@ -262,3 +262,56 @@ func FuseRankedLists(lists []RankedList, limit int) []*SearchResult {
 	}
 	return fused
 }
+
+// reachOnly strips from the SUBORDINATE legs every entity a dominant leg
+// already ranked, so the subordinate ones contribute reach without reordering
+// the winner's page.
+//
+// This is what "reach, not order" always meant, and what the weight alone could
+// not deliver. RRF sums across legs, so an entity present in both a dominant and
+// a subordinate leg collected both terms. One subordinate leg contributes
+// 1/(rrfK+uniformRank) = 1/81 = 0.0123 against a dominant leg whose entire
+// twenty ranks span 8/61 - 8/80 = 0.0311 -- 40% of the whole spread, enough to
+// promote an entity past seven better matches, or fifteen when two subordinate
+// legs agree. The weight ratio bounds DISPLACEMENT by a subordinate-only entity
+// and says nothing about AGREEMENT, which is the axis that was moving.
+//
+// Removing the id rather than zeroing the weight is the point: a weight of zero
+// would take the leg's reach with it, and reach is the whole case for keeping
+// the losing leg at all. An entity only the subordinate leg can see still
+// reaches the page, beneath everything the dominant leg found. An entity both
+// found keeps exactly its dominant rank.
+//
+// Applied only under ShapeRouting. Equal-weight fusion has no dominant leg, so
+// there is nothing to protect and agreement across legs is the ranking's
+// intended signal there -- see TestFusedSearchPrefersAgreementAcrossPopulations,
+// which pins that and must keep passing.
+func reachOnly(legs []rrfLeg, dominantWeight float64) {
+	ranked := make(map[string]struct{})
+	for _, leg := range legs {
+		if leg.weight != dominantWeight {
+			continue
+		}
+		for _, id := range leg.ids {
+			ranked[id] = struct{}{}
+		}
+	}
+	if len(ranked) == 0 {
+		return
+	}
+
+	for i := range legs {
+		if legs[i].weight == dominantWeight {
+			continue
+		}
+		// A fresh slice rather than a filter in place: these id lists are built
+		// by the leg constructors and must not be mutated underneath them.
+		kept := make([]string, 0, len(legs[i].ids))
+		for _, id := range legs[i].ids {
+			if _, dup := ranked[id]; !dup {
+				kept = append(kept, id)
+			}
+		}
+		legs[i].ids = kept
+	}
+}

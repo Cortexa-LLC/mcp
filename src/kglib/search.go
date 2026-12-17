@@ -870,6 +870,13 @@ func (s *Store) fusedHybridSearch(projectID, query string, queryEmbedding []floa
 		}
 	}
 
+	// Routing picked a leg to trust; this is what makes that choice stick. The
+	// subordinate legs keep their reach and lose their ability to reorder the
+	// winner, which the weight ratio alone did not achieve -- see reachOnly.
+	if config.ShapeRouting {
+		reachOnly(legs, routedStrongWeight)
+	}
+
 	return s.fuseAndAttachObservations(legs, entities, projectID, config)
 }
 
