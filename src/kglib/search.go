@@ -38,24 +38,33 @@ type SearchConfig struct {
 	// natural-language query to the merged vector ranking. See ClassifyQuery
 	// for the measurement that motivates it and for what the rule gets wrong.
 	//
-	// OPT-IN, despite measuring better. At the shipped page size of 20 against
-	// the judged set, routing scores nDCG@20 of 0.347 against equal-weight
-	// fusion's 0.235 — 20 wins to 1, sign test p=0.000 — with recall@20 of
-	// 0.558 against 0.372. At a page of 10 it is 0.358 against 0.255, 15-0,
-	// also p=0.000; the only variant significant at both depths.
+	// ON BY DEFAULT since 2026-12-17, by the repository owner's explicit
+	// decision. At the shipped page size of 20 against the judged set, routing
+	// scores nDCG@20 of 0.347 against equal-weight fusion's 0.235 — 20 wins to
+	// 1, sign test p=0.000 — with recall@20 of 0.558 against 0.372. At a page
+	// of 10 it is 0.358 against 0.255, 15-0, also p=0.000; the only variant
+	// significant at both depths.
 	//
-	// It is still off by default because turning it on fails four tests in
-	// this package, and those tests are right. Three pin that the two vector
-	// populations are ranked separately, named separately, and rewarded for
-	// agreeing (see projectIndex), which the routed path discards by merging
-	// them; one pins that explicit leg weights reach distinct legs, which
-	// routing overrides by design.
+	// WHAT THE FLIP COST, recorded because the previous comment was right that
+	// it is not a one-line change. Four tests in this package fail under a
+	// routed default, and they were right then and are right now. Three pin
+	// that the two vector populations are ranked separately, named separately,
+	// and rewarded for agreeing (see projectIndex), which the routed path
+	// discards by merging them; one pins that explicit leg weights reach
+	// distinct legs, which routing overrides by design.
 	//
-	// So defaulting this on is not a flag flip, it is replacing a documented
-	// design that has its own measurement behind it — and the evidence for
-	// replacing it is 39 queries judged by one author on one corpus. That is
-	// enough to ship the capability and recommend it. It is not enough to
-	// reverse those tests unilaterally.
+	// None of the four were weakened or deleted. Each now sets ShapeRouting
+	// false explicitly, which is what they always meant: they test the FUSED
+	// design, which is still reachable, still correct, and still what a caller
+	// gets by asking for it. A test that says which ranking it is about is
+	// strictly better than one that inherited it from a default.
+	//
+	// What has NOT changed is the strength of the evidence: 39 queries judged
+	// by one author on one corpus, which is enough to choose a default and not
+	// enough to publish. If that default is ever revisited, the thing to
+	// re-measure is the per-SHAPE table rather than the aggregate — routing
+	// wins by being right about query shape, so a corpus whose queries skew to
+	// one shape would move the aggregate without the mechanism changing at all.
 	//
 	// Two things this comment used to say and no longer can. It claimed routing
 	// also "gates the reranker on the same classification" and saved its cost on
@@ -123,6 +132,7 @@ func DefaultSearchConfig() SearchConfig {
 		VectorWeight:  1.0,
 		RecencyWeight: 0.1,
 		Limit:         20,
+		ShapeRouting:  true,
 	}
 }
 

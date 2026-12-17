@@ -127,23 +127,33 @@ func compareVariants() []compareVariant {
 			// queries", which was true when written and is not now: the commit
 			// after it deletes the model. Routing no longer gates anything.
 			//
-			// Carries the flag explicitly because ShapeRouting is opt-in, so
-			// "hybrid" -- documented to follow the shipped default, whatever it
-			// currently is -- is still equal-weight fusion and remains the
-			// baseline this is measured against. If the default is ever flipped
-			// this variant inverts rather than disappears: it becomes
-			// ShapeRouting=false under a name saying so, because comparing the
-			// default against itself measures nothing.
+			// THIS VARIANT HAS INVERTED, exactly as the note it replaces said it
+			// would. Routing became the shipped default on 2026-12-17, and
+			// "hybrid" is documented to follow the shipped default whatever it
+			// currently is -- so a variant that set ShapeRouting=true would now
+			// be comparing the default against itself, which measures nothing.
 			//
-			// Goes last in the slice regardless of where it belongs
-			// conceptually, because inserting it would reorder every existing
-			// report -- the same reason "vector" was appended rather than
-			// inserted.
-			name:     "routed",
+			// So it carries ShapeRouting=FALSE and is named for what it now is:
+			// equal-weight fusion, the previous default, kept measurable after
+			// it stopped being the default. That is the same role "legacy" plays
+			// for the pre-fusion ranking, and it is kept for the same reason --
+			// a default nobody can still measure the alternative to is a default
+			// nobody can revisit.
+			//
+			// Read the sign of its delta accordingly: "unrouted" scoring BELOW
+			// hybrid is the flip working, where "routed" scoring above hybrid
+			// used to be the same fact stated the other way round.
+			//
+			// Keeps the last slot it held under the old name rather than moving
+			// to sit beside "fused" where it now belongs conceptually, because
+			// reordering the slice reorders every existing report and makes a
+			// before/after diff unreadable -- the same reason it went last to
+			// begin with.
+			name:     "unrouted",
 			needsFTS: true,
 			run: func(s *kglib.Store, p, q string, n int, cfg kglib.SearchConfig) ([]*kglib.SearchResult, error) {
 				cfg.Limit = n
-				cfg.ShapeRouting = true
+				cfg.ShapeRouting = false
 				qv := knowledge.SearchEmbedding(s, p, q)
 				return s.HybridSearch(p, q, qv.Vector, qv.Apply(cfg))
 			},

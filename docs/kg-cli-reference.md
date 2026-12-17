@@ -1328,9 +1328,13 @@ If the legs are complementary, the question is not how to blend them but which
 one to trust for a given query. `SearchConfig.ShapeRouting` does that: it
 classifies the query, sends a symbol query to the lexical legs and a
 natural-language query to the merged vector ranking, and keeps the losing leg as
-reach beneath the winner. It is **opt-in** — `SearchConfig.ShapeRouting`,
-measured here as the `routed` variant — for the reason at the end of this
-section.
+reach beneath the winner. It is **the default** since 2026-12-17 —
+`SearchConfig.ShapeRouting`, which `DefaultSearchConfig` now sets — so `kg
+search`, the MCP `search_knowledge` and `get_preflight_context` tools and the
+hub endpoint all route. The variant that measures the alternative is now named
+`unrouted` and carries `ShapeRouting=false`; tables below written before the
+flip call it `routed` and measure the same comparison with the sign reversed.
+See [What the flip cost](#what-the-flip-cost) at the end of this section.
 
 (Routing originally gated the cross-encoder to symbol queries too. That is what
 made the model's removal measurable, and it is history rather than behaviour —
@@ -1410,29 +1414,64 @@ disproved: cutting the pool to the page barely moved it and cost accuracy
 overall. The cause is unidentified and is recorded as open rather than guessed at
 on six queries.
 
-**Why it is not the default, despite the numbers.** Turning `ShapeRouting` on in
-`DefaultSearchConfig` failed eight tests in `kglib`, and those tests were right.
-Four pinned cross-encoder mechanics and went with the reranker. **Four remain**:
-three pin that the two vector populations are ranked separately, named
-separately, and rewarded for agreeing, and one pins that explicit leg weights
-reach distinct legs. Routing discards the first three by merging the populations
-and overrides the fourth by design.
+#### What the flip cost
 
-So flipping the default is not a flag change, it is replacing a documented design
-that has its own measurement behind it — and the case for replacing it is 54
-queries judged by one author against one corpus. That is enough to ship the
-capability, measure it honestly and recommend it. It is not enough to reverse
-those tests on its own authority. Doing so is a deliberate follow-up with its own
-evidence, starting with a judged set this package's author did not write.
+**It is now the default, by the repository owner's decision on 2026-12-17 — and
+the case for it is RECALL, not nDCG.** State it that way round, because the
+aggregate nDCG win does not survive contact with a significance test.
 
-**Routing is what made the cross-encoder's removal measurable.** Routing first
-shipped with the model gated to symbol queries, where it was worth 0.957 against
-the lexical legs' 0.811 and was skipped on the three shapes where the vector
-ranking beat it outright. With that gate in place its marginal contribution was
-+0.047 nDCG@20 and **+0.000 recall** — it reordered pages it could not widen. That
-is the measurement the removal rests on; see
-[Reranking: removed](#reranking-removed). The `routed` figures above are
-post-removal, with no model involved at all.
+| variant | nDCG@20 | recall@20 | sign p vs default |
+|---|---:|---:|---:|
+| **routed (default)** | 0.339 | **0.545** | — |
+| `vector` | 0.319 | 0.464 | 0.345 |
+| `legacy` | 0.326 | 0.415 | 0.265 |
+| `bm25` / `fused` | 0.258 | 0.410 | 0.362 |
+| `unrouted` | 0.234 | 0.346 | **0.000** |
+| `contains` | 0.180 | 0.350 | **0.001** |
+
+On nDCG the judged set separates the default from only two variants, and both of
+those are worse. `vector` at −0.021 (p=0.345) and `legacy` at −0.014 (p=0.265)
+are **indistinguishable from it**, so "routing ranks best" is not a claim this
+set supports. What it does support is "routing beats equal-weight fusion"
+(p=0.000), which is a narrower statement about the thing it replaced.
+
+Recall is where the default earns its place, and that advantage is structural
+rather than measured: routing holds the losing leg at weight 1 instead of
+switching it off, so an entity only the suppressed leg can see stays on the page
+rather than becoming unreachable. Reordering cannot recover recall — that is the
+same argument that retired the cross-encoder, applied to the leg weights.
+
+A corollary worth stating plainly: the flip is only worth anything on a graph
+that HAS vectors. With none, `routeToVectors` is false for want of a query
+vector, `lexicalLegs` takes one weight for both lexical legs, and
+`scores[id] += weight/(rrfK+rank)` then scales every surviving leg by the same
+constant — a uniform scaling, which preserves order exactly. Routing is a
+**provable no-op on an unembedded graph**, so it is worth nothing without the
+write-time embedding that makes vectors reliably present.
+
+The rest of this section is the cost, and the argument it replaces was right
+about all of it.
+
+Turning `ShapeRouting` on in `DefaultSearchConfig` failed eight tests in `kglib`,
+and those tests were right. Four pinned cross-encoder mechanics and went with the
+reranker. **Four remained**: three pin that the two vector populations are ranked
+separately, named separately, and rewarded for agreeing, and one pins that
+explicit leg weights reach distinct legs. Routing discards the first three by
+merging the populations and overrides the fourth by design.
+
+All four failed on the flip, and none was weakened or deleted. Each now sets
+`ShapeRouting = false` explicitly, which is what each always meant: they test the
+**fused** design, which is still reachable, still correct, and still what a
+caller gets by asking for it. A test that names the ranking it is about is better
+than one that inherited it from a default — which is the one durable improvement
+the flip produced.
+
+What did **not** change is the strength of the evidence. It remains 39 queries
+judged by one author against one corpus, which is enough to choose a default and
+not enough to publish. So the per-shape table is the thing to re-measure if the
+default is ever revisited: routing wins by being right about query *shape*, and a
+corpus whose queries skew to one shape would move the aggregate without the
+mechanism changing at all.
 
 #### Equal-weight fusion loses to both of its own legs
 

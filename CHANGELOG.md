@@ -11,6 +11,39 @@ below an install actually has.
 
 ### Changed
 
+- **Query-shape routing is now the default** (`SearchConfig.ShapeRouting`), so `kg
+  search`, the MCP `search_knowledge` and `get_preflight_context` tools and the hub
+  endpoint route a symbol query to the lexical legs and a natural-language query to the
+  merged vector ranking, instead of fusing every leg at equal weight.
+  - **The case for it is RECALL, not nDCG.** recall@20 rises from 0.372 to 0.558. On
+    nDCG the judged set separates the default from only two variants and both are worse
+    -- `vector` at -0.021 (p=0.345) and `legacy` at -0.014 (p=0.265) are
+    *indistinguishable* from it. So the supported claim is "routing beats equal-weight
+    fusion" (p=0.000), not "routing ranks best". Recall is what reordering cannot
+    recover, which is the same argument that retired the cross-encoder.
+  - **Equal-weight fusion was structurally broken on two shapes**, not merely behind:
+    it scores 0.000 nDCG@20 on generic terms and 0.000 on phrases, where the lexical
+    legs alone score 0.192 and 0.017. Fusing a leg that is wrong for a query at full
+    weight beside the leg that is right for it costs more than either leg alone.
+  - **Four tests in `kglib` failed on the flip, and all four were right.** None was
+    weakened or deleted: each now sets `ShapeRouting = false` explicitly, which is what
+    each always meant. Three pin that the two vector populations are ranked separately,
+    named separately and rewarded for agreeing; one pins that explicit leg weights
+    reach distinct legs, which routing overrides by design. They test the FUSED design,
+    which is still reachable and still correct. A test that names the ranking it is
+    about is better than one that inherited it from a default.
+  - **It is worth nothing on a graph with no vectors.** `routeToVectors` is false for
+    want of a query vector, `lexicalLegs` takes one weight for both lexical legs, and
+    RRF then scales every surviving leg by the same constant -- a uniform scaling,
+    which preserves order exactly. Routing is a provable no-op on an unembedded graph,
+    so it depends on write-time embedding to mean anything.
+  - `search-compare`'s `routed` variant has INVERTED to `unrouted` with
+    `ShapeRouting=false`, as its own note said it would: `hybrid` follows the shipped
+    default, so a variant setting the flag true would now compare the default against
+    itself. Read the sign accordingly -- `unrouted` below `hybrid` is the flip working.
+  - The evidence is unchanged in strength: 39 queries judged by one author against one
+    corpus. Enough to choose a default, not enough to publish.
+
 - **Writing knowledge now embeds it, instead of leaving a `kg embed` reminder.** The
   MCP `add_entity`/`add_observation` tools, the MCP `index_project` tool and `kg index`
   fill in the vectors they leave missing, so a note is searchable semantically the
