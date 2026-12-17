@@ -20,10 +20,16 @@ import (
 //
 // search-compare answers "how much did this ranking MOVE", which is the right
 // question while changing a ranking and the wrong one for deciding whether a
-// stage earns its cost. A cross-encoder costs a batched forward pass over the
-// whole candidate pool (see BenchmarkRerankPool: ~20ms per candidate, 2.17s for
-// the default pool of 100), and nothing in this repository said whether that
-// buys a better ranking. This does, by scoring each variant against labels.
+// stage earns its cost. This answers the second, by scoring each variant against
+// labels.
+//
+// It was built to settle whether a cross-encoder earned its 2.17s per search,
+// and it settled that: the model was removed, because gated to the queries it
+// helped it moved recall@20 by 0.000 — it reordered pages it could not widen.
+// This comment used to cite BenchmarkRerankPool for the cost figure; that
+// benchmark went with the model. The harness outlasting the question it was
+// built for is the point rather than an accident: every ranking change since
+// has been argued with it.
 //
 // It shares search-compare's variants deliberately: the legs under test have to
 // be the SAME functions the shipped search calls, or the report describes a

@@ -480,22 +480,15 @@ func (s *Store) VectorSearchFiltered(projectID string, queryEmbedding []float32,
 		limit = 20
 	}
 
-	// Obtain (or lazily build) the HNSW index for this project.
-	idx, err := s.hnswIdx.get(projectID, func(exact bool) (*projectIndex, error) {
-		return s.buildIndex(projectID, exact)
-	})
+	// One candidate per entity across both populations; see
+	// mergedVectorCandidates, which vectorMergedOrder shares.
+	candidates, err := s.mergedVectorCandidates(projectID, queryEmbedding, limit, filter)
 	if err != nil {
-		return nil, fmt.Errorf("build vector index: %w", err)
+		return nil, err
 	}
-
-	if len(idx.entities) == 0 {
+	if len(candidates) == 0 {
 		return []*SearchResult{}, nil
 	}
-
-	candidates := mergeByBestSimilarity(
-		idx.nearest(idx.entityVecs, queryEmbedding, limit, filter),
-		idx.nearest(idx.obsVecs, queryEmbedding, limit, filter),
-	)
 
 	// Batch-fetch observations for all candidate entities in a single query.
 	entityIDs := make([]string, len(candidates))
@@ -548,12 +541,23 @@ type vectorCandidate struct {
 // candidate per entity, keeping its highest similarity, and sorts by it.
 //
 // This is the cross-population cosine comparison that projectIndex documents as
-// unsound, and it survives here on purpose: VectorSearchFiltered is exported,
-// and summedHybridSearch adds its Score to a CONTAINS score of 1.0. That path
-// is the fallback for graphs with no full-text index and is deliberately
-// frozen — changing what an un-reindexed graph returns is the one thing it
-// exists to avoid. The fused path, which is the default, does not come through
-// here: it ranks each population separately and fuses by rank.
+// unsound, and it survives here on purpose — now for two separate reasons.
+//
+// The original one: VectorSearchFiltered is exported, and summedHybridSearch
+// adds its Score to a CONTAINS score of 1.0. That path is the fallback for
+// graphs with no full-text index and is deliberately frozen — changing what an
+// un-reindexed graph returns is the one thing it exists to avoid.
+//
+// The second one arrived with ShapeRouting, and this comment used to deny it:
+// it said the fused path "does not come through here", which was true until
+// vectorMergedOrder existed. A routed natural-language query DOES come through
+// here, deliberately, because rank-fusing the two vector populations against
+// each other measured worse than merging them by score. See vectorMergedOrder
+// for the numbers; the unsoundness argument still stands, it is simply the
+// smaller of the two costs on this corpus.
+//
+// Unrouted fused search is unchanged and still does not come through here: it
+// ranks each population separately and fuses by rank.
 func mergeByBestSimilarity(lists ...[]vectorCandidate) []vectorCandidate {
 	best := map[string]int{}
 	out := make([]vectorCandidate, 0, 16)
@@ -825,6 +829,51 @@ func (s *Store) fusedHybridSearch(projectID, query string, queryEmbedding []floa
 	return s.fuseAndAttachObservations(legs, entities, projectID, config)
 }
 
+// mergedVectorCandidates returns one candidate per entity across both vector
+// populations, best similarity first.
+//
+// Extracted because VectorSearchFiltered and vectorMergedOrder had assembled
+// this list the same way, line for line: fit the query, get or build the index,
+// take `nearest` from each population, merge by best similarity. Two copies of
+// a four-step sequence is two things to keep in step, and they had already begun
+// to diverge — VectorSearchFiltered guarded `len(idx.entities) == 0` before
+// searching and vectorMergedOrder did not. That divergence was harmless, since
+// `nearest` returns nil for an empty population anyway, which is exactly the
+// kind of difference duplication hides until one of them matters.
+//
+// The guard lives here now, so both callers get it. What the two do with the
+// candidates still differs and stays at the call sites: one attaches
+// observations and scores a page, the other hands an ID order to RRF.
+func (s *Store) mergedVectorCandidates(
+	projectID string,
+	queryEmbedding []float32,
+	limit int,
+	filter SearchFilter,
+) ([]vectorCandidate, error) {
+	fitted, err := fitEmbedding(queryEmbedding)
+	if err != nil {
+		return nil, fmt.Errorf("query embedding: %w", err)
+	}
+	if limit <= 0 {
+		limit = DefaultSearchConfig().Limit
+	}
+
+	idx, err := s.hnswIdx.get(projectID, func(exact bool) (*projectIndex, error) {
+		return s.buildIndex(projectID, exact)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("build vector index: %w", err)
+	}
+	if len(idx.entities) == 0 {
+		return nil, nil
+	}
+
+	return mergeByBestSimilarity(
+		idx.nearest(idx.entityVecs, fitted, limit, filter),
+		idx.nearest(idx.obsVecs, fitted, limit, filter),
+	), nil
+}
+
 // vectorMergedOrder returns ONE ranking over both vector populations, ordered by
 // each entity's best similarity — the ordering VectorSearchFiltered produces.
 //
@@ -850,25 +899,10 @@ func (s *Store) vectorMergedOrder(
 	filter SearchFilter,
 	entities map[string]*Entity,
 ) ([]string, error) {
-	fitted, err := fitEmbedding(queryEmbedding)
+	candidates, err := s.mergedVectorCandidates(projectID, queryEmbedding, limit, filter)
 	if err != nil {
-		return nil, fmt.Errorf("query embedding: %w", err)
+		return nil, err
 	}
-	if limit <= 0 {
-		limit = 20
-	}
-
-	idx, err := s.hnswIdx.get(projectID, func(exact bool) (*projectIndex, error) {
-		return s.buildIndex(projectID, exact)
-	})
-	if err != nil {
-		return nil, fmt.Errorf("build vector index: %w", err)
-	}
-
-	candidates := mergeByBestSimilarity(
-		idx.nearest(idx.entityVecs, fitted, limit, filter),
-		idx.nearest(idx.obsVecs, fitted, limit, filter),
-	)
 	ids := make([]string, 0, len(candidates))
 	for _, c := range candidates {
 		if c.entity == nil {
