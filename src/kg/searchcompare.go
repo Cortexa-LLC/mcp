@@ -103,12 +103,17 @@ func compareVariants() []compareVariant {
 		{
 			// The vector leg ALONE, with no lexical leg to carry it.
 			//
-			// Added because `kg search-eval` found the shipped `hybrid` ranking
-			// losing to `bm25` (17-4, sign test p=0.007), and the report could
-			// not say why: `hybrid` is the lexical legs PLUS this one, so a
-			// weak vector leg and a badly fused good one look identical from
-			// the outside. Measuring it on its own is the difference between
-			// knowing which and guessing.
+			// Added because `kg search-eval` showed `hybrid` behind `bm25` on
+			// this graph and the report could not say why: `hybrid` is the
+			// lexical legs PLUS this one, so a weak vector leg and a badly
+			// fused good one look identical from outside. Measuring it alone
+			// is the difference between knowing which and guessing.
+			//
+			// Deliberately no p-value here. An earlier version of this comment
+			// cited "17-4, p=0.007" for that gap -- a figure THIS PR retracts,
+			// because it came from an unpinned recency anchor. A statistic in a
+			// code comment cannot be regenerated when the measurement is, so it
+			// rots silently; `kg search-eval` prints the current one.
 			//
 			// Fails rather than returning nothing when the graph has no
 			// vectors, because a silent empty result here reads as "the vector

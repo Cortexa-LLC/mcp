@@ -1186,84 +1186,82 @@ got *better*, which is the only thing that justifies a stage's cost. It runs the
 same variants `search-compare` does — the functions the shipped search actually
 calls — and scores each against labels, reporting nDCG@k and recall@k.
 
-**Does reranking earn its 2.17s?** Against the shipped default, yes — and it is
-the only comparison in the set that survives a significance test. Measured on
-this repository's graph with `docs/eval/kg-judgments.json` (54 queries, 102
-graded judgements, k=10, recency pinned by the file):
+**Does reranking earn its 2.17s?** Yes, and it is the one result here that holds
+up across repeated measurement. Every number below comes from a **single run** of
+`kg search-eval --judgments docs/eval/kg-judgments.json` (54 queries, 102 graded
+judgements, k=10, recency pinned by the file):
 
-| variant    | nDCG@10 | recall@10 | vs `hybrid` |
-|------------|--------:|----------:|------------:|
-| `contains` |   0.204 |     0.336 |      −0.045 |
-| `bm25`     |   0.268 |     0.358 |      +0.019 |
-| `fused`    |   0.268 |     0.358 |      +0.019 |
-| `hybrid`   |   0.250 |     0.355 |           — |
-| `rerank`   |   0.327 |     0.398 |  **+0.078** |
-| `vector`   |   0.207 |     0.279 |      −0.043 |
-| `legacy`   |   0.250 |     0.352 |      +0.001 |
+| variant | nDCG@10 | recall@10 | vs `hybrid` | win–loss–tie | sign p |
+|---|---:|---:|---:|---:|---:|
+| `contains` | 0.204 | 0.336 | +0.017 | 12–9–33 | 0.664 |
+| `bm25` | 0.268 | 0.358 | +0.082 | 18–5–31 | 0.011 |
+| `fused` | 0.268 | 0.358 | +0.082 | 18–5–31 | 0.011 |
+| `hybrid` | 0.187 | 0.312 | — | — | — |
+| `rerank` | 0.323 | 0.389 | **+0.137** | **20–4–30** | **0.002** |
+| `vector` | 0.156 | 0.179 | −0.031 | 11–12–31 | 1.000 |
+| `legacy` | 0.259 | 0.352 | +0.072 | 14–6–34 | 0.115 |
 
-Paired per query, with a two-sided sign test:
+Both halves of that table come from the same loop, so the `vs hybrid` column and
+the paired mean are the same quantity — `mean(A) − mean(B)` equals `mean(A − B)`
+over one query set. **If they ever disagree, two runs got mixed**, which is how an
+earlier version of this section came to publish two different deltas for the same
+comparison.
 
-| comparison | win–loss–tie | mean ΔnDCG | p |
-|---|---:|---:|---:|
-| `rerank` vs `hybrid` | 17–5–32 | +0.105 | **0.017** |
-| `bm25` vs `hybrid` | 15–6–33 | +0.046 | 0.078 |
-| `rerank` vs `bm25` | 15–7–32 | +0.059 | 0.134 |
-| `hybrid` vs `vector` | 13–12–29 | +0.026 | 1.000 |
+Read `win–loss–tie` as the sample size. Ties are queries both rankings scored
+identically, and on 54 queries they are most of them, so `rerank`'s 20–4 rests on
+24 informative queries rather than 54.
 
-**Only the first row clears p<0.05.** Reranking beats the shipped default. That
-it also beats BM25 alone is **not** established (p=0.134), so the narrow claim is
-the defensible one: reranking improves on the default, not that it beats lexical
-search. Quote the 0.134 beside the +0.105.
+#### What is stable, and what is not
+
+**`rerank` beats `hybrid` in every run taken so far** (p = 0.001, 0.017, 0.002).
+That is the claim this repository is willing to make.
+
+**`bm25` versus `hybrid` is not stable.** The same comparison has read p=0.007,
+p=0.078 and p=0.011 across three runs of the same judgement set against the same
+ranking. It straddles 0.05, so **this graph cannot presently settle whether the
+shipped default is behind BM25 alone** — and a single run that happens to land on
+either side of the line should not be quoted as if it had.
+
+The cause is corpus drift. Pinning `now` fixes the recency anchor, but the graph
+itself keeps changing: hand-written notes are added between runs, and they enter
+result sets. `hybrid`'s mean has read 0.250, 0.222 and 0.187 across those runs
+with no ranking change at all. A genuinely reproducible number needs the corpus
+pinned too — a snapshot, or an eval restricted to code-derived entities, neither of
+which is implemented.
 
 #### The legs are complementary, which the aggregate hides
 
-Per shape — and this is why the per-shape table exists:
-
 | shape | n | `contains` | `bm25` | `hybrid` | `vector` | `rerank` |
 |---|---:|---:|---:|---:|---:|---:|
-| generic | 8 | 0.135 | 0.126 | 0.041 | **0.243** | 0.128 |
-| identifier | 16 | 0.619 | **0.811** | 0.766 | 0.345 | **0.959** |
-| phrase | 10 | 0.004 | 0.011 | 0.000 | **0.110** | 0.075 |
-| prose | 20 | 0.000 | 0.020 | 0.044 | **0.130** | 0.027 |
+| generic | 8 | 0.135 | 0.126 | 0.042 | **0.243** | 0.133 |
+| identifier | 16 | 0.619 | **0.811** | 0.593 | 0.232 | **0.962** |
+| phrase | 10 | 0.004 | 0.011 | 0.000 | **0.110** | 0.051 |
+| prose | 20 | 0.000 | 0.020 | 0.013 | **0.083** | 0.025 |
 
-The vector leg is the **best** variant on prose, phrase and generic terms, and
-by far the **worst** on identifiers. The lexical legs are the mirror image. So
-the vector leg is not weak, it is complementary — and an equal-weight fusion
-cannot express that, because the leg that is wrong for a given query shape
-contributes placements at full weight alongside the leg that is right for it.
-Shape-aware weighting is the direction this points; no change has been made on
-the strength of 54 queries.
+The vector leg is the **best** variant on prose, phrase and generic terms and the
+**worst** on identifiers; the lexical legs are the mirror image. This direction
+has held across every run even as the magnitudes moved, which is why it is stated
+as a direction and not a number. So the vector leg is complementary rather than
+weak, and an equal-weight fusion cannot express that: the leg that is wrong for a
+query shape places results at full weight beside the leg that is right for it.
+Shape-aware weighting is where this points; nothing has been changed on the
+strength of 54 drifting queries.
 
 It also corrects something: prose queries are **not** unanswerable here. Every
-lexical leg scores 0.000 on them, but the vector leg scores 0.130 — the answer is
-reachable, just not lexically.
+lexical leg scores 0.000 on them; the vector leg reaches them.
 
 Two readings that are *not* available from these tables:
 
 - **Recall is not evidence about the model.** A reranker reorders a candidate
   pool; it does not widen one. `rerank`'s higher recall@10 comes from scoring a
   pool of 100 and returning the best 10 of it, so it is a pool-size effect.
-- **`fused` is not broken despite matching `bm25` on all 54 queries.** It is RRF
-  over BM25 plus a substring tier pinned at `uniformRank: limit + 1`, strictly
-  beneath every BM25 rank, so it contributes only entities BM25 missed — and on
-  these queries those are unjudged. The result sets differ; the judged ranks do
-  not. It also means this judgement set does not discriminate the substring tier
-  at all, and that the tier cannot rescue a query where BM25 fills the page.
+- **`fused` is not broken despite matching `bm25` exactly.** It is RRF over BM25
+  plus a substring tier pinned at `uniformRank: limit + 1`, strictly beneath every
+  BM25 rank, so it contributes only entities BM25 missed — and on these queries
+  those are unjudged. The result sets differ; the judged ranks do not. It also
+  means this set cannot discriminate the substring tier, and that the tier cannot
+  rescue a query where BM25 fills the page.
 
-#### Why the judgement file pins `now`
-
-Because without it these numbers move on their own. Recency is part of the
-shipped ranking (`HybridSearch` adds `RecencyWeight*recency`), and the anchor
-used to be "the newest entity in the graph" — so **any** write to the graph moved
-it. Between two runs of this set with no ranking change whatsoever, an unrelated
-note written by another process moved `hybrid` from nDCG@10 0.226 to 0.202 and
-`bm25` vs `hybrid` from p=0.007 to p=0.078. The first of those was published
-before it was pinned, and it was wrong. A set that pins `now` is reproducible
-across graph writes; a set that does not gets a warning in the report header.
-
-Note the remaining limit: pinning the anchor does not pin the **corpus**. Notes
-added after a measurement still appear in later result sets, so two runs are
-strictly comparable only against the same graph.
 
 
 #### A second check, on a public dataset

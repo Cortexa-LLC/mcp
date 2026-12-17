@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -198,5 +199,79 @@ func TestShippedJudgementSetIsWellFormedJSON(t *testing.T) {
 		if _, ok := generic[key]; !ok {
 			t.Errorf("missing %q", key)
 		}
+	}
+}
+
+// A sign test with no separating queries has nothing to test. Returning
+// anything but 1 would let a judgement set where every variant tied report a
+// significant difference.
+func TestSignTestPIsOneWithNoSeparatingQueries(t *testing.T) {
+	if got := signTestP(0, 0); got != 1 {
+		t.Errorf("signTestP(0,0) = %v, want 1", got)
+	}
+}
+
+// Symmetric in its arguments: the test says "these differ", not "A is better".
+// The direction is carried by the mean, and a p that depended on argument order
+// would report a loss as more or less significant than the identical win.
+func TestSignTestPIsSymmetric(t *testing.T) {
+	for _, c := range [][2]int{{20, 4}, {5, 1}, {13, 12}, {1, 0}} {
+		a, b := signTestP(c[0], c[1]), signTestP(c[1], c[0])
+		if math.Abs(a-b) > 1e-12 {
+			t.Errorf("signTestP(%d,%d)=%v but signTestP(%d,%d)=%v",
+				c[0], c[1], a, c[1], c[0], b)
+		}
+	}
+}
+
+// An unbroken run of wins is the strongest evidence n can carry, and equals
+// 2*(1/2)^n exactly. This pins the two-sided doubling and the base case
+// together: dropping either makes this value wrong by a factor of two.
+func TestSignTestPForAnUnbrokenRun(t *testing.T) {
+	for _, n := range []int{1, 5, 10, 24} {
+		want := 2 * math.Pow(0.5, float64(n))
+		if want > 1 {
+			want = 1
+		}
+		if got := signTestP(n, 0); math.Abs(got-want) > 1e-12 {
+			t.Errorf("signTestP(%d,0) = %v, want %v", n, got, want)
+		}
+	}
+}
+
+// Never above 1. An even split doubles a total that already exceeds one half,
+// and a probability over 1 printed next to a finding would discredit the whole
+// report.
+func TestSignTestPIsCappedAtOne(t *testing.T) {
+	for _, c := range [][2]int{{1, 1}, {2, 2}, {13, 12}, {27, 27}} {
+		if got := signTestP(c[0], c[1]); got > 1 {
+			t.Errorf("signTestP(%d,%d) = %v, want <= 1", c[0], c[1], got)
+		}
+	}
+}
+
+// More lopsided must mean smaller p, holding n fixed. This is the property the
+// report is read through, and it is what a mis-stepped binomial recurrence
+// breaks first.
+func TestSignTestPFallsAsTheSplitWidens(t *testing.T) {
+	const n = 24
+	prev := 2.0
+	for loss := n / 2; loss >= 0; loss-- {
+		got := signTestP(n-loss, loss)
+		if got > prev+1e-12 {
+			t.Errorf("p rose as the split widened: %d-%d gave %v after %v",
+				n-loss, loss, got, prev)
+		}
+		prev = got
+	}
+}
+
+// The value the shipped docs quote. A recurrence that is off by one term still
+// produces a plausible number, so the headline figure is pinned directly.
+func TestSignTestPMatchesTheDocumentedResult(t *testing.T) {
+	// rerank vs hybrid: 20 wins, 4 losses, reported as p=0.002 at %.3f.
+	got := signTestP(20, 4)
+	if got < 0.0010 || got > 0.0025 {
+		t.Errorf("signTestP(20,4) = %v, want ~0.0015 (prints as 0.002)", got)
 	}
 }

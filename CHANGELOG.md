@@ -48,13 +48,27 @@ below an install actually has.
   ranking *moved*; nothing could report whether it got *better*. It runs the same
   variants `search-compare` does — the functions the shipped search really calls —
   so the report cannot describe a ranking nobody runs.
-  - **Reranking does earn its cost against the shipped default**: +0.105 mean
-    nDCG@10 over `hybrid`, 17 wins to 5 across 54 queries, sign test p=0.017.
-    It is the only comparison in the set that clears p<0.05.
-  - **`rerank` versus `bm25` alone is 15–7, p=0.134 — not significant.** So the
-    defensible claim is the narrow one: reranking improves on the default, not
-    that it beats lexical search. The 0.134 belongs next to the 0.105 wherever
-    either is quoted.
+  - **Reranking does earn its cost against the shipped default**, and it is the one
+    result that has held across every run: +0.137 mean nDCG@10 over `hybrid`, 20
+    wins to 4, sign test p=0.002 (and p=0.001 and p=0.017 in two earlier runs).
+  - **`bm25` versus `hybrid` is NOT stable and should not be quoted.** The same
+    comparison has read p=0.007, p=0.078 and p=0.011 across three runs of the same
+    judgement set against the same ranking. It straddles 0.05, so this graph cannot
+    presently settle whether the shipped default is behind BM25 alone.
+  - **The cause is corpus drift, which pinning `now` does not fix.** The recency
+    anchor is pinned, but the graph keeps changing -- hand-written notes added
+    between runs enter result sets, and `hybrid`'s mean has read 0.250, 0.222 and
+    0.187 with no ranking change at all. A reproducible number needs the corpus
+    pinned too (a snapshot, or an eval restricted to code-derived entities);
+    neither is implemented.
+  - **The paired statistics are computed by the tool, not by hand.** An earlier
+    version of this PR published an aggregate table from one run and sign tests
+    from a later one; because the corpus had drifted between them, the two
+    disagreed by 0.027 on every comparison involving the baseline. `search-eval`
+    now prints win/loss/tie and an exact two-sided sign test from the same loop as
+    the means, where `mean(A) - mean(B)` equals `mean(A - B)` by construction --
+    so the two can no longer disagree, and a disagreement would itself be the
+    signal that two runs got mixed.
   - **The legs are complementary, and the aggregate hides it.** Per shape, the
     vector leg is the BEST variant on prose (0.130 against every lexical leg's
     0.000-0.020), phrase and generic terms, and by far the worst on identifiers

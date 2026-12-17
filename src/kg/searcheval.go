@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -325,6 +326,57 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 			fmt.Fprintf(out, "  %-9s %10.3f %10.3f %8d %8d %8d%s\n",
 				v.name, meanN, meanR, t.scored, t.skipped, t.failed, delta)
 		}
+		// Paired comparison against the baseline, computed HERE rather than by
+		// hand afterwards.
+		//
+		// It is in the tool because doing it outside produced a published
+		// contradiction: the aggregate table came from one run and the paired
+		// numbers from a later one, and because pinning `now` does not pin the
+		// CORPUS, the graph had changed in between. The two tables then
+		// disagreed by 0.027 on every comparison involving the baseline --
+		// large enough to read as a finding, and caused only by mixing runs.
+		//
+		// mean(A) - mean(B) equals mean(A - B) over one query set, so the delta
+		// column and this table cannot disagree when both come from this loop.
+		// That identity is the check: if they ever differ, two runs got mixed.
+		fmt.Fprintf(out, "\n## paired against %s (per query)\n\n", evalBaseline)
+		fmt.Fprintf(out, "  %-10s %5s %5s %5s %10s %9s\n",
+			"variant", "win", "loss", "tie", "mean dNDCG", "sign p")
+		for _, v := range variants {
+			if v.name == evalBaseline {
+				continue
+			}
+			win, loss, tie, sum, n := 0, 0, 0, 0.0, 0
+			for _, jq := range set.Queries {
+				scores := perQuery[jq.Query]
+				got, okA := scores[v.name]
+				base, okB := scores[evalBaseline]
+				if !okA || !okB {
+					continue
+				}
+				n++
+				sum += got - base
+				switch {
+				case got > base+1e-9:
+					win++
+				case base > got+1e-9:
+					loss++
+				default:
+					tie++
+				}
+			}
+			if n == 0 {
+				fmt.Fprintf(out, "  %-10s %5s %5s %5s %10s %9s\n", v.name, "-", "-", "-", "-", "-")
+				continue
+			}
+			fmt.Fprintf(out, "  %-10s %5d %5d %5d %+10.3f %9.3f\n",
+				v.name, win, loss, tie, sum/float64(n), signTestP(win, loss))
+		}
+		fmt.Fprintf(out, "\n  Ties are queries both rankings scored identically, and on a small set\n")
+		fmt.Fprintf(out, "  they are most of them. The sign test counts only the queries that\n")
+		fmt.Fprintf(out, "  SEPARATE the two, so read win-loss as the sample size: a 17-5 split is\n")
+		fmt.Fprintf(out, "  22 informative queries, not 54.\n")
+
 		// Per-shape breakdown, when the file declares shapes. Printed AFTER the
 		// aggregate rather than instead of it, because the aggregate is what a
 		// reader quotes and the breakdown is what stops them quoting it wrong.
@@ -382,6 +434,44 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 		fmt.Fprintf(out, "  size effect, not a model effect.\n")
 		return nil
 	},
+}
+
+// signTestP is the two-sided exact sign-test p-value for win/loss counts.
+//
+// Ties are excluded, which is what makes it a sign test rather than a vote: a
+// query both rankings score identically carries no information about which is
+// better, and counting ties would drag every p toward 1 in proportion to how
+// easy the query set is.
+//
+// Exact rather than normal-approximated because n here is the number of
+// SEPARATING queries, which on a 54-query set is routinely under 25 -- the
+// range where the approximation is worst and where a borderline p decides
+// whether a result gets published.
+func signTestP(win, loss int) float64 {
+	n := win + loss
+	if n == 0 {
+		return 1
+	}
+	lo := win
+	if loss < lo {
+		lo = loss
+	}
+
+	// Sum C(n,k) for k = 0..lo, doubled for two-sided, over 2^n. Computed as
+	// a running product so the binomial never overflows float64 for the n a
+	// judgement set produces.
+	total := 0.0
+	term := math.Pow(0.5, float64(n)) // k = 0
+	total += term
+	for k := 1; k <= lo; k++ {
+		term *= float64(n-k+1) / float64(k)
+		total += term
+	}
+	p := 2 * total
+	if p > 1 {
+		return 1
+	}
+	return p
 }
 
 // judgedRanks renders where each judged entity landed, as "grade@rank".
