@@ -101,6 +101,29 @@ func compareVariants() []compareVariant {
 			},
 		},
 		{
+			// The vector leg ALONE, with no lexical leg to carry it.
+			//
+			// Added because `kg search-eval` found the shipped `hybrid` ranking
+			// losing to `bm25` (17-4, sign test p=0.007), and the report could
+			// not say why: `hybrid` is the lexical legs PLUS this one, so a
+			// weak vector leg and a badly fused good one look identical from
+			// the outside. Measuring it on its own is the difference between
+			// knowing which and guessing.
+			//
+			// Fails rather than returning nothing when the graph has no
+			// vectors, because a silent empty result here reads as "the vector
+			// leg is useless" when it means "there was nothing to search".
+			name:     "vector",
+			needsFTS: false,
+			run: func(s *kglib.Store, p, q string, n int, cfg kglib.SearchConfig) ([]*kglib.SearchResult, error) {
+				qv := knowledge.SearchEmbedding(s, p, q)
+				if len(qv.Vector) == 0 {
+					return nil, fmt.Errorf("no query vector: the graph has no embeddings")
+				}
+				return s.VectorSearchFiltered(p, qv.Vector, n, cfg.Filter)
+			},
+		},
+		{
 			// The pre-fusion ranking, kept measurable after it stopped being the
 			// default: CONTAINS at 1.0, cosine added on top, additive recency.
 			// Appended last so adding it does not reorder an earlier report and
@@ -122,8 +145,14 @@ func compareVariants() []compareVariant {
 //   - rationale in prose, where the words are rare and BM25's weighting wins
 //   - queries whose terms are near-worthless in THIS corpus ("knowledge",
 //     "store", "test"), which is where CONTAINS returns noise
-//   - camelCase identifiers, which BM25 cannot tokenize and only the substring
-//     leg reaches
+//   - camelCase identifiers. This entry used to say BM25 "cannot tokenize"
+//     them and that "only the substring leg reaches" them. MEASURED FALSE on
+//     this corpus: over the 16 identifier queries in
+//     docs/eval/kg-judgments.json, BM25 scores nDCG@10 0.811 against the
+//     substring leg's 0.619, and `fused` differs from `bm25` on NONE of them.
+//     The shape is still worth keeping, because it is where every ranking does
+//     its best work, but it does not isolate the substring tier and nothing
+//     here does -- see `kg search-eval`
 //   - multi-word phrases, where OR-matching every token is at its worst
 var defaultCompareQueries = []string{
 	// Rationale and design notes.

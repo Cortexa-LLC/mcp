@@ -33,6 +33,7 @@ var (
 	evalOut         string
 	evalSummaryOnly bool
 	evalBaseline    string
+	evalNow         string
 )
 
 // judgmentFile is the on-disk shape of a judgement set.
@@ -51,12 +52,36 @@ type judgmentFile struct {
 	// --k flag overrides it only on purpose.
 	K int `json:"k"`
 
+	// Now pins the instant recency is measured from, RFC3339.
+	//
+	// Without it this anchors to the newest entity in the graph, which is not
+	// stable: HybridSearch adds RecencyWeight*recency, so ANY write to the
+	// graph moves the anchor and every recency-sensitive score with it. That
+	// is not hypothetical -- an unrelated note written by another process
+	// between two runs of this set moved `hybrid` from nDCG@10 0.226 to 0.202
+	// with no ranking change at all, which is exactly large enough to be
+	// mistaken for a result.
+	//
+	// Pinning it makes the set reproducible while keeping recency in the
+	// ranking, which matters because recency IS part of the shipped search:
+	// switching it off would measure a ranking nobody runs.
+	Now string `json:"now,omitempty"`
+
 	Queries []judgedQuery `json:"queries"`
 }
 
 // judgedQuery is one query and its graded entities.
 type judgedQuery struct {
 	Query string `json:"query"`
+
+	// Shape groups queries that stress the same thing, and exists because the
+	// aggregate lied by omission. The first run of this set reported a mean
+	// nDCG@10 of 0.226-0.331 across variants; sliced by shape, the identifier
+	// queries scored 0.6-0.97 and the prose and phrase queries scored 0.00-0.03
+	// for EVERY variant. Thirty of fifty-four queries contributed nothing, so
+	// the headline described identifier lookup while appearing to describe
+	// search. Optional: a file that declares no shapes just gets the one table.
+	Shape string `json:"shape,omitempty"`
 
 	// Relevant maps a DETERMINISTIC entity ID to a grade of 0..3:
 	//
@@ -139,12 +164,31 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 			return fmt.Errorf("check for the full-text index: %w", err)
 		}
 
-		// Same pinning as search-compare: recency is anchored to the newest
-		// entity rather than the wall clock, so re-running the eval tomorrow
-		// scores the same rankings rather than decaying all of them.
-		now, err := newestEntityUpdate(store, projectID)
-		if err != nil {
-			return fmt.Errorf("find the newest entity: %w", err)
+		// Recency anchor. The file's own pin first, because it is the only
+		// option that is stable across writes to the graph; the newest entity
+		// is the fallback, and it warns, because a number that moves when an
+		// unrelated note is written is a number someone will misread as a
+		// ranking change.
+		var now time.Time
+		pinned := false
+		if s := strings.TrimSpace(evalNow); s != "" {
+			parsed, err := time.Parse(time.RFC3339, s)
+			if err != nil {
+				return fmt.Errorf("--now %q is not RFC3339: %w", s, err)
+			}
+			now, pinned = parsed, true
+		} else if s := strings.TrimSpace(set.Now); s != "" {
+			parsed, err := time.Parse(time.RFC3339, s)
+			if err != nil {
+				return fmt.Errorf("%s: \"now\" is not RFC3339: %w", evalJudgments, err)
+			}
+			now, pinned = parsed, true
+		} else {
+			var err error
+			now, err = newestEntityUpdate(store, projectID)
+			if err != nil {
+				return fmt.Errorf("find the newest entity: %w", err)
+			}
 		}
 
 		out := cmd.OutOrStdout()
@@ -169,7 +213,15 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 		fmt.Fprintf(out, "# project:    %s\n", projectID)
 		fmt.Fprintf(out, "# judgements: %s (%d queries)\n", evalJudgments, len(set.Queries))
 		fmt.Fprintf(out, "# k:          %d\n", k)
-		fmt.Fprintf(out, "# recency:    pinned to the newest entity, %s\n", now.UTC().Format(time.RFC3339))
+		if pinned {
+			fmt.Fprintf(out, "# recency:    pinned by the judgement set, %s\n", now.UTC().Format(time.RFC3339))
+		} else {
+			fmt.Fprintf(out, "# recency:    newest entity, %s\n", now.UTC().Format(time.RFC3339))
+			fmt.Fprintf(out, "#\n# WARNING: this judgement set pins no \"now\", so recency is anchored to\n")
+			fmt.Fprintf(out, "# the newest entity in the graph. ANY write to the graph moves that anchor\n")
+			fmt.Fprintf(out, "# and every recency-sensitive score with it, so these numbers are not\n")
+			fmt.Fprintf(out, "# comparable with a run taken before that write. Add \"now\" to the file.\n")
+		}
 		fmt.Fprintf(out, "# reranker:   available=%v\n", rerankerAvailable())
 		fmt.Fprintf(out, "# full-text index present: %v\n", hasFTS)
 		if set.About != "" {
@@ -189,6 +241,8 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 			skipped int
 			failed  int
 		}
+		// perQuery[query][variant] = nDCG, kept for the per-shape table below.
+		perQuery := map[string]map[string]float64{}
 		totals := map[string]*agg{}
 		for _, v := range variants {
 			totals[v.name] = &agg{}
@@ -231,6 +285,10 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 				t.ndcg += ndcg
 				t.recall += recall
 				t.scored++
+				if perQuery[jq.Query] == nil {
+					perQuery[jq.Query] = map[string]float64{}
+				}
+				perQuery[jq.Query][v.name] = ndcg
 
 				if !evalSummaryOnly {
 					// Only the JUDGED ids are printed, with the rank each
@@ -267,6 +325,57 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 			fmt.Fprintf(out, "  %-9s %10.3f %10.3f %8d %8d %8d%s\n",
 				v.name, meanN, meanR, t.scored, t.skipped, t.failed, delta)
 		}
+		// Per-shape breakdown, when the file declares shapes. Printed AFTER the
+		// aggregate rather than instead of it, because the aggregate is what a
+		// reader quotes and the breakdown is what stops them quoting it wrong.
+		shapes := map[string]bool{}
+		for _, jq := range set.Queries {
+			if jq.Shape != "" {
+				shapes[jq.Shape] = true
+			}
+		}
+		if len(shapes) > 0 {
+			names := make([]string, 0, len(shapes))
+			for s := range shapes {
+				names = append(names, s)
+			}
+			sort.Strings(names)
+
+			fmt.Fprintf(out, "\n## by query shape (mean nDCG@%d)\n\n", k)
+			fmt.Fprintf(out, "  %-12s %4s", "shape", "n")
+			for _, v := range variants {
+				fmt.Fprintf(out, " %9s", v.name)
+			}
+			fmt.Fprintf(out, "\n")
+			for _, name := range names {
+				sum := map[string]float64{}
+				cnt := map[string]int{}
+				n := 0
+				for _, jq := range set.Queries {
+					if jq.Shape != name {
+						continue
+					}
+					n++
+					for vn, score := range perQuery[jq.Query] {
+						sum[vn] += score
+						cnt[vn]++
+					}
+				}
+				fmt.Fprintf(out, "  %-12s %4d", name, n)
+				for _, v := range variants {
+					if cnt[v.name] == 0 {
+						fmt.Fprintf(out, " %9s", "-")
+						continue
+					}
+					fmt.Fprintf(out, " %9.3f", sum[v.name]/float64(cnt[v.name]))
+				}
+				fmt.Fprintf(out, "\n")
+			}
+			fmt.Fprintf(out, "\n  A shape whose every variant scores near zero is not a ranking\n")
+			fmt.Fprintf(out, "  result: it is a query shape this graph cannot answer at all, and it\n")
+			fmt.Fprintf(out, "  drags every mean toward zero by the same amount.\n")
+		}
+
 		fmt.Fprintf(out, "\n  Both metrics are over the JUDGED set, not the corpus — see --help.\n")
 		fmt.Fprintf(out, "  recall is what a reranker CANNOT improve: it reorders a pool, it does\n")
 		fmt.Fprintf(out, "  not widen it, so a recall change between hybrid and rerank is a pool\n")
@@ -373,6 +482,7 @@ func loadJudgments(path string) (*judgmentFile, error) {
 
 func init() {
 	searchEvalCmd.Flags().StringVar(&evalJudgments, "judgments", "", "Relevance judgement file (required)")
+	searchEvalCmd.Flags().StringVar(&evalNow, "now", "", "RFC3339 instant recency is measured from (default: the file's own \"now\", else the newest entity)")
 	searchEvalCmd.Flags().IntVar(&evalK, "k", 0, "Cutoff for nDCG and recall (default: the file's own k, else 10)")
 	searchEvalCmd.Flags().StringVar(&evalBaseline, "baseline", "hybrid", "Variant the nDCG delta is measured against")
 	searchEvalCmd.Flags().StringVar(&evalOut, "out", "", "Write the report here instead of stdout")

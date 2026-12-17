@@ -1,9 +1,11 @@
 {
-  "about": "Relevance judgements for kg's own graph, over code-derived entities only.\n\nPROVENANCE, which decides how much these numbers are worth: these were written by Claude (Anthropic) while working in this repository, by reading the code each query asks about. They are NOT independently annotated, NOT crowd-sourced, and NOT validated by a second judge. Treat them as one informed author's opinion, which is enough to compare rankings against each other and not enough to publish as a benchmark.\n\nGrades: 3 = this is the answer, 2 = substantially answers it, 1 = related, 0 = judged and not relevant.\n\nOnly deterministic entity ids appear (kind:path:name, from indexer_treesitter.go). Hand-written notes are excluded deliberately: their ids are UUIDs minted per row, so a judgement naming one stops matching when the note is rewritten, and their content is the author's own rather than public source. search-eval refuses a file that names one.\n\nQuery shapes follow search-compare's: prose rationale (rare words, where BM25 weighting wins), terms that are near-worthless in THIS corpus (where substring matching returns noise), camelCase identifiers (which BM25 cannot tokenize), and multi-word phrases (where OR-matching every token is at its worst).",
+  "about": "Relevance judgements for kg's own graph, over code-derived entities only.\n\nPROVENANCE, which decides how much these numbers are worth: these were written by Claude (Anthropic) while working in this repository, by reading the code each query asks about. They are NOT independently annotated, NOT crowd-sourced, and NOT validated by a second judge. Treat them as one informed author's opinion, which is enough to compare rankings against each other and not enough to publish as a benchmark.\n\nGrades: 3 = this is the answer, 2 = substantially answers it, 1 = related, 0 = judged and not relevant.\n\nOnly deterministic entity ids appear (kind:path:name, from indexer_treesitter.go). Hand-written notes are excluded deliberately: their ids are UUIDs minted per row, so a judgement naming one stops matching when the note is rewritten, and their content is the author's own rather than public source. search-eval refuses a file that names one.\n\nQuery shapes follow search-compare's: prose rationale (rare words, where BM25 weighting wins), terms that are near-worthless in THIS corpus (where substring matching returns noise), camelCase identifiers (which BM25 cannot tokenize), and multi-word phrases (where OR-matching every token is at its worst).\n\nEach query declares a shape so the aggregate cannot be read without the breakdown: the first run of this set scored 0.6-0.97 on identifier queries and 0.00-0.03 on prose and phrase queries for every variant, so the mean described identifier lookup while appearing to describe search.",
   "k": 10,
+  "now": "2026-12-16T23:03:50Z",
   "queries": [
     {
       "query": "which model were the stored vectors built with",
+      "shape": "prose",
       "relevant": {
         "type:src/kglib/stored_vector_model.go:VectorProvenance": 3,
         "function:src/kglib/stored_vector_model.go:Store.VectorProvenance": 3,
@@ -13,6 +15,7 @@
     },
     {
       "query": "refuse to mix two embedding models in one database",
+      "shape": "prose",
       "relevant": {
         "function:src/kglib/embeddings.go:Store.checkEmbedModel": 3,
         "function:src/kglib/stored_vector_model.go:sameEmbedModel": 2,
@@ -21,6 +24,7 @@
     },
     {
       "query": "cosine similarity between different models is no signal",
+      "shape": "prose",
       "relevant": {
         "function:src/kglib/embeddings.go:Store.checkEmbedModel": 3,
         "type:src/kglib/stored_vector_model.go:VectorProvenance": 2
@@ -28,6 +32,7 @@
     },
     {
       "query": "pad every pair to the model context window",
+      "shape": "prose",
       "relevant": {
         "function:src/kglib/wordpiece.go:WordPiece.EncodePair": 3,
         "file:src/kglib/wordpiece.go": 2,
@@ -36,6 +41,7 @@
     },
     {
       "query": "one batched forward pass over the candidate pool",
+      "shape": "prose",
       "relevant": {
         "function:src/kglib/rerank_onnx.go:ONNXReranker.Rerank": 3,
         "function:src/kglib/rerank.go:SearchConfig.rerankPool": 2,
@@ -44,6 +50,7 @@
     },
     {
       "query": "how many candidates get reranked",
+      "shape": "prose",
       "relevant": {
         "function:src/kglib/rerank.go:SearchConfig.rerankPool": 3,
         "file:src/kglib/rerank.go": 1
@@ -51,6 +58,7 @@
     },
     {
       "query": "replay the journal so indexing does not lose observations",
+      "shape": "prose",
       "relevant": {
         "file:src/kglib/journal_replay.go": 3,
         "file:src/kglib/observation.go": 1
@@ -58,6 +66,7 @@
     },
     {
       "query": "invalidate the entity vector when an observation changes",
+      "shape": "prose",
       "relevant": {
         "function:src/kglib/embeddings.go:Store.InvalidateEntityEmbeddings": 3,
         "function:src/kglib/observation.go:Store.CreateObservation": 2
@@ -65,6 +74,7 @@
     },
     {
       "query": "which recipe was the entity embed text built from",
+      "shape": "prose",
       "relevant": {
         "function:src/kglib/embeddings.go:Store.recipeToRecord": 3,
         "file:src/kglib/entity_embed_text.go": 2,
@@ -73,6 +83,7 @@
     },
     {
       "query": "split camelCase identifiers into searchable words",
+      "shape": "prose",
       "relevant": {
         "function:src/kglib/entity_embed_text.go:identifierWords": 3,
         "function:src/kglib/entity_embed_text.go:entityEmbedText": 1
@@ -80,6 +91,7 @@
     },
     {
       "query": "reciprocal rank fusion of several result lists",
+      "shape": "prose",
       "relevant": {
         "function:src/kglib/rrf.go:FuseRankedLists": 3,
         "file:src/kglib/rrf.go": 2
@@ -87,6 +99,7 @@
     },
     {
       "query": "count rows that still need a vector without fetching them",
+      "shape": "prose",
       "relevant": {
         "function:src/kglib/unembedded_counts.go:Store.CountUnembedded": 3,
         "file:src/kglib/unembedded_counts.go": 2
@@ -94,6 +107,7 @@
     },
     {
       "query": "only return exported symbols",
+      "shape": "prose",
       "relevant": {
         "function:src/kglib/bm25.go:Store.BM25SearchFiltered": 2,
         "function:src/kglib/search.go:Store.KeywordSearchFiltered": 2
@@ -101,6 +115,7 @@
     },
     {
       "query": "search every layer of a federation",
+      "shape": "prose",
       "relevant": {
         "type:src/kglib/federated.go:FederatedStore": 3,
         "function:src/kglib/federated.go:FederatedStore.HybridSearch": 3,
@@ -109,6 +124,7 @@
     },
     {
       "query": "a remote layer builds its own query vector",
+      "shape": "prose",
       "relevant": {
         "function:src/kg/internal/remote/remote.go:Layer.HybridSearch": 3,
         "type:src/kglib/stored_vector_model.go:VectorProvenance": 1
@@ -116,6 +132,7 @@
     },
     {
       "query": "load the tokenizer vocabulary from disk",
+      "shape": "prose",
       "relevant": {
         "function:src/kglib/wordpiece.go:LoadWordPiece": 3,
         "file:src/kglib/wordpiece.go": 2
@@ -123,6 +140,7 @@
     },
     {
       "query": "find the onnx runtime shared library",
+      "shape": "prose",
       "relevant": {
         "function:src/kglib/rerank_discover.go:FindONNXLibrary": 3,
         "file:src/kglib/rerank_discover.go": 2
@@ -130,6 +148,7 @@
     },
     {
       "query": "discover a cross encoder model on disk",
+      "shape": "prose",
       "relevant": {
         "function:src/kglib/rerank_discover.go:DiscoverRerankerFiles": 3,
         "file:src/kglib/rerank_discover.go": 2
@@ -137,6 +156,7 @@
     },
     {
       "query": "stamp provenance on an indexed database",
+      "shape": "prose",
       "relevant": {
         "function:src/kg/internal/knowledge/meta.go:StampMeta": 3,
         "file:src/kg/meta.go": 1
@@ -144,6 +164,7 @@
     },
     {
       "query": "full text index is missing so bm25 is unavailable",
+      "shape": "prose",
       "relevant": {
         "function:src/kglib/bm25.go:Store.BM25SearchFiltered": 2,
         "file:src/kglib/bm25.go": 2
@@ -151,6 +172,7 @@
     },
     {
       "query": "embedding",
+      "shape": "generic",
       "relevant": {
         "file:src/kglib/embeddings.go": 2,
         "function:src/kglib/embeddings.go:Store.BatchEmbed": 2,
@@ -159,6 +181,7 @@
     },
     {
       "query": "reranking",
+      "shape": "generic",
       "relevant": {
         "file:src/kglib/rerank.go": 3,
         "file:src/kglib/rerank_onnx.go": 2,
@@ -167,6 +190,7 @@
     },
     {
       "query": "search",
+      "shape": "generic",
       "relevant": {
         "file:src/kglib/search.go": 2,
         "function:src/kglib/search.go:Store.HybridSearch": 2
@@ -174,6 +198,7 @@
     },
     {
       "query": "vector",
+      "shape": "generic",
       "relevant": {
         "type:src/kglib/stored_vector_model.go:VectorProvenance": 2,
         "file:src/kglib/hnsw_index.go": 1
@@ -181,6 +206,7 @@
     },
     {
       "query": "tokenizer",
+      "shape": "generic",
       "relevant": {
         "file:src/kglib/wordpiece.go": 3,
         "function:src/kglib/wordpiece.go:LoadWordPiece": 2
@@ -188,12 +214,14 @@
     },
     {
       "query": "journal",
+      "shape": "generic",
       "relevant": {
         "file:src/kglib/journal_replay.go": 3
       }
     },
     {
       "query": "federation",
+      "shape": "generic",
       "relevant": {
         "file:src/kglib/federated.go": 3,
         "type:src/kglib/federated.go:FederatedStore": 3
@@ -201,6 +229,7 @@
     },
     {
       "query": "provenance",
+      "shape": "generic",
       "relevant": {
         "type:src/kglib/stored_vector_model.go:VectorProvenance": 3,
         "function:src/kg/internal/knowledge/meta.go:StampMeta": 2
@@ -208,54 +237,63 @@
     },
     {
       "query": "sameEmbedModel",
+      "shape": "identifier",
       "relevant": {
         "function:src/kglib/stored_vector_model.go:sameEmbedModel": 3
       }
     },
     {
       "query": "identifierWords",
+      "shape": "identifier",
       "relevant": {
         "function:src/kglib/entity_embed_text.go:identifierWords": 3
       }
     },
     {
       "query": "FuseRankedLists",
+      "shape": "identifier",
       "relevant": {
         "function:src/kglib/rrf.go:FuseRankedLists": 3
       }
     },
     {
       "query": "EncodePair",
+      "shape": "identifier",
       "relevant": {
         "function:src/kglib/wordpiece.go:WordPiece.EncodePair": 3
       }
     },
     {
       "query": "CountUnembedded",
+      "shape": "identifier",
       "relevant": {
         "function:src/kglib/unembedded_counts.go:Store.CountUnembedded": 3
       }
     },
     {
       "query": "InvalidateEntityEmbeddings",
+      "shape": "identifier",
       "relevant": {
         "function:src/kglib/embeddings.go:Store.InvalidateEntityEmbeddings": 3
       }
     },
     {
       "query": "FindONNXLibrary",
+      "shape": "identifier",
       "relevant": {
         "function:src/kglib/rerank_discover.go:FindONNXLibrary": 3
       }
     },
     {
       "query": "DiscoverRerankerFiles",
+      "shape": "identifier",
       "relevant": {
         "function:src/kglib/rerank_discover.go:DiscoverRerankerFiles": 3
       }
     },
     {
       "query": "VectorProvenance",
+      "shape": "identifier",
       "relevant": {
         "type:src/kglib/stored_vector_model.go:VectorProvenance": 3,
         "function:src/kglib/stored_vector_model.go:Store.VectorProvenance": 3
@@ -263,6 +301,7 @@
     },
     {
       "query": "rerankPool",
+      "shape": "identifier",
       "relevant": {
         "function:src/kglib/rerank.go:SearchConfig.rerankPool": 3,
         "function:src/kg/rerank.go:rerankPool": 2
@@ -270,30 +309,35 @@
     },
     {
       "query": "entityEmbedText",
+      "shape": "identifier",
       "relevant": {
         "function:src/kglib/entity_embed_text.go:entityEmbedText": 3
       }
     },
     {
       "query": "StampMeta",
+      "shape": "identifier",
       "relevant": {
         "function:src/kg/internal/knowledge/meta.go:StampMeta": 3
       }
     },
     {
       "query": "recipeToRecord",
+      "shape": "identifier",
       "relevant": {
         "function:src/kglib/embeddings.go:Store.recipeToRecord": 3
       }
     },
     {
       "query": "checkEmbedModel",
+      "shape": "identifier",
       "relevant": {
         "function:src/kglib/embeddings.go:Store.checkEmbedModel": 3
       }
     },
     {
       "query": "BM25SearchFiltered",
+      "shape": "identifier",
       "relevant": {
         "function:src/kglib/bm25.go:Store.BM25SearchFiltered": 3,
         "function:src/kglib/bm25.go:Store.BM25Search": 2
@@ -301,12 +345,14 @@
     },
     {
       "query": "LoadWordPiece",
+      "shape": "identifier",
       "relevant": {
         "function:src/kglib/wordpiece.go:LoadWordPiece": 3
       }
     },
     {
       "query": "embed model prefix trimming",
+      "shape": "phrase",
       "relevant": {
         "function:src/kglib/stored_vector_model.go:sameEmbedModel": 3,
         "function:src/kglib/embeddings.go:Store.checkEmbedModel": 2
@@ -314,6 +360,7 @@
     },
     {
       "query": "cross encoder reads the pair together",
+      "shape": "phrase",
       "relevant": {
         "type:src/kglib/rerank.go:Reranker": 3,
         "function:src/kglib/rerank_onnx.go:ONNXReranker.Rerank": 2
@@ -321,6 +368,7 @@
     },
     {
       "query": "hybrid search query vector",
+      "shape": "phrase",
       "relevant": {
         "function:src/kglib/search.go:Store.HybridSearch": 3,
         "function:src/kglib/federated.go:FederatedStore.HybridSearch": 2
@@ -328,6 +376,7 @@
     },
     {
       "query": "keyword search substring matching",
+      "shape": "phrase",
       "relevant": {
         "function:src/kglib/search.go:Store.KeywordSearchFiltered": 3,
         "function:src/kglib/search.go:Store.KeywordSearch": 2
@@ -335,6 +384,7 @@
     },
     {
       "query": "batch embed entities and observations",
+      "shape": "phrase",
       "relevant": {
         "function:src/kglib/embeddings.go:Store.BatchEmbed": 3,
         "function:src/kglib/unembedded_counts.go:Store.CountUnembedded": 1
@@ -342,6 +392,7 @@
     },
     {
       "query": "onnx session reuse and the mutex",
+      "shape": "phrase",
       "relevant": {
         "type:src/kglib/rerank_onnx.go:ONNXReranker": 3,
         "function:src/kglib/rerank_onnx.go:ONNXReranker.Rerank": 2
@@ -349,6 +400,7 @@
     },
     {
       "query": "per layer project id override",
+      "shape": "phrase",
       "relevant": {
         "file:src/kglib/federated.go": 2,
         "type:src/kglib/federated.go:FederatedStore": 2
@@ -356,12 +408,14 @@
     },
     {
       "query": "nearest neighbour vector index",
+      "shape": "phrase",
       "relevant": {
         "file:src/kglib/hnsw_index.go": 3
       }
     },
     {
       "query": "entity embed text recipe stamp",
+      "shape": "phrase",
       "relevant": {
         "function:src/kglib/embeddings.go:Store.recipeToRecord": 3,
         "file:src/kglib/entity_embed_text.go": 2
@@ -369,6 +423,7 @@
     },
     {
       "query": "observation prose is embedded separately",
+      "shape": "phrase",
       "relevant": {
         "function:src/kglib/embeddings.go:Store.BatchEmbed": 3,
         "file:src/kglib/observation.go": 1

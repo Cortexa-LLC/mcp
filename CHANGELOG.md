@@ -49,20 +49,47 @@ below an install actually has.
   variants `search-compare` does — the functions the shipped search really calls —
   so the report cannot describe a ranking nobody runs.
   - **Reranking does earn its cost against the shipped default**: +0.105 mean
-    nDCG@10 over `hybrid`, 18 wins to 3 losses across 54 queries, sign test
-    p=0.001.
-  - **But the default is the weak part.** `bm25` alone beats `hybrid` 17–4
-    (p=0.007) — on this set, adding the vector leg to BM25 makes the ranking
-    *worse*. And `rerank` versus `bm25` alone is 13–6, **p=0.167, not
-    significant**. The defensible claim is therefore narrow: reranking recovers
-    what the vector leg costs, rather than beating lexical search. The 0.167
-    belongs next to the 0.105 wherever either is quoted.
+    nDCG@10 over `hybrid`, 17 wins to 5 across 54 queries, sign test p=0.017.
+    It is the only comparison in the set that clears p<0.05.
+  - **`rerank` versus `bm25` alone is 15–7, p=0.134 — not significant.** So the
+    defensible claim is the narrow one: reranking improves on the default, not
+    that it beats lexical search. The 0.134 belongs next to the 0.105 wherever
+    either is quoted.
+  - **The legs are complementary, and the aggregate hides it.** Per shape, the
+    vector leg is the BEST variant on prose (0.130 against every lexical leg's
+    0.000-0.020), phrase and generic terms, and by far the worst on identifiers
+    (0.345 against BM25's 0.811). An equal-weight fusion cannot express that: the
+    leg that is wrong for a query shape contributes placements at full weight
+    beside the leg that is right for it. Shape-aware weighting is the direction
+    this points; nothing was changed on the strength of 54 queries. A new
+    `vector` variant measures the leg on its own, which is what made this
+    visible — before it, a weak leg and a badly fused good one were
+    indistinguishable from outside.
+  - **Prose queries are not unanswerable after all**, which an earlier reading of
+    this data got wrong: the lexical legs score 0.000 on them, but the vector leg
+    scores 0.130.
   - Judgements name deterministic entity IDs only; the loader **refuses** a file
     naming a hand-written note's UUID, which is neither stable across a rewrite
     nor the author's to publish.
+  - **The judgement file pins `now`, and an earlier published number is why.**
+    Recency is part of the shipped ranking and the anchor used to be "the newest
+    entity in the graph", so ANY write to the graph moved it. Between two runs of
+    this set with no ranking change at all, an unrelated note written by another
+    process moved `hybrid` from nDCG@10 0.226 to 0.202 and `bm25` vs `hybrid`
+    from p=0.007 to p=0.078. **The p=0.007 was published before the anchor was
+    pinned, and it was wrong** — the apparent "BM25 beats the shipped default"
+    result does not survive a reproducible measurement. A set with no `now` now
+    gets a warning in the report header.
   - **What these numbers are not.** Both metrics are over the judged set rather
     than the corpus, the judgements are one author's reading rather than an
-    independent annotation, and they cover code-derived entities only.
+    independent annotation, and they cover code-derived entities only. Pinning
+    the anchor does not pin the corpus: notes added later still enter result
+    sets, so two runs compare strictly only against the same graph.
+  - **A falsified comment went with it.** `search-compare`'s query-set note
+    claimed camelCase identifiers are ones "BM25 cannot tokenize and only the
+    substring leg reaches". Measured false here: BM25 scores 0.811 on the 16
+    identifier queries against the substring leg's 0.619, and `fused` differs
+    from `bm25` on none of them.
 
 - **An external check of the reranker on a public dataset**
   (`TestSWEbenchLiteRRReranking` plus `tools/swebench_rr_prep.py`), against
