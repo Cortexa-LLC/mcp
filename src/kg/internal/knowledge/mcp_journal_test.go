@@ -47,6 +47,26 @@ func mcpCall(t *testing.T, handlers map[string]mcp.ToolHandler, name string, arg
 	return handler(&mcp.ToolCallRequest{Name: name, Arguments: args})
 }
 
+// writtenEntity unwraps what a write tool returns: the record it created, plus
+// a line on whether that record has vectors yet.
+//
+// Asserted in one place rather than at each call site, so the tests below read
+// as what they actually pin -- that hand-writes are journalled and survive a
+// rebuild -- instead of re-stating the response shape three times and failing
+// three times when it changes.
+func writtenEntity(t *testing.T, v any) *Entity {
+	t.Helper()
+	res, ok := v.(handWriteResult)
+	if !ok {
+		t.Fatalf("write tool returned %T, want handWriteResult", v)
+	}
+	entity, ok := res.Written.(*Entity)
+	if !ok {
+		t.Fatalf("handWriteResult.Written is %T, want *Entity", res.Written)
+	}
+	return entity
+}
+
 // An agent recording a finding through MCP is doing a hand-write: nothing in the
 // tree can regenerate it. Each of these tools must journal, or the knowledge is
 // lost at the next storage-format rebuild — and, until Phase 4, at the next
@@ -61,10 +81,7 @@ func TestMCPHandWriteToolsAreJournaled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("add_entity: %v", err)
 	}
-	created, ok := entity.(*Entity)
-	if !ok {
-		t.Fatalf("add_entity returned %T, want *Entity", entity)
-	}
+	created := writtenEntity(t, entity)
 
 	other, err := mcpCall(t, handlers, "add_entity", map[string]interface{}{
 		"name": "backoff",
@@ -73,7 +90,7 @@ func TestMCPHandWriteToolsAreJournaled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("add_entity: %v", err)
 	}
-	second := other.(*Entity)
+	second := writtenEntity(t, other)
 
 	if _, err := mcpCall(t, handlers, "add_observation", map[string]interface{}{
 		"entity_id": created.ID,
@@ -155,7 +172,7 @@ func TestMCPIndexProjectPreservesHandWrittenKnowledge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("add_entity: %v", err)
 	}
-	entity := created.(*Entity)
+	entity := writtenEntity(t, created)
 	if _, err := mcpCall(t, handlers, "add_observation", map[string]interface{}{
 		"entity_id": entity.ID,
 		"content":   "three attempts, exponential backoff",

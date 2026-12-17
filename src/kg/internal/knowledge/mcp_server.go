@@ -248,7 +248,14 @@ func buildTools(aiDir string, scopeConfig *ScopeConfig, projectID, projectRoot s
 			return withHandWrite(func(s *Store) (any, error) {
 				name, _ := req.Arguments["name"].(string)
 				typeStr, _ := req.Arguments["type"].(string)
-				return s.CreateEntity(name, typeStr, projectID)
+				entity, err := s.CreateEntity(name, typeStr, projectID)
+				if err != nil {
+					return nil, err
+				}
+				return handWriteResult{
+					Written:   entity,
+					Embedding: embedHandWrite(s, projectID, aiDir),
+				}, nil
 			})
 		},
 
@@ -256,7 +263,14 @@ func buildTools(aiDir string, scopeConfig *ScopeConfig, projectID, projectRoot s
 			return withHandWrite(func(s *Store) (any, error) {
 				entityID, _ := req.Arguments["entity_id"].(string)
 				content, _ := req.Arguments["content"].(string)
-				return s.CreateObservation(entityID, content, projectID)
+				obs, err := s.CreateObservation(entityID, content, projectID)
+				if err != nil {
+					return nil, err
+				}
+				return handWriteResult{
+					Written:   obs,
+					Embedding: embedHandWrite(s, projectID, aiDir),
+				}, nil
 			})
 		},
 
@@ -305,19 +319,19 @@ func buildTools(aiDir string, scopeConfig *ScopeConfig, projectID, projectRoot s
 					msg += fmt.Sprintf("\nRestored %d hand-written record(s) from the journal.", replay.Applied)
 				}
 
-				// Indexing writes no vectors, so semantic search over anything
-				// this run created is unavailable until `kg embed` runs. Said
-				// here because an agent that just re-indexed and then searched
-				// would otherwise get keyword-only results with nothing
-				// indicating why, and reporting it is all this can do: choosing
+				// Indexing itself writes no vectors, so semantic search over
+				// anything this run created is unavailable until they exist.
+				// This used only to REPORT that, on the grounds that choosing
 				// an embedding model decides whether the graph's text leaves
-				// the machine, which is not a decision a tool call should make
-				// on the user's behalf.
-				if entities, observations, countErr := unembeddedCounts(s, projectID); countErr == nil &&
-					(entities > 0 || observations > 0) {
-					msg += fmt.Sprintf("\n%d entities and %d observations have no embedding. "+
-						"Semantic search covers only embedded rows until someone runs `kg embed`.",
-						entities, observations)
+				// the machine and is not a tool call's decision to make. That
+				// holds only while the model is unresolved: once the user has
+				// configured one, deferring means an agent re-indexes, searches
+				// its own fresh graph, and silently gets keyword-only results.
+				// So it embeds when the resolved provider is local, and still
+				// defers to `kg embed` when it is hosted or unconfigured --
+				// see embedAfterIndexProject for why those two keep the old behaviour.
+				if note := embedAfterIndexProject(s, projectID, aiDir); note != "" {
+					msg += "\n" + note
 				}
 				return msg, nil
 			})

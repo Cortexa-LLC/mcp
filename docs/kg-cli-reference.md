@@ -106,13 +106,29 @@ kept:
 
 `--wipe` keeps none, since it exists to leave nothing behind.
 
-**Indexing writes no vectors.** `kg embed` is the only thing that does, so a
-freshly indexed project searches by keyword alone. The summary reports what was
-left un-embedded:
+**Indexing writes no vectors itself, but it now fills in what it left missing
+when it can do so locally and for free.** When `kg config set-embed-model` names
+a *local* model, `kg index` embeds the rows the run created, so semantic search
+works without a second command:
+
+```
+Embedding 1204 entities and 97 observations with qwen3-embedding:0.6b (from /Users/you/.kg/config.json)...
+✅ Done in 18.0s
+```
+
+Nothing is sent anywhere in the two cases that would be someone else's decision.
+With **no model configured** nothing is embedded and nothing leaves the machine;
+with a **hosted** model (OpenAI) nothing is embedded implicitly, because indexing
+a whole project through one is thousands of paid calls carrying every entity name
+and every line of prose off the machine. Both print what they skipped:
 
 ```
 🔢 Embeddings: 1204 entities and 97 observations have no vector — run `kg embed` (semantic search covers only embedded rows until then)
 ```
+
+`--embed` embeds regardless, hosted providers included, and fails rather than
+degrading if no model resolves. `--no-embed` indexes without contacting a
+provider at all.
 
 `--embed` runs the embed phase afterwards, so a project is searchable
 semantically in one command. It resolves the model exactly as `kg embed` does
@@ -940,10 +956,12 @@ kg embed --scope selling   # a named scope
 kg embed --personal        # the personal knowledge store
 ```
 
-Indexing does **not** embed. `kg embed` is the only thing that writes vectors,
-so a freshly indexed project has none and `kg search` is lexical-only until you
-run it. It embeds only what is missing, so re-running it after an index is
-cheap.
+`kg embed` backfills vectors for anything that lacks them. It embeds only what
+is missing, so running it after an index is cheap — and often a no-op now, since
+`kg index` and the MCP write tools embed what they create whenever a *local*
+model is configured. It remains the way to embed through a **hosted** provider,
+to embed after a run that had no model configured, and to recover after a
+provider was unreachable.
 
 Without embeddings, `kg search` still ranks by BM25 relevance fused with
 substring matching; it is just not semantic.
