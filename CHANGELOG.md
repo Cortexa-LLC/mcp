@@ -9,6 +9,39 @@ below an install actually has.
 
 ## [Unreleased]
 
+### Documented
+
+- **The generic-shape gap left by the routing fix is the visibility penalty, not routing
+  -- and it is deliberately not closed.** The two paths demote unexported symbols through
+  different mechanisms at roughly nine times different strength:
+  `VectorSearchFiltered` subtracts 0.15 in cosine space, measured at **>17 rank
+  positions** on this corpus, while the fused and routed paths apply
+  `rrfVisibilityOffset = 2`, worth exactly **2 positions**. For the query `vector`,
+  `vec`/`vectorOnly`/`hasVector` hold routed ranks 1-3 and are absent from the `vector`
+  variant's entire top 20. Both paths draw the same candidates from
+  `mergedVectorCandidates` in the same order; only the demotion differs.
+  - **On this shape the judged set cannot adjudicate it.** Classified by entity kind,
+    the six generic queries' graded answers are six exported symbols and six files, and
+    **zero unexported symbols**; files carry no visibility and are never penalised. So
+    demoting unexported symbols is pure upside by construction -- it can only displace
+    rows the set treats as irrelevant. 0.377 measures that, not ranking quality. (An
+    earlier count of this put it at 50/50 and appeared to refute the whole hypothesis;
+    that count was wrong, reading `embeddings.go` as an unexported symbol because of the
+    lowercase `go`.)
+  - What the harsher penalty frees up is `Vet` (a CI job), `math` (an import),
+    `Components` (a doc heading), `OUT` and `BIN` (Makefile variables) -- which cost
+    nothing on nDCG only because they rank beneath the graded answers, while the real
+    unexported vector code they replaced ranked above them.
+  - **Closing it would re-adopt a mechanism already rejected in this codebase.**
+    `rrfVisibilityOffset`'s comment states the reason: a rank offset "does not depend on
+    how the scores happen to be distributed", where 0.15 is worth two positions on a
+    spread ranking and seventeen on a clustered one. A float penalty is recorded as "how
+    the float version went wrong". `TestFuseRRFVisibilityOffsetIsExactlyTwoPlaces`
+    already pins the surviving mechanism.
+  - **What would settle it:** grade unexported symbols in the generic queries. If the
+    gap shrinks or inverts, the metric was the artifact. That means extending the judged
+    set, which is the binding constraint on every figure here.
+
 ### Fixed
 
 - **The routed path's subordinate leg no longer reorders the page its trusted leg
