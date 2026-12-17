@@ -70,9 +70,12 @@ below an install actually has.
     so the two can no longer disagree, and a disagreement would itself be the
     signal that two runs got mixed.
   - **The legs are complementary, and the aggregate hides it.** Per shape, the
-    vector leg is the BEST variant on prose (0.130 against every lexical leg's
-    0.000-0.020), phrase and generic terms, and by far the worst on identifiers
-    (0.345 against BM25's 0.811). An equal-weight fusion cannot express that: the
+    vector leg is the BEST variant on prose, phrase and generic terms and by far
+    the worst on identifiers; the lexical legs are the mirror image. Stated as a
+    direction and not as magnitudes, deliberately: the direction has held across
+    every run while the magnitudes moved with the corpus, and the per-shape table
+    in `docs/kg-cli-reference.md` carries the figures from one run where they can
+    be regenerated together. An equal-weight fusion cannot express that: the
     leg that is wrong for a query shape contributes placements at full weight
     beside the leg that is right for it. Shape-aware weighting is the direction
     this points; nothing was changed on the strength of 54 queries. A new
@@ -80,8 +83,8 @@ below an install actually has.
     visible — before it, a weak leg and a badly fused good one were
     indistinguishable from outside.
   - **Prose queries are not unanswerable after all**, which an earlier reading of
-    this data got wrong: the lexical legs score 0.000 on them, but the vector leg
-    scores 0.130.
+    this data got wrong: every lexical leg scores 0.000 on them and the vector leg
+    reaches them. (Magnitude omitted for the reason above.)
   - Judgements name deterministic entity IDs only; the loader **refuses** a file
     naming a hand-written note's UUID, which is neither stable across a rewrite
     nor the author's to publish.
