@@ -4,24 +4,44 @@ import (
 	"fmt"
 	"log"
 	"math/rand"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/coder/hnsw"
 )
 
-// vectorPopulation is one HNSW graph over one kind of vector.
+// vectorPopulation is one searchable set of vectors over one kind of vector,
+// answered either approximately through an HNSW graph or exactly by scanning
+// every vector.
 //
-// nodeCount is how many vectors the graph holds. A neighbour search needs it
-// as the ceiling for growing k: without it, a search asking for more distinct
-// entities than the graph can supply would widen forever.
+// nodeCount is how many vectors the population holds. A neighbour search needs
+// it as the ceiling for growing k: without it, a search asking for more
+// distinct entities than the population can supply would widen forever.
+//
+// nodes is every vector in insertion order, kept in BOTH modes. It is what the
+// exact scan reads, and in approximate mode it costs a node struct per vector —
+// the []float32 is the same backing array the graph holds, not a copy — which
+// buys the ability to compute the exact answer a graph search is being compared
+// against. Measuring the graph's recall needs ground truth; holding it is
+// cheaper than a second pass over Kuzu to recover it.
 type vectorPopulation struct {
-	graph     *hnsw.Graph[string]
+	graph     *hnsw.Graph[string] // nil in exact mode
+	nodes     []hnsw.Node[string]
 	nodeCount int
 }
 
-// newVectorPopulation returns an empty, reproducibly seeded graph.
-func newVectorPopulation() *vectorPopulation {
+// newVectorPopulation returns an empty population.
+//
+// exact selects the search method and nothing else: the two modes hold the same
+// vectors and return results in the same shape, so every caller above `search`
+// is indifferent to which one it got. An exact population does not build the
+// graph at all — there is nothing to approximate with — so it also skips
+// the insertion cost the graph charges per vector.
+func newVectorPopulation(exact bool) *vectorPopulation {
+	if exact {
+		return &vectorPopulation{}
+	}
 	g := hnsw.NewGraph[string]()
 	g.Distance = hnsw.CosineDistance           // smaller = more similar
 	g.Rng = rand.New(rand.NewSource(hnswSeed)) //nolint:gosec // reproducibility, not secrecy
@@ -33,8 +53,83 @@ func (p *vectorPopulation) add(nodes []hnsw.Node[string]) {
 	if len(nodes) == 0 {
 		return
 	}
-	p.graph.Add(nodes...)
+	p.nodes = append(p.nodes, nodes...)
+	if p.graph != nil {
+		p.graph.Add(nodes...)
+	}
 	p.nodeCount += len(nodes)
+}
+
+// search returns the k nodes nearest to query, nearest first, by whichever
+// method this population was built for.
+//
+// The one place the two modes diverge. Everything above it — `nearest`, its
+// widening loop, the per-entity collapse, both callers — is written against
+// this signature and cannot tell the methods apart, which is what makes the
+// mode a property of how a result was COMPUTED rather than of what it means.
+func (p *vectorPopulation) search(query []float32, k int) []hnsw.Node[string] {
+	if p.graph != nil {
+		return p.graph.Search(query, k)
+	}
+	return p.exactSearch(query, k)
+}
+
+// exactSearch scores every vector in the population and returns the k best.
+//
+// O(n·d) per query against HNSW's O(log n)-ish, which is the whole reason the
+// graph exists — but the constant is a dot product over a few hundred floats,
+// and the graph is rebuilt from Kuzu once per process. Below some corpus size
+// the build alone costs more than every exact query a process will ever run,
+// and on this repository's own graph it does; see
+// BenchmarkVectorSearchExactVsHNSW.
+//
+// Two properties the graph cannot offer, and the reasons this exists:
+//
+//   - It is exact. An approximate search legitimately misses neighbours, so a
+//     measurement taken through one cannot separate a ranking change from a
+//     recall change in the index underneath it.
+//   - It is deterministic. HNSW's connectivity depends on insertion order and
+//     its level RNG, and the index is in-memory and rebuilt per process, so two
+//     runs over identical vectors return different neighbours. hnswSeed fixes
+//     the RNG and buildIndex fixes the order, and together they are still not
+//     enough: measured on a bit-identical corpus with the reranker off, nDCG@10
+//     for the vector leg ranged 0.052 across six runs while the exact-scan legs
+//     were bit-identical.
+//
+// The sort is total — similarity, then node key — so a truncation at k is
+// reproducible even when several vectors tie, which the float32-sourced
+// similarities do more often than their width suggests.
+func (p *vectorPopulation) exactSearch(query []float32, k int) []hnsw.Node[string] {
+	if k <= 0 || len(p.nodes) == 0 {
+		return nil
+	}
+
+	type scored struct {
+		node *hnsw.Node[string]
+		sim  float64
+	}
+	ranked := make([]scored, len(p.nodes))
+	for i := range p.nodes {
+		ranked[i] = scored{
+			node: &p.nodes[i],
+			sim:  cosineSimilarity32(query, p.nodes[i].Value),
+		}
+	}
+	sort.Slice(ranked, func(a, b int) bool {
+		if ranked[a].sim != ranked[b].sim {
+			return ranked[a].sim > ranked[b].sim
+		}
+		return ranked[a].node.Key < ranked[b].node.Key
+	})
+
+	if k > len(ranked) {
+		k = len(ranked)
+	}
+	out := make([]hnsw.Node[string], k)
+	for i := range out {
+		out[i] = *ranked[i].node
+	}
+	return out
 }
 
 // projectIndex holds the lazily built vector indices for a single project plus
@@ -104,22 +199,32 @@ func (idx *projectIndex) totalNodes() int {
 // the sequence vectors arrive in, so a fixed seed alone would not make a
 // rebuild reproducible if Kuzu yielded the build rows in a different order
 // between processes. buildIndex and addObservationVectors therefore ORDER BY
-// a stable key (e.id, o.id). Seed plus insertion order together are what make
-// an index built twice from the same vectors have the same shape, and a query
-// against it return the same results.
+// a stable key (e.id, o.id).
 //
 // hnsw.NewGraph seeds from time.Now().UnixNano(). The index is in-memory and
 // lazily rebuilt, so every process gets a different graph shape from identical
 // data — and recall genuinely diverged on that: two runs of the same probe
 // over the same 221 vectors disagreed about whether a given document was
-// reachable at all. An approximate index legitimately misses things; it must
-// at least miss the same things every time, for the same reason
-// KeywordSearchFiltered carries an id tiebreak.
+// reachable at all. Fixing the seed narrows that; it does not close it.
 //
-// No unit test pins this. Divergence needs a marginal neighbourhood, and every
-// fixture small enough to build in a test returned identical results seeded or
-// not — so a test here would pass either way and guarantee nothing. The one
-// line stands on the mechanism: a clock-seeded index cannot be reproducible.
+// IT DOES NOT MAKE A REBUILD REPRODUCIBLE, and this comment claimed it did.
+// Measured against the repository's own graph — a bit-identical pinned corpus,
+// a verified-deterministic embedder, the reranker off — six runs of the same
+// judged query set gave nDCG@10 of 0.268 six times for the lexical-only arms
+// and 0.154 0.181 0.190 0.181 0.169 0.138 for the vector arm, a range of 0.052.
+// So seed plus insertion order leave something else varying. They are worth
+// keeping: they remove two sources of divergence, and a narrower spread is
+// better than a wider one. They are simply not a guarantee, and the fix for
+// code that needs one is to stop approximating — see
+// vectorPopulation.exactSearch and Store.SetExactVectorSearch, which is what
+// `kg search-eval --exact-vectors` uses so a measurement is not reporting the
+// index's variance as the ranking's.
+//
+// No unit test pins the seed. Divergence needs a marginal neighbourhood, and
+// every fixture small enough to build in a test returned identical results
+// seeded or not — so a test here would pass either way and guarantee nothing.
+// The determinism that IS testable is the exact path's, and
+// TestExactSearchIsDeterministic pins that instead.
 //
 // The value itself is arbitrary. Only its fixedness matters.
 const hnswSeed = 0x6b67 // "kg"
@@ -131,11 +236,20 @@ func obsNodeKey(observationID string) string {
 	return "obs:" + observationID
 }
 
-// vectorIndexCache manages per-project HNSW indices.
+// vectorIndexCache manages per-project vector indices.
 // It is embedded in Store and is safe for concurrent use.
+//
+// It also owns the exact/approximate mode, rather than Store doing so. The mode
+// decides how every population in a cached index was BUILT — an exact one has
+// no graph at all — so an index built under one mode and searched under the
+// other would answer approximately while the caller believed otherwise. Keeping
+// the flag behind the same mutex as the map is what makes that unrepresentable:
+// the mode in force and the indices built from it change together, or not at
+// all.
 type vectorIndexCache struct {
 	mu      sync.RWMutex
 	indices map[string]*projectIndex // project ID → index
+	exact   bool                     // build populations for exhaustive scan
 }
 
 func newVectorIndexCache() *vectorIndexCache {
@@ -152,11 +266,40 @@ func (c *vectorIndexCache) invalidate(projectID string) {
 	delete(c.indices, projectID)
 }
 
+// setExact changes the search method and discards every index built under the
+// old one. A no-op when the mode is unchanged, so repeated configuration does
+// not throw away a warm index.
+func (c *vectorIndexCache) setExact(on bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.exact == on {
+		return
+	}
+	c.exact = on
+	c.indices = make(map[string]*projectIndex)
+}
+
+// exactMode reports the current search method.
+//
+// Never call this from inside a build func passed to get: get holds the write
+// lock while it builds, and sync.RWMutex is not reentrant, so the RLock here
+// would deadlock. That is precisely why get hands the mode to build as an
+// argument instead of letting it ask.
+func (c *vectorIndexCache) exactMode() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.exact
+}
+
 // get returns the cached index for projectID, building it if necessary.
 // It uses double-checked locking: a fast read-lock path for cache hits and a
 // write-lock path (with a second check) to ensure only one goroutine triggers
 // the expensive KuzuDB rebuild for any given project.
-func (c *vectorIndexCache) get(projectID string, build func() (*projectIndex, error)) (*projectIndex, error) {
+//
+// build receives the mode read under the same write lock that will store its
+// result, so a concurrent setExact cannot land between the two and leave a
+// graph-backed index filed under exact mode.
+func (c *vectorIndexCache) get(projectID string, build func(exact bool) (*projectIndex, error)) (*projectIndex, error) {
 	// Fast path: allow concurrent reads.
 	c.mu.RLock()
 	idx, ok := c.indices[projectID]
@@ -171,7 +314,7 @@ func (c *vectorIndexCache) get(projectID string, build func() (*projectIndex, er
 	if idx, ok = c.indices[projectID]; ok {
 		return idx, nil // another goroutine built it while we waited
 	}
-	idx, err := build()
+	idx, err := build(c.exact)
 	if err != nil {
 		return nil, err
 	}
@@ -180,9 +323,15 @@ func (c *vectorIndexCache) get(projectID string, build func() (*projectIndex, er
 }
 
 // buildIndex fetches every embedded vector for projectID from Kuzu — entity
-// vectors and observation vectors both — and constructs one HNSW graph per
-// population. It is called lazily on the first VectorSearch after a cache miss
-// or invalidation.
+// vectors and observation vectors both — and constructs one population per
+// kind. It is called lazily on the first VectorSearch after a cache miss or
+// invalidation.
+//
+// exact comes from the cache, under the lock that will store the result (see
+// vectorIndexCache.get), and selects how the populations answer: an HNSW graph
+// per population, or an exhaustive scan with no graph built. The Kuzu read is
+// identical either way — the same rows, the same stable ORDER BY — so the two
+// modes differ only in what is done with the vectors after they are read.
 //
 // Observation vectors are what make semantic search useful. An entity vector
 // is the embedding of entityEmbedText (see BatchEmbed) — the entity's type and
@@ -193,7 +342,7 @@ func (c *vectorIndexCache) get(projectID string, build func() (*projectIndex, er
 // start, and until this query existed nothing ever read them.
 //
 // Why they are kept apart rather than indexed together is on projectIndex.
-func (s *Store) buildIndex(projectID string) (*projectIndex, error) {
+func (s *Store) buildIndex(projectID string, exact bool) (*projectIndex, error) {
 	result, err := s.QueryParams(`
 		MATCH (e:Entity)
 		WHERE e.project_id = $project_id AND e.embedding IS NOT NULL
@@ -205,8 +354,8 @@ func (s *Store) buildIndex(projectID string) (*projectIndex, error) {
 	}
 	defer result.Close()
 
-	entityVecs := newVectorPopulation()
-	obsVecs := newVectorPopulation()
+	entityVecs := newVectorPopulation(exact)
+	obsVecs := newVectorPopulation(exact)
 
 	entities := make(map[string]*Entity)
 	nodes := make([]hnsw.Node[string], 0, 256)
@@ -371,4 +520,36 @@ func embeddingFromRaw(raw []any) ([]float32, bool) {
 		}
 	}
 	return emb, true
+}
+
+// SetExactVectorSearch selects how this store answers vector queries: by
+// exhaustive scan when on, through the per-project HNSW graph when off (the
+// default). Switching discards every index built under the previous mode, so a
+// search immediately after pays one rebuild.
+//
+// It exists because an approximate index is the wrong instrument to measure a
+// ranking with. HNSW's answer varies between processes over identical vectors
+// (see hnswSeed), so a difference between two search variants measured through
+// it cannot be separated from the index's own variance — which is how a
+// published "bm25 beats hybrid, 17-4, p=0.007" turned into p=0.078 and then
+// p=0.011 on reruns of the same judged set. `kg search-eval --exact-vectors`
+// turns this on for exactly that reason.
+//
+// It is NOT only a test seam. Exhaustive search is also simply better below
+// some corpus size: it is exact, it is free of the per-process graph build, and
+// the crossover is a property of the graph being searched rather than of this
+// code (BenchmarkVectorSearchExactVsHNSW measures it on whatever graph it is
+// pointed at). The default stays approximate because the crossover for graphs
+// larger than this repository's has not been measured, not because exhaustive
+// is a lesser path.
+func (s *Store) SetExactVectorSearch(on bool) {
+	s.hnswIdx.setExact(on)
+}
+
+// ExactVectorSearch reports whether vector queries are answered exhaustively.
+// Reports what the NEXT index build will use, which is also what every cached
+// index was built with — setExact discards the cache, so the two cannot
+// disagree.
+func (s *Store) ExactVectorSearch() bool {
+	return s.hnswIdx.exactMode()
 }

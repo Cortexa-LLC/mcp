@@ -31,6 +31,7 @@ var (
 	cmpBaseline    string
 	cmpOut         string
 	cmpSummaryOnly bool
+	cmpExact       bool
 )
 
 // compareVariant is one ranking under test.
@@ -255,6 +256,14 @@ somewhere you are willing to keep it.
 			return err
 		}
 		defer store.Close()
+
+		// Same instrument problem as search-eval, and the same default. This
+		// report's whole subject is how far two rankings differ, and the
+		// approximate index moves the vector-fed rankings by more than some of
+		// the differences being reported — so with it on, a diff here cannot be
+		// told from the index having been rebuilt. See
+		// Store.SetExactVectorSearch.
+		store.SetExactVectorSearch(cmpExact)
 
 		variants := compareVariants()
 		if _, ok := variantNamed(variants, cmpBaseline); !ok {
@@ -617,6 +626,8 @@ func init() {
 	searchCompareCmd.Flags().StringVar(&cmpBaseline, "baseline", "hybrid",
 		"Ranking the others are compared against")
 	searchCompareCmd.Flags().StringVar(&cmpOut, "out", "", "Write the report here instead of stdout")
+	searchCompareCmd.Flags().BoolVar(&cmpExact, "exact-vectors", true,
+		"Search vectors exhaustively instead of through the approximate index")
 	searchCompareCmd.Flags().BoolVar(&cmpSummaryOnly, "summary-only", false,
 		"Print only the summary table")
 	searchCompareCmd.Flags().StringVar(&searchScopeName, "scope", "", "Scope to measure")

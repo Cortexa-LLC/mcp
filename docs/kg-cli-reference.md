@@ -1186,20 +1186,56 @@ got *better*, which is the only thing that justifies a stage's cost. It runs the
 same variants `search-compare` does — the functions the shipped search actually
 calls — and scores each against labels, reporting nDCG@k and recall@k.
 
-**Does reranking earn its 2.17s?** Yes, and it is the one result here that holds
-up across repeated measurement. Every number below comes from a **single run** of
-`kg search-eval --judgments docs/eval/kg-judgments.json` (54 queries, 102 graded
-judgements, k=10, recency pinned by the file):
+**Three flags exist because a number nobody can regenerate is not a result**, and
+each of them closes off one way two runs of this command can differ while the
+ranking does not:
+
+| flag | pins | default |
+|---|---|---|
+| `"now"` in the judgement file, or `--now` | the recency anchor, which is part of the ranking | the newest entity, with a warning |
+| `--snapshot <dir>` / `--db <path>` | the corpus, against other processes writing notes | the live graph, with a warning |
+| `--exact-vectors` | the vector index, which is otherwise rebuilt and approximate per process | **on** |
+
+The report's header states what each one resolved to, including a corpus
+fingerprint — entity and observation counts plus a digest over the sorted entity
+ids, so an equal add-and-delete cannot pass for the same corpus. **Two runs whose
+headers match are comparable; two whose headers differ are not**, and the header
+is the first thing to check before reading a delta as a ranking change.
+
+**Does reranking earn its 2.17s?** Yes, but by less than this section once
+claimed. Every number below is **reproducible**: two runs against a pinned
+snapshot with `--exact-vectors` returned identical figures in every cell,
+including the per-shape table.
+
+```bash
+kg search-eval --db <snapshot>/knowledge.db \
+  --judgments docs/eval/kg-judgments.json --summary-only
+```
+
+54 queries, 102 graded judgements, k=10, recency pinned by the file, corpus digest
+`5a3894d6`:
 
 | variant | nDCG@10 | recall@10 | vs `hybrid` | win–loss–tie | sign p |
 |---|---:|---:|---:|---:|---:|
-| `contains` | 0.204 | 0.336 | +0.017 | 12–9–33 | 0.664 |
-| `bm25` | 0.268 | 0.358 | +0.082 | 18–5–31 | 0.011 |
-| `fused` | 0.268 | 0.358 | +0.082 | 18–5–31 | 0.011 |
-| `hybrid` | 0.187 | 0.312 | — | — | — |
-| `rerank` | 0.323 | 0.389 | **+0.137** | **20–4–30** | **0.002** |
-| `vector` | 0.156 | 0.179 | −0.031 | 11–12–31 | 1.000 |
-| `legacy` | 0.259 | 0.352 | +0.072 | 14–6–34 | 0.115 |
+| `contains` | 0.204 | 0.336 | −0.067 | 5–15–34 | 0.041 |
+| `bm25` | 0.268 | 0.358 | −0.003 | 11–7–36 | 0.481 |
+| `fused` | 0.268 | 0.358 | −0.003 | 11–7–36 | 0.481 |
+| `hybrid` | 0.272 | 0.340 | — | — | — |
+| `rerank` | 0.325 | 0.361 | **+0.053** | **12–3–39** | **0.035** |
+| `vector` | 0.318 | **0.432** | +0.046 | 21–12–21 | 0.163 |
+| `legacy` | 0.289 | 0.370 | +0.017 | 10–7–37 | 0.629 |
+
+**These replace an earlier table that was measured through the approximate vector
+index, and the differences are not small.** That table put `rerank` at +0.137 over
+`hybrid` and `vector` at −0.031 — the worst variant. With the index taken out of
+the instrument, reranking's advantage is **+0.053, under half what was published**,
+and the vector leg is the second-best variant and the best by recall at any cutoff.
+The inflation has a single cause: the baseline was being measured through a broken
+index. `hybrid` scores 0.272 here against 0.187 there, so most of what looked like
+the reranker adding value was the baseline being held down.
+
+What survives: reranking still wins, 12–3 on the queries that separate it,
+p=0.035. What does not: the magnitude, and any reading of the vector leg as weak.
 
 Both halves of that table come from the same loop, so the `vs hybrid` column and
 the paired mean are the same quantity — `mean(A) − mean(B)` equals `mean(A − B)`
@@ -1208,47 +1244,198 @@ earlier version of this section came to publish two different deltas for the sam
 comparison.
 
 Read `win–loss–tie` as the sample size. Ties are queries both rankings scored
-identically, and on 54 queries they are most of them, so `rerank`'s 20–4 rests on
-24 informative queries rather than 54.
+identically, and on 54 queries they are most of them, so `rerank`'s 12–3 rests on
+15 informative queries rather than 54.
 
 #### What is stable, and what is not
 
-**`rerank` beats `hybrid` in every run taken so far** (p = 0.001, 0.017, 0.002).
-That is the claim this repository is willing to make.
+Every figure in this section is now reproducible run to run, which it was not
+before: `--exact-vectors` removed the approximate index from the instrument. Two
+consecutive runs against the pinned snapshot agreed in every cell. What follows is
+therefore about *statistical* confidence on 54 queries, not about whether the tool
+returns the same answer twice.
 
-**`bm25` versus `hybrid` is not stable.** The same comparison has read p=0.007,
-p=0.078 and p=0.011 across three runs of the same judgement set against the same
-ranking. It straddles 0.05, so **this graph cannot presently settle whether the
-shipped default is behind BM25 alone** — and a single run that happens to land on
-either side of the line should not be quoted as if it had.
+**`rerank` beats `hybrid`**, 12–3 on the 15 queries that separate them, p=0.035.
+That is the claim this repository is willing to make — at +0.053, not the +0.137
+published earlier.
 
-The cause is corpus drift. Pinning `now` fixes the recency anchor, but the graph
-itself keeps changing: hand-written notes are added between runs, and they enter
-result sets. `hybrid`'s mean has read 0.250, 0.222 and 0.187 across those runs
-with no ranking change at all. A genuinely reproducible number needs the corpus
-pinned too — a snapshot, or an eval restricted to code-derived entities, neither of
-which is implemented.
+**`bm25` versus `hybrid` is settled, and the answer is "no difference".** This
+comparison previously read p=0.007, p=0.078 and p=0.011 across three runs of the
+same judgement set against the same ranking, and the section said the graph could
+not settle it. Measured exactly it is −0.003, 11–7, **p=0.481** — the two rankings
+are indistinguishable on this set. The earlier spread was the index, and the
+published p=0.007 in particular was wrong twice over: wrong anchor, and wrong
+instrument.
+
+**The vector leg is the best single leg, not the worst.** 0.318 nDCG@10 against
+`hybrid`'s 0.272, and recall@10 of 0.432 against everything else's 0.34–0.37 —
+it finds relevant entities the other legs never return. The earlier reading
+(−0.031, worst variant) was an artifact of searching a graph that finds a quarter
+of its own neighbours. Its advantage is not significant by sign test (21–12,
+p=0.163), so the leg being *best* is a stronger claim than this set supports; the
+leg not being *weak* is now firmly established.
+
+**Fusion is leaving that on the table.** `hybrid` fuses the vector leg with the
+lexical legs and lands *below* the vector leg alone on both metrics. On this
+evidence equal-weight RRF is not combining the legs so much as diluting the best
+one — which is the same conclusion the per-shape table reaches from the other
+direction.
+
+**The cause is the approximate vector index, not corpus drift.** An earlier version
+of this section said corpus drift — notes written to the graph between runs — and
+that explanation did not survive being tested. Pinning the corpus barely moved the
+spread.
+
+The test: `--snapshot` copies the database, `CorpusFingerprint` proves the copy is
+the same corpus byte for byte, the embedder was verified deterministic (three runs,
+identical sha256 over the query vectors), and the reranker was off. Six runs of the
+54-query set against that one snapshot:
+
+| variant | run 1 | run 2 | run 3 | run 4 | run 5 | run 6 | range |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `bm25` | 0.268 | 0.268 | 0.268 | 0.268 | 0.268 | 0.268 | **0.000** |
+| `legacy` | 0.253 | 0.246 | 0.264 | 0.265 | 0.251 | 0.238 | 0.027 |
+| `hybrid` | 0.215 | 0.201 | 0.209 | 0.223 | 0.209 | 0.183 | 0.040 |
+| `vector` | 0.154 | 0.181 | 0.190 | 0.181 | 0.169 | 0.138 | 0.052 |
+
+Every arm that touches vectors varies; the purely lexical arm is bit-identical. On
+the live graph the same spread was 0.038, so pinning the corpus changed it by 0.002
+— corpus drift was real and was not the dominant term.
+
+The mechanism is `hnsw_index.go`: the index is an in-memory HNSW graph, rebuilt
+from Kuzu once per process, and an approximate graph's neighbourhoods depend on
+construction details that a fixed RNG seed and a stable insertion order narrow but
+do not pin. The seed's own comment claimed those two together made a rebuild
+reproducible. They do not, and it now says so.
+
+**What this costs the conclusions above.** With a noise floor of 0.040 on `hybrid`:
+
+| comparison | approximate index | exhaustive scan | what changed |
+|---|---:|---:|---|
+| `hybrid` nDCG@10 | 0.183–0.223 | **0.272** | the baseline was held *below* its own range |
+| `vector` nDCG@10 | 0.138–0.190 | **0.318** | worst variant becomes second best |
+| `rerank` vs `hybrid` | +0.137 | **+0.053** | still wins, at under half the published size |
+| `bm25` vs `hybrid` | p = 0.007 / 0.078 / 0.011 | **p = 0.481** | unsettled becomes settled: no difference |
+| rerank pool 10 vs 100 | +0.037 | *not re-measured* | was inside the noise; now answerable |
+
+The pattern is one error, not five. Every arm that reads vectors was measured
+through an index that finds about a quarter of its own nearest neighbours, so every
+such arm was depressed — the baseline most of all, because `hybrid` leans on the
+vector leg more than the lexical variants do. A depressed baseline inflates
+everything measured against it, which is why reranking looked like it was adding
+0.137.
+
+`rerank` vs `hybrid` survived the instability at all, before this, for a reason
+worth keeping in mind: both arms ran in the same process against the same graph
+build, so the index's variance was common to both and cancelled in the pairing.
+That protected the *sign* of the effect. It did nothing for the magnitude, because
+the magnitude depends on where the shared baseline sat.
+
+**The fix is to stop approximating.** `--exact-vectors`, on by default for
+`search-eval` and `search-compare`, scores every stored vector instead of walking
+the graph. It is exact and deterministic, and at this corpus size it is also
+cheaper — see [What the approximate index costs](#what-the-approximate-index-costs).
+
+#### What the approximate index costs
+
+The vector index is an in-memory HNSW graph, built from Kuzu once per process and
+thrown away when the process exits. That shape is what makes the trade go the wrong
+way at this corpus size: an approximate index amortises a build cost over many
+queries, and a CLI invocation runs **one**.
+
+Build cost, paid before the first query (`BenchmarkVectorIndexBuild`, Apple M5 Max,
+1536-wide vectors):
+
+| vectors | exhaustive | HNSW graph |
+|---:|---:|---:|
+| 250 | 22 µs | 162 ms |
+| 2,500 | 9 µs | 2.02 s |
+| 25,000 | 57 µs | 22.3 s |
+
+Exhaustive "build" is an append of slice headers, so it is flat and effectively
+free; the rows above are allocation noise around zero, not a trend.
+
+Query cost against a warm index, k=40 (`BenchmarkVectorSearchExactVsHNSW`):
+
+| vectors | exhaustive | HNSW graph |
+|---:|---:|---:|
+| 250 | 318 µs | 128 µs |
+| 2,500 | 3.33 ms | 204 µs |
+| 25,000 | 33.5 ms | 235 µs |
+
+The graph wins per query, as it must. **The crossover is where the build is repaid:
+about 650–850 queries per index build, and it barely moves with corpus size**,
+because the build cost and the scan cost both grow roughly linearly in the number
+of vectors. A `kg search` runs one query. An MCP server survives longer, but
+`kg embed` invalidates the index on every write, so it rarely accumulates hundreds
+of queries against one build either.
+
+**And the graph's speed is bought with recall.** Measured on this repository's own
+graph — real embeddings, 50 queries each, the exact answer as ground truth
+(`TestVectorIndexRecallAgainstExact`):
+
+| population | vectors | approximate recall@10 | recall@40 |
+|---|---:|---:|---:|
+| entity names | 2,583 | **0.236** | 0.260 |
+| observation prose | 338 | **0.392** | 0.541 |
+
+The index finds about a quarter of the true nearest neighbours on the population
+that matters most. That is not a tuning problem to be fixed with a larger
+`EfSearch` — widening the neighbour search was tried earlier for a different
+reason and changed nothing (see `nearest`).
+
+(The synthetic fixture in the same file reports far worse recall — 0.075 at 2,500
+vectors, 0.000 at 25,000. Discount it. Its vectors are uniform random in 1536
+dimensions, where everything is very nearly equidistant from everything, so the
+"true top 40" is an arbitrary slice of a near-tie. The real-embedding figures
+above are the ones to quote.)
+
+End to end on the shipped command, reranker off, same query, three runs each:
+
+| | `kg search` wall clock |
+|---|---:|
+| HNSW graph | 3.33 s, 3.32 s, 3.34 s |
+| exhaustive | 1.02 s, 1.02 s, 1.60 s |
+
+**3.3× faster, and the result pages differ** — the exhaustive run surfaces
+`Indexer.Index`, the `Indexer` type and its test near the top of the page, which
+the approximate run does not return at all.
+
+So at this scale the approximate index is slower end to end, less accurate, and
+non-reproducible. The default for ordinary search is nonetheless still the graph:
+these figures say exhaustive is better for a short-lived process over a graph of
+up to tens of thousands of vectors, and nothing here measures a hub serving
+hundreds of queries against one build over a far larger corpus, which is the case
+the graph is for. `search-eval` uses exhaustive search by default because an
+unreproducible instrument cannot measure anything; changing what `kg search` does
+is a separate decision with its own evidence to gather.
 
 #### The legs are complementary, which the aggregate hides
 
 | shape | n | `contains` | `bm25` | `hybrid` | `vector` | `rerank` |
 |---|---:|---:|---:|---:|---:|---:|
-| generic | 8 | 0.135 | 0.126 | 0.042 | **0.243** | 0.133 |
-| identifier | 16 | 0.619 | **0.811** | 0.593 | 0.232 | **0.962** |
-| phrase | 10 | 0.004 | 0.011 | 0.000 | **0.110** | 0.051 |
-| prose | 20 | 0.000 | 0.020 | 0.013 | **0.083** | 0.025 |
+| generic | 8 | 0.135 | 0.126 | 0.012 | **0.302** | 0.048 |
+| identifier | 16 | 0.619 | 0.811 | 0.847 | 0.589 | **0.957** |
+| phrase | 10 | 0.004 | 0.011 | 0.000 | **0.184** | 0.050 |
+| prose | 20 | 0.000 | 0.020 | 0.050 | **0.173** | 0.067 |
 
 The vector leg is the **best** variant on prose, phrase and generic terms and the
-**worst** on identifiers; the lexical legs are the mirror image. This direction
-has held across every run even as the magnitudes moved, which is why it is stated
-as a direction and not a number. So the vector leg is complementary rather than
-weak, and an equal-weight fusion cannot express that: the leg that is wrong for a
-query shape places results at full weight beside the leg that is right for it.
-Shape-aware weighting is where this points; nothing has been changed on the
-strength of 54 drifting queries.
+**worst** on identifiers; the lexical legs are the mirror image. The direction held
+across every run even while the magnitudes were still moving, which is why earlier
+versions of this section stated it as a direction only. The magnitudes above are
+now reproducible, and they make the split wider than it looked: 0.302 against
+0.126 on generic terms, 0.184 against 0.011 on phrases, and 0.173 against 0.020 on
+prose, with identifiers running the other way at 0.589 against 0.811.
+
+So the vector leg is complementary rather than weak, and an equal-weight fusion
+cannot express that: the leg that is wrong for a query shape places results at
+full weight beside the leg that is right for it. `hybrid` scoring below `vector`
+overall is what that costs. Shape-aware weighting is where this points; nothing
+has been changed on the strength of 54 queries, which is a confidence limit rather
+than a reproducibility one now.
 
 It also corrects something: prose queries are **not** unanswerable here. Every
-lexical leg scores 0.000 on them; the vector leg reaches them.
+lexical leg scores 0.000 or 0.020 on them; the vector leg reaches 0.173.
 
 Two readings that are *not* available from these tables:
 

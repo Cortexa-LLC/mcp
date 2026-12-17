@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cortexa-llc/mcp/kg/internal/knowledge"
 	"github.com/cortexa-llc/mcp/kglib"
 	"github.com/spf13/cobra"
 )
@@ -35,6 +36,9 @@ var (
 	evalSummaryOnly bool
 	evalBaseline    string
 	evalNow         string
+	evalDB          string
+	evalSnapshot    string
+	evalExact       bool
 )
 
 // judgmentFile is the on-disk shape of a judgement set.
@@ -148,11 +152,17 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 			k = 10
 		}
 
-		store, projectID, dbPath, err := openCompareStore()
+		store, projectID, dbPath, pinnedCorpus, err := openEvalStore()
 		if err != nil {
 			return err
 		}
 		defer store.Close()
+
+		// Before any search, so no index is built under the other mode and
+		// silently reused. Applied here rather than inside openEvalStore
+		// because that function has three success paths and this must hold on
+		// all of them; one call on the single caller cannot be half-applied.
+		store.SetExactVectorSearch(evalExact)
 
 		variants := compareVariants()
 		if _, ok := variantNamed(variants, evalBaseline); !ok {
@@ -213,6 +223,12 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 		fmt.Fprintf(out, "# database:   %s\n", rel)
 		fmt.Fprintf(out, "# project:    %s\n", projectID)
 		fmt.Fprintf(out, "# judgements: %s (%d queries)\n", evalJudgments, len(set.Queries))
+		if fp, err := store.CorpusFingerprint(projectID); err == nil {
+			fmt.Fprintf(out, "# corpus:     %s%s\n", fp,
+				map[bool]string{true: " (pinned)", false: ""}[pinnedCorpus])
+		} else {
+			fmt.Fprintf(out, "# corpus:     unreadable: %v\n", err)
+		}
 		fmt.Fprintf(out, "# k:          %d\n", k)
 		if pinned {
 			fmt.Fprintf(out, "# recency:    pinned by the judgement set, %s\n", now.UTC().Format(time.RFC3339))
@@ -223,8 +239,28 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 			fmt.Fprintf(out, "# and every recency-sensitive score with it, so these numbers are not\n")
 			fmt.Fprintf(out, "# comparable with a run taken before that write. Add \"now\" to the file.\n")
 		}
+		fmt.Fprintf(out, "# vectors:    %s\n",
+			map[bool]string{
+				true:  "exhaustive scan (exact, deterministic)",
+				false: "approximate index (NOT deterministic; see the warning below)",
+			}[store.ExactVectorSearch()])
 		fmt.Fprintf(out, "# reranker:   available=%v\n", rerankerAvailable())
 		fmt.Fprintf(out, "# full-text index present: %v\n", hasFTS)
+		if !pinnedCorpus {
+			fmt.Fprintf(out, "#\n# WARNING: this ran against the LIVE graph, which other processes write\n")
+			fmt.Fprintf(out, "# to. Every write adds entities a result page can surface, so a run here\n")
+			fmt.Fprintf(out, "# is only comparable with another whose corpus digest matches, above.\n")
+			fmt.Fprintf(out, "# Use --snapshot to pin it.\n")
+		}
+		if !store.ExactVectorSearch() {
+			fmt.Fprintf(out, "#\n# WARNING: vector queries went through the APPROXIMATE index, whose graph\n")
+			fmt.Fprintf(out, "# is rebuilt per process and whose answer therefore differs between runs\n")
+			fmt.Fprintf(out, "# over identical vectors. Measured on a pinned corpus with the reranker\n")
+			fmt.Fprintf(out, "# off, six runs of a 54-query set ranged 0.052 nDCG@10 for the vector arm\n")
+			fmt.Fprintf(out, "# and 0.040 for hybrid, while the lexical-only arms were bit-identical.\n")
+			fmt.Fprintf(out, "# Any difference smaller than that is the index, not the ranking.\n")
+			fmt.Fprintf(out, "# Remove --exact-vectors=false to measure the ranking instead.\n")
+		}
 		if set.About != "" {
 			fmt.Fprintf(out, "#\n# %s\n", strings.ReplaceAll(strings.TrimSpace(set.About), "\n", "\n# "))
 		}
@@ -436,6 +472,85 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 	},
 }
 
+// openEvalStore opens the database to measure, and reports whether it is pinned.
+//
+// "Pinned" means nothing else can write to it for the duration, which the live
+// graph cannot promise: other MCP servers hold it open and record notes, and
+// each note is an entity a result page can surface. Comparing two runs across
+// that is comparing two corpora.
+func openEvalStore() (*kglib.Store, string, string, bool, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, "", "", false, err
+	}
+	projectID := projectIDFromCwd(cwd)
+
+	if evalDB != "" && evalSnapshot != "" {
+		return nil, "", "", false, fmt.Errorf(
+			"--db and --snapshot are alternatives: one evaluates a database that " +
+				"already exists, the other makes one first")
+	}
+
+	if evalDB != "" {
+		store, err := knowledge.OpenStoreReadOnly(evalDB)
+		if err != nil {
+			return nil, "", "", false, fmt.Errorf("open %s: %w", evalDB, err)
+		}
+		return store, projectID, evalDB, true, nil
+	}
+
+	// Resolve the live path through the ordinary scope logic, then let go of it
+	// before copying: a snapshot taken while this process holds the database
+	// open is still a consistent FILE copy, but releasing first keeps the two
+	// opens from being confused for each other in a lock error.
+	live, projectID, dbPath, err := openCompareStore()
+	if err != nil {
+		return nil, "", "", false, err
+	}
+	if evalSnapshot == "" {
+		return live, projectID, dbPath, false, nil
+	}
+	live.Close()
+
+	copyPath, err := snapshotDatabase(dbPath, evalSnapshot)
+	if err != nil {
+		return nil, "", "", false, err
+	}
+	store, err := knowledge.OpenStoreReadOnly(copyPath)
+	if err != nil {
+		return nil, "", "", false, fmt.Errorf("open snapshot %s: %w", copyPath, err)
+	}
+	return store, projectID, copyPath, true, nil
+}
+
+// snapshotDatabase copies a Kuzu database and its format stamp into dir.
+//
+// The format stamp is copied, not optional. go-kuzu does not report a format
+// mismatch -- the open fails with a bare status and the sidecar is how this
+// repository tells one storage format from another. A snapshot taken with a
+// hand-rolled `cp` that omitted it would open against the wrong format
+// expectation and fail in a way that names nothing, which is exactly why this
+// is a flag rather than a line in the docs.
+func snapshotDatabase(dbPath, dir string) (string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("create snapshot directory: %w", err)
+	}
+	dest := filepath.Join(dir, filepath.Base(dbPath))
+
+	// copyFile is journal.go's, and it returns nil for a source that does not
+	// exist -- which is the right behaviour for the stamp: a database written
+	// before the stamp existed has none, and that is a real state rather than a
+	// failure. It reads the whole file into memory, which for a multi-hundred-MB
+	// graph is a large but brief allocation; acceptable for a tool that makes a
+	// snapshot once per measurement session.
+	for _, suffix := range []string{"", ".format.json"} {
+		if err := copyFile(dbPath+suffix, dest+suffix); err != nil {
+			return "", fmt.Errorf("snapshot %s: %w", filepath.Base(dbPath+suffix), err)
+		}
+	}
+	return dest, nil
+}
+
 // signTestP is the two-sided exact sign-test p-value for win/loss counts.
 //
 // Ties are excluded, which is what makes it a sign test rather than a vote: a
@@ -572,6 +687,9 @@ func loadJudgments(path string) (*judgmentFile, error) {
 
 func init() {
 	searchEvalCmd.Flags().StringVar(&evalJudgments, "judgments", "", "Relevance judgement file (required)")
+	searchEvalCmd.Flags().StringVar(&evalDB, "db", "", "Evaluate this database instead of the project's (read-only)")
+	searchEvalCmd.Flags().StringVar(&evalSnapshot, "snapshot", "", "Copy the project's database into this directory first, and evaluate the copy")
+	searchEvalCmd.Flags().BoolVar(&evalExact, "exact-vectors", true, "Search vectors exhaustively instead of through the approximate index (off reports the index's variance as the ranking's)")
 	searchEvalCmd.Flags().StringVar(&evalNow, "now", "", "RFC3339 instant recency is measured from (default: the file's own \"now\", else the newest entity)")
 	searchEvalCmd.Flags().IntVar(&evalK, "k", 0, "Cutoff for nDCG and recall (default: the file's own k, else 10)")
 	searchEvalCmd.Flags().StringVar(&evalBaseline, "baseline", "hybrid", "Variant the nDCG delta is measured against")

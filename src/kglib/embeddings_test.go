@@ -56,8 +56,8 @@ func TestBatchEmbed_HNSWInvalidation(t *testing.T) {
 
 	// Warm up the HNSW cache (with empty index – no embeddings exist yet).
 	// After this, an entry exists in hnswIdx.indices for projectID.
-	store.hnswIdx.get(projectID, func() (*projectIndex, error) {
-		return store.buildIndex(projectID)
+	store.hnswIdx.get(projectID, func(exact bool) (*projectIndex, error) {
+		return store.buildIndex(projectID, exact)
 	})
 
 	// Sanity-check: cache entry exists before BatchEmbed.
@@ -112,8 +112,8 @@ func TestBatchEmbed_NoInvalidationWhenNoEntities(t *testing.T) {
 	embedder := &mockEmbedder{dim: embeddingDim}
 
 	// Warm up the HNSW cache with an empty index.
-	store.hnswIdx.get(projectID, func() (*projectIndex, error) {
-		return store.buildIndex(projectID)
+	store.hnswIdx.get(projectID, func(exact bool) (*projectIndex, error) {
+		return store.buildIndex(projectID, exact)
 	})
 
 	// Sanity-check: cache entry exists.
@@ -154,8 +154,8 @@ func TestSetEmbedding_HNSWInvalidation(t *testing.T) {
 	}
 
 	// Warm up the HNSW cache.
-	store.hnswIdx.get(projectID, func() (*projectIndex, error) {
-		return store.buildIndex(projectID)
+	store.hnswIdx.get(projectID, func(exact bool) (*projectIndex, error) {
+		return store.buildIndex(projectID, exact)
 	})
 
 	store.hnswIdx.mu.Lock()

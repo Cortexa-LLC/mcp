@@ -11,6 +11,64 @@ below an install actually has.
 
 ### Fixed
 
+- **Vector search can now be exact, because the approximate index was making the
+  evaluation unreproducible — and a published explanation of that was wrong.**
+  `kg search-eval` reported that run-to-run instability came from corpus drift:
+  notes written to the live graph between runs. Tested with the corpus pinned byte
+  for byte (`--snapshot` plus a corpus digest), a verified-deterministic embedder
+  and the reranker off, `hybrid` still ranged 0.040 nDCG@10 across six runs against
+  0.038 on the live graph. **Pinning the corpus changed the spread by 0.002, so
+  corpus drift was not the dominant cause.** The cause is `hnsw_index.go`: an
+  in-memory HNSW graph, rebuilt per process, whose neighbourhoods a fixed RNG seed
+  and a stable insertion order narrow but do not pin. The seed's own comment
+  claimed those two together made a rebuild reproducible; it now states the
+  measurement that disproves it.
+  - `Store.SetExactVectorSearch` makes a store answer vector queries by scanning
+    every stored vector instead of walking the graph. `kg search-eval` turns it on
+    by default (`--exact-vectors=false` opts back out, and the report then carries
+    a warning naming the measured noise floor). Both the single-population path
+    and the fused path go through one `vectorPopulation.search` seam, so neither
+    can be left on the other mode.
+  - **Every published figure that touches vectors moves, and in one direction.**
+    Re-measured exactly, with two consecutive runs agreeing in every cell: the
+    `hybrid` baseline rises from 0.183-0.223 to **0.272**, the `vector` leg from
+    0.138-0.190 to **0.318** (worst variant to second best, and best of all by
+    recall at 0.432), reranking's advantage falls from +0.137 to **+0.053**
+    (p=0.035, still a win), and `bm25` vs `hybrid` resolves from p=0.007 / 0.078 /
+    0.011 to **p=0.481** -- the two are indistinguishable, which settles a question
+    the docs said this graph could not settle. One error explains all of it: every
+    vector-fed arm was depressed by an index that finds about a quarter of its own
+    nearest neighbours, the baseline worst of all, and a depressed baseline
+    inflates whatever is measured against it.
+  - **Measured on real embeddings, not a synthetic fixture.** On this
+    repository's graph the approximate index returns recall@10 of 0.236 on entity
+    vectors and 0.392 on observation vectors against the exact answer
+    (`TestVectorIndexRecallAgainstExact`, 50 queries each). The synthetic
+    benchmark in the same file reports far worse and should be discounted:
+    uniformly random 1536-dimensional vectors are nearly equidistant, so its
+    "true top 40" is an arbitrary slice of a near-tie.
+  - **Exhaustive search is not only a test seam -- at this corpus size it is
+    faster end to end.** The graph wins per query (204 us against 3.33 ms at 2,500
+    vectors) and loses on the build it has to amortise first (2.02 s against
+    microseconds), so the crossover sits at roughly 650-850 queries per index
+    build and barely moves with corpus size. A `kg search` runs one query, and
+    `kg embed` invalidates the index on every write, so almost nothing reaches
+    that crossover. Probed on the shipped command with the reranker off,
+    `kg search` ran 3.33 s / 3.32 s / 3.34 s through the graph and 1.02 s / 1.02 s
+    / 1.60 s exhaustively -- **3.3x faster, with result pages that differ**:
+    the exhaustive run surfaces entities the approximate run does not return at
+    all. `BenchmarkVectorIndexBuild` and `BenchmarkVectorSearchExactVsHNSW`
+    measure the two halves separately so the crossover can be recomputed rather
+    than assumed.
+  - **What is NOT changed: the default for ordinary search.** `kg search` still
+    uses the graph. The figures above say exhaustive is better for a short-lived
+    process over a graph of up to tens of thousands of vectors; nothing here
+    measures a long-lived hub serving hundreds of queries against one build over
+    a much larger corpus, which is the case the graph exists for. Flipping that
+    default is a separate change with its own evidence to gather.
+  - A test comment in `rerank_swebench_test.go` referred to `applyRerank`, which
+    does not exist; the comparator it mirrors is in `rerank()`.
+
 - **The documented cost of reranking was wrong in both directions, and is now
   measured.** `docs/kg-cli-reference.md` described the cost as "one model forward
   pass per candidate" and put the figure at "roughly 0.5–1.1s"; neither survived
@@ -48,19 +106,19 @@ below an install actually has.
   ranking *moved*; nothing could report whether it got *better*. It runs the same
   variants `search-compare` does — the functions the shipped search really calls —
   so the report cannot describe a ranking nobody runs.
-  - **Reranking does earn its cost against the shipped default**, and it is the one
-    result that has held across every run: +0.137 mean nDCG@10 over `hybrid`, 20
-    wins to 4, sign test p=0.002 (and p=0.001 and p=0.017 in two earlier runs).
+  - **Reranking does earn its cost against the shipped default**, but by less than
+    first published: +0.053 mean nDCG@10 over `hybrid`, 12 wins to 3, sign test
+    p=0.035, measured exactly and reproducibly. The figure first published here
+    was +0.137 at p=0.002; see the vector-index entry above for why it was
+    inflated and what else it inflated.
   - **`bm25` versus `hybrid` is NOT stable and should not be quoted.** The same
     comparison has read p=0.007, p=0.078 and p=0.011 across three runs of the same
     judgement set against the same ranking. It straddles 0.05, so this graph cannot
     presently settle whether the shipped default is behind BM25 alone.
-  - **The cause is corpus drift, which pinning `now` does not fix.** The recency
-    anchor is pinned, but the graph keeps changing -- hand-written notes added
-    between runs enter result sets, and `hybrid`'s mean has read 0.250, 0.222 and
-    0.187 with no ranking change at all. A reproducible number needs the corpus
-    pinned too (a snapshot, or an eval restricted to code-derived entities);
-    neither is implemented.
+  - **The cause was diagnosed as corpus drift, and that diagnosis was wrong** --
+    see the correction in Fixed, below. Pinning the corpus changed the spread by
+    0.002. The dominant term is the approximate vector index, which is rebuilt
+    per process and answers differently each time.
   - **The paired statistics are computed by the tool, not by hand.** An earlier
     version of this PR published an aggregate table from one run and sign tests
     from a later one; because the corpus had drifted between them, the two
@@ -91,17 +149,22 @@ below an install actually has.
   - **The judgement file pins `now`, and an earlier published number is why.**
     Recency is part of the shipped ranking and the anchor used to be "the newest
     entity in the graph", so ANY write to the graph moved it. Between two runs of
-    this set with no ranking change at all, an unrelated note written by another
-    process moved `hybrid` from nDCG@10 0.226 to 0.202 and `bm25` vs `hybrid`
-    from p=0.007 to p=0.078. **The p=0.007 was published before the anchor was
-    pinned, and it was wrong** — the apparent "BM25 beats the shipped default"
-    result does not survive a reproducible measurement. A set with no `now` now
-    gets a warning in the report header.
+    this set with no ranking change at all, `hybrid` read nDCG@10 0.226 and then
+    0.202, and `bm25` vs `hybrid` read p=0.007 and then p=0.078. **The p=0.007
+    was published before the anchor was pinned, and it was wrong** — the apparent
+    "BM25 beats the shipped default" result does not survive a reproducible
+    measurement. A set with no `now` now gets a warning in the report header.
+    (The *movement* was attributed to a note written by another process. That
+    attribution does not hold -- the same spread appears with the corpus pinned
+    byte for byte -- but an unpinned anchor does move with any write, so pinning
+    it remains a fix for a real defect, just not for this one.)
   - **What these numbers are not.** Both metrics are over the judged set rather
     than the corpus, the judgements are one author's reading rather than an
     independent annotation, and they cover code-derived entities only. Pinning
     the anchor does not pin the corpus: notes added later still enter result
-    sets, so two runs compare strictly only against the same graph.
+    sets, so two runs compare strictly only against the same graph -- and
+    pinning the corpus is still not sufficient on its own, which is what the
+    exact vector path in Fixed addresses.
   - **A falsified comment went with it.** `search-compare`'s query-set note
     claimed camelCase identifiers are ones "BM25 cannot tokenize and only the
     substring leg reaches". Measured false here: BM25 scores 0.811 on the 16

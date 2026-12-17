@@ -470,8 +470,8 @@ func (s *Store) VectorSearchFiltered(projectID string, queryEmbedding []float32,
 	}
 
 	// Obtain (or lazily build) the HNSW index for this project.
-	idx, err := s.hnswIdx.get(projectID, func() (*projectIndex, error) {
-		return s.buildIndex(projectID)
+	idx, err := s.hnswIdx.get(projectID, func(exact bool) (*projectIndex, error) {
+		return s.buildIndex(projectID, exact)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build vector index: %w", err)
@@ -585,9 +585,11 @@ func (idx *projectIndex) nearest(
 	}
 
 	collect := func(k int) []vectorCandidate {
-		// Search returns the k nearest neighbours sorted by ascending distance.
-		// Node.Value is the stored vector; cosine similarity is ours to compute.
-		neighbours := pop.graph.Search(queryEmbedding, k)
+		// search returns the k nearest neighbours, nearest first, by whichever
+		// method this population was built for — approximate or exhaustive; see
+		// vectorPopulation.search. Node.Value is the stored vector; cosine
+		// similarity is ours to compute.
+		neighbours := pop.search(queryEmbedding, k)
 		best := make(map[string]int, len(neighbours)) // entity ID → candidates index
 		out := make([]vectorCandidate, 0, len(neighbours))
 		for _, node := range neighbours {
@@ -794,8 +796,8 @@ func (s *Store) vectorOrders(
 		limit = 20
 	}
 
-	idx, err := s.hnswIdx.get(projectID, func() (*projectIndex, error) {
-		return s.buildIndex(projectID)
+	idx, err := s.hnswIdx.get(projectID, func(exact bool) (*projectIndex, error) {
+		return s.buildIndex(projectID, exact)
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("build vector index: %w", err)
