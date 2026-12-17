@@ -47,6 +47,10 @@ const (
 	// vectors are separate populations: see projectIndex.
 	legVectorName  = "vector-name"
 	legVectorProse = "vector-prose"
+	// One leg over both vector populations, score-merged rather than
+	// rank-fused. Named distinctly so a result's MatchType says which of the
+	// two vector orderings produced it.
+	legVectorMerged = "vector"
 )
 
 // errNoFTSIndex means this database carries no full-text index, which is a

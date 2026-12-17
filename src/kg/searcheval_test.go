@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -352,5 +353,55 @@ func TestSnapshotDatabaseCopiesTheWholeDatabase(t *testing.T) {
 	}
 	if got.Entities != 1 {
 		t.Errorf("snapshot holds %d entities, want the 1 written before the copy", got.Entities)
+	}
+}
+
+func TestResolveEvalLimit(t *testing.T) {
+	// The page size and the metric cutoff are separate knobs, and the one
+	// combination that must never run is a page shallower than the cutoff: it
+	// reports recall@k that is really recall@limit, under the wrong column
+	// heading. See resolveEvalLimit for the measurement that forced the split.
+	cases := []struct {
+		name    string
+		limit   int
+		k       int
+		want    int
+		wantErr bool
+	}{
+		{"unset follows k", 0, 10, 10, false},
+		{"negative follows k", -1, 20, 20, false},
+		{"equal to k is the old behaviour", 10, 10, 10, false},
+		{"deeper page than cutoff is the point", 100, 10, 100, false},
+		{"page one short of the cutoff is refused", 9, 10, 0, true},
+		{"page far short of the cutoff is refused", 10, 100, 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveEvalLimit(tc.limit, tc.k)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("resolveEvalLimit(%d, %d) = %d, want an error",
+						tc.limit, tc.k, got)
+				}
+				// The message has to name both numbers, or the caller cannot
+				// tell which one to change.
+				for _, want := range []string{
+					fmt.Sprintf("--limit %d", tc.limit),
+					fmt.Sprintf("--k %d", tc.k),
+				} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q does not mention %q", err, want)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveEvalLimit(%d, %d): %v", tc.limit, tc.k, err)
+			}
+			if got != tc.want {
+				t.Errorf("resolveEvalLimit(%d, %d) = %d, want %d",
+					tc.limit, tc.k, got, tc.want)
+			}
+		})
 	}
 }

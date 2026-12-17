@@ -142,6 +142,44 @@ func compareVariants() []compareVariant {
 				return s.HybridSearch(p, q, qv.Vector, qv.Apply(cfg))
 			},
 		},
+		{
+			// Per-query leg routing: a symbol query to the lexical legs, a
+			// natural-language query to the merged vector ranking, the losing
+			// leg kept as reach beneath the winner, and the cross-encoder run
+			// only on symbol queries. See kglib.ClassifyQuery.
+			//
+			// Carries the flag explicitly because ShapeRouting is opt-in, so
+			// "hybrid" -- documented to follow the shipped default, whatever it
+			// currently is -- is still equal-weight fusion and remains the
+			// baseline this is measured against. If the default is ever flipped
+			// this variant inverts rather than disappears: it becomes
+			// ShapeRouting=false under a name saying so, because comparing the
+			// default against itself measures nothing.
+			//
+			// It needs a reranker for the same reason "rerank" does, because
+			// half of what it measures is the DECISION not to call one: with no
+			// model installed it would silently become "routed fusion" and be
+			// reported under a name claiming more. That also keeps it and
+			// "hybrid" differing in exactly one thing.
+			//
+			// Goes last in the slice regardless of where it belongs
+			// conceptually, because inserting it would reorder every existing
+			// report -- the same reason "vector" was appended rather than
+			// inserted.
+			name:          "routed",
+			needsFTS:      true,
+			needsReranker: true,
+			run: func(s *kglib.Store, p, q string, n int, cfg kglib.SearchConfig) ([]*kglib.SearchResult, error) {
+				cfg.Limit = n
+				cfg.ShapeRouting = true
+				applyReranker(&cfg)
+				if cfg.Reranker == nil {
+					return nil, fmt.Errorf("no reranker available")
+				}
+				qv := knowledge.SearchEmbedding(s, p, q)
+				return s.HybridSearch(p, q, qv.Vector, qv.Apply(cfg))
+			},
+		},
 	}
 }
 

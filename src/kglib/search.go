@@ -35,6 +35,41 @@ type SearchConfig struct {
 	KeywordWeight float64
 	VectorWeight  float64
 
+	// ShapeRouting weights the legs per query instead of equally, routes a
+	// natural-language query to the merged vector ranking, and gates the
+	// reranker on the same classification. See ClassifyQuery for the
+	// measurement that motivates it and for what the rule gets wrong.
+	//
+	// OPT-IN, despite measuring better. At the shipped page size of 20 against
+	// the judged set, routing scores nDCG@20 of 0.434 against equal-weight
+	// fusion's 0.258 — 35 wins to 2, sign test p=0.000 — with recall@20 of
+	// 0.566 against 0.373, and it costs LESS because the cross-encoder stops
+	// running on the 70% of queries where a 3ms leg beats it.
+	//
+	// It is still off by default because turning it on fails eight tests in
+	// this package, and those tests are right. Four pin reranker mechanics —
+	// the pool, the head/tail scale, a single-result pass — using
+	// natural-language queries that routing deliberately stops reranking; those
+	// would only need ShapeRouting: false to keep testing what they are about.
+	// The other four are the real obstacle. Three pin that the two vector
+	// populations are ranked separately, named separately, and rewarded for
+	// agreeing (see projectIndex), which the routed path discards by merging
+	// them; one pins that explicit leg weights reach distinct legs, which
+	// routing overrides by design.
+	//
+	// So defaulting this on is not a flag flip, it is replacing a documented
+	// design that has its own measurement behind it — and the evidence for
+	// replacing it is 54 queries judged by one author on one corpus. That is
+	// enough to ship the capability and recommend it. It is not enough to
+	// reverse those tests unilaterally.
+	//
+	// It OVERRIDES KeywordWeight and VectorWeight when set, rather than
+	// multiplying with them. Two mechanisms both scaling the same legs would
+	// make a caller's explicit weights silently mean something different
+	// depending on a flag they may not have set, and the point of the explicit
+	// weights is to be able to measure one ratio against another.
+	ShapeRouting bool
+
 	// RecencyWeight scaled an additive recency term in the summed ranking. The
 	// fused ranking uses recency only to break ties, where there is nothing to
 	// scale, so this is read only on the RankingSummed path.
@@ -732,6 +767,56 @@ func (s *Store) fusedHybridSearch(projectID, query string, queryEmbedding []floa
 	entities := map[string]*Entity{}
 	var legs []rrfLeg
 
+	// Resolved once, before any leg is built, so both sides are weighted from
+	// one classification. Classifying twice would be two chances to disagree
+	// about the same query.
+	keywordWt, vectorWt := config.keywordWeight(), config.vectorWeight()
+	shape := ShapeNatural
+	if config.ShapeRouting {
+		shape = ClassifyQuery(query)
+		keywordWt, vectorWt = routedWeights(shape)
+	}
+
+	// A natural-language query is answered by the vector ranking, with the
+	// lexical legs demoted to reach beneath it rather than interleaved through
+	// it. Weighting them 8:1 was tried first and is not enough: measured per
+	// shape it scored 0.072 on generic terms, 0.027 on phrases and 0.043 on
+	// prose, against the vector ranking's own 0.302, 0.206 and 0.224. Weight
+	// cannot fix it because the damage is not the lexical legs outranking the
+	// vector ones — it is two vector POPULATIONS being rank-fused with each
+	// other, which costs more than the lexical dilution did. See
+	// vectorMergedOrder.
+	routeToVectors := config.ShapeRouting && shape == ShapeNatural && len(queryEmbedding) > 0
+
+	// Gate the reranker by CLEARING it, not by carrying a second flag.
+	//
+	// config is a value, so this is local to one search. Everything downstream
+	// then reads one fact: fetchDepth sizes the legs from it, and
+	// fuseAttachAndRerank decides the pool and the forward pass from it. A
+	// boolean beside a non-nil Reranker was the first attempt, and it left
+	// fetchDepth still reading the field — so a natural query fetched a
+	// 100-deep candidate pool for a model that was never going to be called.
+	//
+	// The reason to do it this way is that one fact cannot drift from itself,
+	// NOT that the deep pool was hurting. It was predicted to be hurting, by
+	// the argument on projectIndex that short entity names score spuriously
+	// high against short queries — and the prediction was wrong. Clearing the
+	// field cut the pool to the page and moved generic-term nDCG@20 from 0.141
+	// only to 0.151, still far below the vector ranking's own 0.302, while
+	// costing 0.015 overall (0.449 to 0.434). So the deep pool was mildly
+	// HELPING, the generic-term gap has some other cause that is not yet
+	// identified, and this comment previously asserted the opposite.
+	//
+	// The 0.015 is accepted rather than tuned away. Recovering it means making
+	// candidate depth a knob separate from model use — arguably correct, since
+	// the two were only ever tied together because the reranker was the one
+	// caller that wanted a deep pool — but that is a third constant justified
+	// by eight generic queries, which is the shape of every number this change
+	// retracts.
+	if config.ShapeRouting && config.Reranker != nil && !rerankWorthIt(shape) {
+		config.Reranker = nil
+	}
+
 	// Every leg fetches to the rerank pool's depth, not the page's: a reranker
 	// can only promote a candidate some leg produced. See fetchDepth.
 	fetch := config.fetchDepth(config.Limit)
@@ -741,9 +826,21 @@ func (s *Store) fusedHybridSearch(projectID, query string, queryEmbedding []floa
 			return nil, err
 		}
 		lexical, err := s.lexicalLegs(projectID, query, fetch, config.Filter,
-			config.keywordWeight(), entities)
+			keywordWt, entities)
 		if err != nil {
 			return nil, err
+		}
+		if routeToVectors {
+			// Reach, not order. Every lexical hit is collapsed to one rank
+			// below the whole vector ranking, so a lexical-only entity is still
+			// reachable — which is the thing a weight of zero would throw away
+			// — while contributing nothing to the order above it. Both legs
+			// share the one rank deliberately: on a natural query their
+			// internal orders are worth 0.033 and 0.022 nDCG, so preserving
+			// them would be encoding noise as precedence.
+			for i := range lexical {
+				lexical[i].uniformRank = fetch + 1
+			}
 		}
 		legs = append(legs, lexical...)
 	}
@@ -754,17 +851,82 @@ func (s *Store) fusedHybridSearch(projectID, query string, queryEmbedding []floa
 		// each is ranked within itself and fused by rank. See projectIndex for
 		// the measurement that forced this, and fuseRRF's doc comment for why
 		// rank fusion is right ACROSS sources and wrong within one.
-		nameIDs, proseIDs, err := s.vectorOrders(projectID, queryEmbedding, fetch, config.Filter, entities)
-		if err != nil {
-			return nil, fmt.Errorf("vector search: %w", err)
+		if routeToVectors {
+			merged, err := s.vectorMergedOrder(projectID, queryEmbedding, fetch, config.Filter, entities)
+			if err != nil {
+				return nil, fmt.Errorf("vector search: %w", err)
+			}
+			legs = append(legs, rrfLeg{name: legVectorMerged, ids: merged, weight: vectorWt})
+		} else {
+			nameIDs, proseIDs, err := s.vectorOrders(projectID, queryEmbedding, fetch, config.Filter, entities)
+			if err != nil {
+				return nil, fmt.Errorf("vector search: %w", err)
+			}
+			legs = append(legs,
+				rrfLeg{name: legVectorName, ids: nameIDs, weight: vectorWt},
+				rrfLeg{name: legVectorProse, ids: proseIDs, weight: vectorWt},
+			)
 		}
-		legs = append(legs,
-			rrfLeg{name: legVectorName, ids: nameIDs, weight: config.vectorWeight()},
-			rrfLeg{name: legVectorProse, ids: proseIDs, weight: config.vectorWeight()},
-		)
 	}
 
 	return s.fuseAttachAndRerank(legs, entities, projectID, query, config)
+}
+
+// vectorMergedOrder returns ONE ranking over both vector populations, ordered by
+// each entity's best similarity — the ordering VectorSearchFiltered produces.
+//
+// This is the cross-population cosine comparison projectIndex documents as
+// unsound, used deliberately, and the measurement is why. Ranking the two
+// populations separately and fusing them by rank — which is what vectorOrders
+// exists for, and what the unsoundness argument prescribes — scores nDCG@20 of
+// 0.178 on the judged set. Merging them by raw similarity, the "unsound" way,
+// scores 0.340. The interleaving cost of fusing two complementary rankings into
+// one page is simply larger here than the scale-mismatch cost the fusion was
+// introduced to avoid.
+//
+// That does not retract the unsoundness. A short entity name really does score
+// higher against a short query than the passage that answers it, and that
+// remains true in this ordering. It says the two defects are not the same size,
+// and on this corpus the one being traded away is the bigger one. Both orderings
+// stay reachable — vectorOrders for the fused path, this for the routed one — so
+// the comparison can be re-run on a corpus where the balance differs.
+func (s *Store) vectorMergedOrder(
+	projectID string,
+	queryEmbedding []float32,
+	limit int,
+	filter SearchFilter,
+	entities map[string]*Entity,
+) ([]string, error) {
+	fitted, err := fitEmbedding(queryEmbedding)
+	if err != nil {
+		return nil, fmt.Errorf("query embedding: %w", err)
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+
+	idx, err := s.hnswIdx.get(projectID, func(exact bool) (*projectIndex, error) {
+		return s.buildIndex(projectID, exact)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("build vector index: %w", err)
+	}
+
+	candidates := mergeByBestSimilarity(
+		idx.nearest(idx.entityVecs, fitted, limit, filter),
+		idx.nearest(idx.obsVecs, fitted, limit, filter),
+	)
+	ids := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if c.entity == nil {
+			continue
+		}
+		if _, known := entities[c.entity.ID]; !known {
+			entities[c.entity.ID] = c.entity
+		}
+		ids = append(ids, c.entity.ID)
+	}
+	return ids, nil
 }
 
 // vectorOrders returns each vector population's entities in its own similarity

@@ -11,6 +11,80 @@ below an install actually has.
 
 ### Fixed
 
+- **Search can route each query to the leg that answers it, instead of fusing all
+  four legs equally.** `SearchConfig.ShapeRouting`, measured by `kg search-eval`
+  as the `routed` variant. **Opt-in, not the default** -- see the last bullet for
+  why, which is the most useful thing in this entry. Measured at the shipped page
+  size of 20 against the 54-query judged set, corpus pinned and vectors exact:
+  nDCG@20 **0.434 against 0.258**, recall@20 **0.566 against 0.373**, 35 wins to
+  2, sign test **p=0.000**. At a page of 10 it is 0.413 against 0.272, 25-1,
+  p=0.000. It also costs LESS, because the cross-encoder no longer runs on the
+  70% of queries where a 3ms leg beats it.
+  - **Equal-weight fusion was scoring below BOTH of its own legs, on BOTH
+    metrics**: 0.258 nDCG@20 against keyword-only's 0.281, and 0.373 recall
+    against vector-only's 0.463. Dilution cannot do that -- it moves a score
+    toward the weaker leg, not past both. RRF treats cross-leg agreement as
+    evidence, which needs legs that hunt the same thing and differ at the
+    margin; these legs are complementary (lexical wins identifiers 0.811 to
+    0.589, vector wins every other shape), so there is no agreement to find and
+    RRF interleaves. Two rankings interleaved into twenty slots get about ten
+    each, so whatever each leg held at its own ranks 11-20 is dropped from both.
+  - **`kglib.ClassifyQuery` is the whole classifier**: one whitespace-separated
+    token that is not a plain lowercase word. Written from the definition of an
+    identifier and checked against the judgement file's hand-written `shape`
+    labels afterwards, not tuned to them -- the labels and this package share an
+    author, so a rule fitted to agree with them and then scored on the same
+    queries would be grading its own annotation. It agrees on 54/54. An
+    all-lowercase single-token identifier is genuinely ambiguous and is routed to
+    the vector legs, which is where the eight such judged queries do better
+    anyway.
+  - **The losing leg is weighted down, never off.** A leg at zero contributes no
+    REACH, so a query whose answer only that leg can see becomes unanswerable
+    rather than mis-ranked. On a natural-language query the lexical legs collapse
+    to a single rank beneath the entire vector ranking: reachable, contributing
+    nothing to the order above them. Their internal orders are worth 0.033 and
+    0.022 nDCG on those queries, so preserving them would encode noise as
+    precedence.
+  - **Two hypotheses were falsified along the way, and both are recorded where
+    they were wrong.** First: "fusion dilutes the vector leg, so raise its
+    weight" -- raising it makes nDCG fall monotonically, 0.258 to 0.177. Second:
+    "a natural query only needs the vector legs weighted up" -- at 8:1 it still
+    scored 0.072/0.027/0.043 on generic, phrase and prose against the vector
+    ranking's own 0.302/0.206/0.224, because the damage was one level down: the
+    two vector POPULATIONS were being rank-fused against each other. Score-merging
+    them scores 0.340 where rank-fusing them scores 0.178.
+  - **That adopts a comparison `projectIndex` documents as unsound**, on purpose.
+    A short entity name really does outscore the passage that answers a short
+    query, and that argument stands. What the measurement shows is that the two
+    defects are not the same size, and on this corpus the interleaving cost is
+    the larger one. Both orderings stay reachable (`vectorOrders` and
+    `vectorMergedOrder`) so the trade can be re-tested where it tips the other
+    way.
+  - **Known gap, stated rather than tuned away.** On generic single-word terms
+    routing scores 0.151 against the vector ranking's 0.302, and the cause is not
+    yet identified -- the deep-candidate-pool explanation was tested and
+    disproved. Closing it is worth doing; guessing at it on eight queries is not.
+  - **Why it is not the default.** Setting it in `DefaultSearchConfig` fails
+    eight `kglib` tests, and they are right to fail. Four pin cross-encoder
+    mechanics using natural-language queries that routing stops reranking, and
+    would need only `ShapeRouting: false`. The other four are the obstacle:
+    three pin that the two vector populations are ranked separately, named
+    separately and rewarded for agreeing, and one pins that explicit leg weights
+    reach distinct legs -- routing discards the first three and overrides the
+    fourth. Flipping the default therefore replaces a documented design that has
+    its own measurement behind it, on the strength of 54 queries judged by one
+    author on one corpus. Enough to ship and recommend; not enough to reverse
+    those tests unilaterally.
+  - `kg search-eval` and `kg search-compare` gain `--exact-vectors`-style
+    reproducibility knobs for this work too: `--limit` (page size, separate from
+    `--k`) and `--keyword-weight` / `--vector-weight`. `--limit` exists because
+    `--k` had been driving `SearchConfig.Limit`, so four "cutoffs" were four
+    different rankings; the tell was `hybrid` scoring 0.272 at k=10 and 0.258 at
+    k=20, which one ranking cannot do when the ideal is fixed. **Its first
+    implementation was itself a no-op** -- parsed, printed in the header, and
+    never passed to the variants, each of which overwrites `cfg.Limit` from its
+    own parameter.
+
 - **Vector search can now be exact, because the approximate index was making the
   evaluation unreproducible — and a published explanation of that was wrong.**
   `kg search-eval` reported that run-to-run instability came from corpus drift:

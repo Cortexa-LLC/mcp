@@ -1336,6 +1336,146 @@ the magnitude depends on where the shared baseline sat.
 the graph. It is exact and deterministic, and at this corpus size it is also
 cheaper — see [What the approximate index costs](#what-the-approximate-index-costs).
 
+#### Routing beats fusing
+
+If the legs are complementary, the question is not how to blend them but which
+one to trust for a given query. `SearchConfig.ShapeRouting` does that: it
+classifies the query, sends a symbol query to the lexical legs and a
+natural-language query to the merged vector ranking, keeps the losing leg as
+reach beneath the winner, and runs the cross-encoder only where the
+cross-encoder earns it. It is **opt-in** — `SearchConfig.ShapeRouting`, measured
+here as the `routed` variant — for the reason at the end of this section.
+
+**The classifier is one sentence** — a single whitespace-separated token that is
+not a plain lowercase word (`kglib.ClassifyQuery`). `BM25SearchFiltered`,
+`checkEmbedModel` and `rerankPool` are symbols; `embedding`, `search` and
+`vector` are not, and nothing with a space in it is. It is deliberately
+syntactic and deliberately written from the definition of an identifier rather
+than tuned against the judgement file, because the `shape` labels in that file
+were written by the same author as this package — a classifier fitted to agree
+with them and then scored on those same queries would be grading its own
+annotation. Written first and checked after, it agrees with all 54 labels, which
+is evidence the labels are syntactic rather than evidence the classifier is
+clever.
+
+What it knowingly gets wrong: an all-lowercase single-token identifier
+(`rerank`, `journal`, a package name) is indistinguishable from a concept word.
+That case is genuinely ambiguous, not misclassified, and the eight such queries
+in the judged set are better served by the vector legs anyway (0.302 against
+0.191) — so the ambiguity resolves the way the rule already resolves it.
+
+**A natural-language query is answered by the vector ranking, not by a reweighted
+fusion.** Weighting the vector legs 8:1 was the first attempt and it barely
+moved: generic, phrase and prose scored 0.072 / 0.027 / 0.043 against the vector
+ranking's own 0.302 / 0.206 / 0.224. The damage was one level down — `vectorOrders`
+splits the embeddings into an entity-name leg and an observation-prose leg and
+rank-fuses *those two against each other*, which is the same interleaving defect
+applied to two populations. Score-merging them (`vectorMergedOrder`) scores 0.340
+where rank-fusing them scores 0.178, so the routed path uses the merged order as
+a single leg.
+
+That deliberately adopts the cross-population cosine comparison `projectIndex`
+documents as **unsound**. The argument still holds — a short entity name really
+does outscore the passage that answers a short query — but the two defects are
+not the same size, and here the interleaving cost is the larger one. Both
+orderings stay in the code so the trade can be re-tested on a corpus where it
+tips the other way.
+
+**Neither leg is ever switched off.** On a natural query the lexical legs
+collapse to one rank *beneath the entire vector ranking* rather than being
+dropped: a lexical-only entity stays reachable, which weight-zero would destroy,
+while contributing nothing to the order above it. Their internal orders are worth
+0.033 and 0.022 nDCG on those queries, so keeping them would encode noise as
+precedence.
+
+**What it scores**, at the shipped page size of 20, corpus pinned and vectors
+exact:
+
+| variant | nDCG@20 | recall@20 | vs `hybrid` | win–loss–tie | sign p |
+|---|---:|---:|---:|---:|---:|
+| `hybrid` (equal-weight fusion, the default) | 0.258 | 0.373 | — | — | — |
+| `rerank` (always) | 0.375 | 0.534 | +0.117 | 27–6–21 | 0.000 |
+| `vector` alone | 0.340 | 0.492 | +0.082 | 24–12–18 | 0.065 |
+| **`routed`** | **0.434** | **0.566** | **+0.176** | **35–2–17** | **0.000** |
+
+Per shape, which is where the gain comes from and also where it does not:
+
+| shape | n | `hybrid` | `rerank` | `vector` | `routed` |
+|---|---:|---:|---:|---:|---:|
+| generic | 8 | 0.012 | 0.157 | **0.302** | 0.151 |
+| identifier | 16 | 0.778 | 0.957 | 0.589 | **0.957** |
+| phrase | 10 | 0.023 | 0.155 | 0.206 | **0.213** |
+| prose | 20 | 0.058 | 0.107 | 0.224 | **0.240** |
+
+**Generic single-word terms are the one shape routing does not fix** — 0.151
+against the vector ranking's 0.302. The obvious explanation, that the routed path
+fetched a 100-deep candidate pool and surfaced spurious short names, was tested
+and disproved: cutting the pool to the page moved it only to 0.151 from 0.141 and
+cost 0.015 overall. The cause is unidentified and is recorded as open rather than
+guessed at on eight queries.
+
+**Why it is not the default, despite the numbers.** Turning `ShapeRouting` on in
+`DefaultSearchConfig` fails eight tests in `kglib`, and those tests are right.
+Four pin cross-encoder mechanics — the pool, the head/tail scale, a single-result
+pass — using natural-language queries that routing deliberately stops reranking;
+those need only `ShapeRouting: false` to keep testing what they are about. The
+other four are the obstacle: three pin that the two vector populations are ranked
+separately, named separately, and rewarded for agreeing, and one pins that
+explicit leg weights reach distinct legs. Routing discards the first three by
+merging the populations and overrides the fourth by design.
+
+So flipping the default is not a flag change, it is replacing a documented design
+that has its own measurement behind it — and the case for replacing it is 54
+queries judged by one author against one corpus. That is enough to ship the
+capability, measure it honestly and recommend it. It is not enough to reverse
+those tests on its own authority. Doing so is a deliberate follow-up with its own
+evidence, starting with a judged set this package's author did not write.
+
+**The reranker runs only on symbol queries.** At the shipped page size the
+cross-encoder scores 0.957 on identifier queries against BM25's 0.811 — a real
+gain on the shape that was already strongest. On the other three shapes the
+vector legs beat it outright: 0.157 against 0.302 on generic terms, 0.155 against
+0.206 on phrases, 0.107 against 0.224 on prose. So on 38 of 54 judged queries the
+model was spending 2.17s to come second to a leg that costs about 3ms. Gating it
+is worth roughly that much latency on 70% of queries.
+
+It also never improved the top hit: scored at k=1, reranking reads 0.267 against
+the fused order's 0.278. The gain is in ranks 2–20 — real for a reader scanning a
+page, nothing at all for a caller that takes the first result.
+
+#### Equal-weight fusion loses to both of its own legs
+
+`hybrid` fuses the lexical legs with the vector legs at equal weight. Swept at
+the shipped page size of 20, with the reranker off:
+
+| weighting | nDCG@20 | recall@20 |
+|---|---:|---:|
+| keyword only (1 : 0.001) | **0.281** | 0.426 |
+| **equal (1 : 1) — what ships** | 0.258 | 0.373 |
+| vector only (0.001 : 1) | 0.178 | **0.463** |
+
+**Fusion is below either leg alone on both metrics at once.** That is not one leg
+diluting the other — dilution moves a score toward the weaker leg, it does not
+move it past both. Raising the vector weight does not fix it either; nDCG falls
+monotonically from 0.258 to 0.177 as the vector legs are favoured, while recall
+climbs. There is no ratio on this curve that beats picking a side.
+
+The mechanism is the page. RRF treats agreement across legs as evidence, which
+needs the legs to be hunting the same thing and differing at the margin. These
+legs are **complementary, not redundant** — the per-shape table below shows them
+as near mirror images — so there is no agreement to find, and RRF interleaves.
+Interleaving two rankings into twenty slots gives each about ten, so whatever
+each leg held at its own ranks 11–20 is dropped from both. Hence a fused page
+that is simultaneously less precise than the lexical page and shallower than the
+vector page.
+
+The honest conclusion is that the knob was the wrong thing to look for.
+`rrfLeg.weight` has always carried the note that equal weights were "the only
+setting with anything behind them, which is to say no evidence against", and that
+`kg search-compare` was how another ratio would be justified. The sweep is that
+measurement, and its answer is that no global ratio is the fix — see
+[Routing beats fusing](#routing-beats-fusing).
+
 #### What the approximate index costs
 
 The vector index is an in-memory HNSW graph, built from Kuzu once per process and
