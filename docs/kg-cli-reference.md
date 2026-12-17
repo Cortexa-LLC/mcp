@@ -1473,6 +1473,61 @@ default is ever revisited: routing wins by being right about query *shape*, and 
 corpus whose queries skew to one shape would move the aggregate without the
 mechanism changing at all.
 
+#### The lexical tier reorders the vector page, and is documented not to
+
+Routing is not uniformly best, and one of the gaps is a defect rather than a
+tuning result. On **generic** queries — the six single lowercase words
+`embedding`, `search`, `vector`, `journal`, `federation`, `provenance` — the
+routed default scores **0.175** against the `vector` variant's **0.377**. Those
+queries all classify as `ShapeNatural` and route to the vector ranking, so the
+two should agree.
+
+They do not, and it is not a retrieval difference: `VectorSearchFiltered` and
+`vectorMergedOrder` both call `mergedVectorCandidates`, so the candidate set and
+its similarity order are shared. The divergence is introduced by the fusion.
+
+`fusedHybridSearch` collapses the lexical legs to `uniformRank = fetch + 1` and
+argues, correctly, that a lexical-ONLY entity cannot displace a vector one: at
+8:1 it scores 1/81 against a vector hit's 8/100 even far down the page. From
+that it concludes the lexical legs supply "reach, not order". **That conclusion
+does not follow, because RRF sums across legs** (`scores[id] += ...`). An entity
+present in a lexical leg *and* the vector leg receives both terms, and the bonus
+is large against the spread it competes with:
+
+| quantity | value |
+|---|---:|
+| one lexical leg's bonus | 1/81 = 0.0123 |
+| vector leg, rank 1 | 8/61 = 0.1311 |
+| vector leg, rank 20 | 8/80 = 0.1000 |
+| **entire 20-rank spread of the vector leg** | **0.0311** |
+| one bonus as a share of that spread | **40%** |
+
+So a single lexical match promotes an entity past **7** better vector matches,
+and a match in both lexical legs past **15** — most of the page. Worked on the
+observed case: `SearchEmbedding` sits at vector rank 4 and appears in `contains`,
+giving 8/64 + 1/81 = 0.1373 against `HasEmbeddings`' 8/61 = 0.1311 at vector rank
+1. It is promoted to first, which is exactly what `kg search-compare "embedding"`
+shows.
+
+The ratio is therefore not the influence. Tuning it inside the documented 4:1–10:1
+plateau cannot fix this, because the lever is `rrfK = 60` damping the vector
+leg's internal order into a 24% spread while an undamped bonus sits on top of it.
+
+**Why the existing mutation test missed it.** The comment cites setting
+`uniformRank` to 1 and observing no order change. That mutation varies the
+bonus's *size* (1/61 against 1/81) while leaving its *existence* untouched, and
+existence is what reorders. Testing the artifact, not the property — the same
+defect this repository keeps rediscovering.
+
+**Routing is what made the cross-encoder's removal measurable.** Routing first
+shipped with the model gated to symbol queries, where it was worth 0.957 against
+the lexical legs' 0.811 and was skipped on the three shapes where the vector
+ranking beat it outright. With that gate in place its marginal contribution was
++0.047 nDCG@20 and **+0.000 recall** — it reordered pages it could not widen. That
+is the measurement the removal rests on; see
+[Reranking: removed](#reranking-removed). The `routed` figures above are
+post-removal, with no model involved at all.
+
 #### Equal-weight fusion loses to both of its own legs
 
 `hybrid` fuses the lexical legs with the vector legs at equal weight. Swept at
