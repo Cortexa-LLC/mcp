@@ -9,6 +9,43 @@ below an install actually has.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The routed path's subordinate leg no longer reorders the page its trusted leg
+  ranked.** `reachOnly` strips from the subordinate legs every entity a dominant leg
+  already ranked, which is what "reach, not order" always meant and what the weight
+  ratio alone never delivered. Measured on one corpus digest, nDCG@20 rises 0.339 ->
+  **0.368** and **recall@20 holds at 0.545**, which was the gate: dedup had to preserve
+  reach, because reach is the whole case for routing being the default.
+  - Removing the id rather than zeroing the weight is the point. A weight of zero would
+    take the leg's reach with it; an entity only the subordinate leg can see still
+    reaches the page, beneath everything the trusted leg found, and an entity both found
+    keeps exactly its dominant rank.
+  - **Three of four query shapes now reach or pass the best any single leg scores** --
+    identifier 0.745 -> 0.748 (`bm25`'s own 0.748), phrase 0.169 -> 0.202 (above
+    `vector`'s 0.162), prose 0.188 -> 0.208 (above `vector`'s 0.197). Applied to both
+    routes, since the defect was symmetric.
+  - **Known shortfall: generic terms improved 0.175 -> 0.270 but remain below
+    `vector`'s 0.377.** Something beyond the lexical bonus still separates the two paths
+    on that shape. The leading hypothesis is visibility handling --
+    `VectorSearchFiltered` applies `rankResults` in score space while the fused path
+    applies `rrfVisibilityOffset` in rank space -- which is UNVERIFIED.
+  - **The nDCG case did not get stronger, and should not be claimed.** Against `vector`
+    the sign test moved from p=0.345 to **p=1.000** (11-11): the judged set still cannot
+    separate routing from simply using the vector leg on ranking quality. Recall remains
+    the only solid ground, and `legacy` still beats routing on identifiers (0.805) while
+    `vector` still beats it on generic terms.
+  - **`MatchType` is now less informative**, and this bit one test. It names only the
+    legs that contributed to THAT entity, so a subordinate leg never appears on an
+    entity the trusted leg found. `TestShapeRoutingWiresTheLegsItClaims` read the top
+    hit -- the one entity both sides reach -- so it observed leg wiring at exactly the
+    place the fix removes the evidence. Corrected to observe a vector-only entity, with
+    the inverted-classifier guard kept and re-verified by mutation. The property it
+    guards was never broken.
+  - The 8:1 ratio is now nearly inert: with overlap removed the subordinate leg only
+    ranks entities the dominant leg did not, and `uniformRank` already pins those
+    beneath the page.
+
 ### Documented
 
 - **The routed path's lexical tier reorders the vector page, and the code said it does
