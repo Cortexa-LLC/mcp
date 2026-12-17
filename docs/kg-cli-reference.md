@@ -1528,6 +1528,59 @@ is the measurement the removal rests on; see
 [Reranking: removed](#reranking-removed). The `routed` figures above are
 post-removal, with no model involved at all.
 
+#### The generic-shape gap is the visibility penalty, and is left alone deliberately
+
+After routing stopped letting its subordinate leg reorder the winner, generic terms
+went 0.175 -> 0.270 nDCG@20 and stayed below the `vector` variant's 0.377. The
+remaining gap is not routing. It is that the two paths demote unexported symbols
+through **two different mechanisms at wildly different strengths**:
+
+| path | mechanism | measured strength on this corpus |
+|---|---|---|
+| `VectorSearchFiltered` -> `rankResults` | `score - 0.15` in cosine space | **>17 rank positions** |
+| the fused and routed paths | `rrfVisibilityOffset = 2` in rank space | exactly **2 positions** |
+
+For the query `vector`, `vec`, `vectorOnly` and `hasVector` occupy routed ranks 1-3 and
+are absent from the `vector` variant's **entire top 20**. Both paths draw the same
+candidates from `mergedVectorCandidates` in the same similarity order; only the
+demotion differs, by roughly nine times.
+
+**The judged set cannot say which is right, and on this shape it cannot even be
+neutral.** Classified by entity kind, the six generic queries' graded answers are six
+exported symbols and six files -- and **zero unexported symbols**. Files carry no
+visibility and are never penalised. So on generic queries, demoting unexported symbols
+is pure upside *by construction*: it can only displace entities the set treats as
+irrelevant, whatever a reader would have wanted. 0.377 is not evidence of a better
+ranking; it is evidence that a harsher penalty removes rows this set declines to grade.
+
+| shape | exported | unexported | no visibility |
+|---|---:|---:|---:|
+| **generic** | 6 | **0** | 6 |
+| identifier | 8 | 5 | 0 |
+| phrase | 8 | 3 | 4 |
+| prose | 16 | 8 | 9 |
+
+What the harsher penalty frees up is also worth looking at. With `vec`, `vectorOnly`
+and `hasVector` gone -- real vector-handling code, merely unexported -- the slots below
+fill with `Vet` (a CI job), `math` (an import), `Components` (a doc heading) and `OUT`
+and `BIN` (Makefile variables). Those cost nothing on nDCG only because they rank
+*beneath* the graded answers.
+
+**So the gap is recorded and not closed.** Closing it would mean the fused path adopting
+a score-space penalty, and `rrfVisibilityOffset`'s own comment already rejects that:
+"Unlike subtracting a constant from the score, this does not depend on how the scores
+happen to be distributed." That is exactly the defect visible here -- 0.15 is worth two
+positions on a spread-out ranking and seventeen on a tightly clustered one, with no way
+to predict which from the constant. A float penalty is also recorded as "how the float
+version went wrong". Trading a predictable mechanism for an unpredictable one, to chase
+a number this set produces by construction, is the same move the three retired ranking
+measurements in this document each made.
+
+**What would settle it:** add unexported symbols as graded answers to the generic
+queries. If the gap shrinks or inverts, the metric was the artifact. That means
+extending the judged set, which is the real constraint on every number here -- 39
+queries, one author, no second judge.
+
 #### Equal-weight fusion loses to both of its own legs
 
 `hybrid` fuses the lexical legs with the vector legs at equal weight. Swept at
