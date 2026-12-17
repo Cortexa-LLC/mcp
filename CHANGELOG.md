@@ -41,9 +41,12 @@ below an install actually has.
     nearest neighbours, the baseline worst of all, and a depressed baseline
     inflates whatever is measured against it.
   - **Measured on real embeddings, not a synthetic fixture.** On this
-    repository's graph the approximate index returns recall@10 of 0.236 on entity
-    vectors and 0.392 on observation vectors against the exact answer
-    (`TestVectorIndexRecallAgainstExact`, 50 queries each). The synthetic
+    repository's graph the approximate index returns recall@10 of 0.236 and 0.232
+    on entity vectors across two runs, and 0.392 and 0.376 on observation vectors,
+    against the exact answer (`TestVectorIndexRecallAgainstExact`, 50 queries
+    each). Two figures because two runs disagreed -- the same per-process variance
+    this entry is about, visible in the measurement of itself, while the exact arm
+    is bit-identical. The synthetic
     benchmark in the same file reports far worse and should be discounted:
     uniformly random 1536-dimensional vectors are nearly equidistant, so its
     "true top 40" is an arbitrary slice of a near-tie.

@@ -1376,8 +1376,13 @@ graph — real embeddings, 50 queries each, the exact answer as ground truth
 
 | population | vectors | approximate recall@10 | recall@40 |
 |---|---:|---:|---:|
-| entity names | 2,583 | **0.236** | 0.260 |
-| observation prose | 338 | **0.392** | 0.541 |
+| entity names | 2,583 | **0.236 / 0.232** | 0.260 / 0.250 |
+| observation prose | 338 | **0.392 / 0.376** | 0.541 / 0.522 |
+
+Two figures per cell because two runs gave two answers. That is not measurement
+noise to be averaged away — it is the same per-process graph variance this whole
+section is about, showing up in the measurement of itself. The exact arm of the
+same test is bit-identical across runs.
 
 The index finds about a quarter of the true nearest neighbours on the population
 that matters most. That is not a tuning problem to be fixed with a larger

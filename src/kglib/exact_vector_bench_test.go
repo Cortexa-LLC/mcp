@@ -109,9 +109,13 @@ func BenchmarkVectorSearchExactVsHNSW(b *testing.B) {
 // speed above is traded for. Run with -benchtime=1x; the metric, not the
 // ns/op, is the output.
 //
-// This is what `nodes` being kept in approximate mode pays for. The exact
-// answer is available from the same population the graph is built over, so
-// ground truth needs no second pass over Kuzu and no separate fixture.
+// Ground truth comes from a SECOND population built over the same vectors in
+// exact mode, not from the graph-backed one: an approximate population retains
+// no flat vector list, because nothing reads it (see vectorPopulation). Here
+// both are built from one in-memory fixture, so the duplication costs an
+// insertion pass and no extra Kuzu read; TestVectorIndexRecallAgainstExact
+// pays for two real builds, which is the honest price of comparing an
+// approximate index against an exact one.
 func BenchmarkVectorSearchRecall(b *testing.B) {
 	const k = 40
 	query := benchVectorQuery()

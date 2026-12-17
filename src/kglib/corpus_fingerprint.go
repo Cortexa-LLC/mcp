@@ -110,8 +110,16 @@ func (s *Store) entityIDDigest(projectID string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("read entity ids: %w", err)
 		}
-		raw, _ := row.GetValue(0)
+		raw, valErr := row.GetValue(0)
 		row.Close()
+		if valErr != nil {
+			// Reported as what it is. Discarding this error sent a failed row
+			// read down the type-assertion path below, which would then
+			// describe it as "entity id is <nil>, not a string" — a cell that
+			// could not be read reported as a schema problem, pointing at the
+			// data when the fault was in reading it.
+			return "", fmt.Errorf("read entity id: %w", valErr)
+		}
 		id, ok := raw.(string)
 		if !ok {
 			// A non-string id is not a condition to paper over with a hash

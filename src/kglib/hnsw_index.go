@@ -19,15 +19,26 @@ import (
 // it as the ceiling for growing k: without it, a search asking for more
 // distinct entities than the population can supply would widen forever.
 //
-// nodes is every vector in insertion order, kept in BOTH modes. It is what the
-// exact scan reads, and in approximate mode it costs a node struct per vector —
-// the []float32 is the same backing array the graph holds, not a copy — which
-// buys the ability to compute the exact answer a graph search is being compared
-// against. Measuring the graph's recall needs ground truth; holding it is
-// cheaper than a second pass over Kuzu to recover it.
+// nodes is every vector in insertion order, and is populated ONLY in exact mode,
+// because only exactSearch reads it.
+//
+// It was kept in both modes at first, on the stated grounds that an approximate
+// population could then produce the exact answer it is being compared against
+// without a second pass over Kuzu. Nothing ever did that. Every recall
+// measurement here — TestVectorIndexRecallAgainstExact,
+// BenchmarkVectorSearchRecall — builds a separate exact population and compares
+// the two, which is the second read the field was supposed to avoid, and in the
+// approximate mode every live search runs in the slice was written on every
+// index build and read by nothing. A field justified by a benefit no caller
+// takes is dead weight, and the comment asserting the benefit was simply false.
+//
+// Keeping the two populations separate is also the honest shape for that
+// comparison: measuring an approximate index against an exact one needs two
+// indexes, and pretending one can be both hid a Kuzu read rather than removing
+// it.
 type vectorPopulation struct {
 	graph     *hnsw.Graph[string] // nil in exact mode
-	nodes     []hnsw.Node[string]
+	nodes     []hnsw.Node[string] // populated in exact mode only
 	nodeCount int
 }
 
@@ -49,13 +60,19 @@ func newVectorPopulation(exact bool) *vectorPopulation {
 }
 
 // add inserts nodes and records the new size.
+//
+// Exactly one of the two stores receives them, keyed on the mode this population
+// was built for: the graph in approximate mode, the flat slice in exact mode.
+// nodeCount is kept either way, since the widening loop in `nearest` needs the
+// population size as its ceiling in both modes.
 func (p *vectorPopulation) add(nodes []hnsw.Node[string]) {
 	if len(nodes) == 0 {
 		return
 	}
-	p.nodes = append(p.nodes, nodes...)
 	if p.graph != nil {
 		p.graph.Add(nodes...)
+	} else {
+		p.nodes = append(p.nodes, nodes...)
 	}
 	p.nodeCount += len(nodes)
 }
@@ -99,6 +116,16 @@ func (p *vectorPopulation) search(query []float32, k int) []hnsw.Node[string] {
 // The sort is total — similarity, then node key — so a truncation at k is
 // reproducible even when several vectors tie, which the float32-sourced
 // similarities do more often than their width suggests.
+//
+// It sorts the WHOLE population rather than selecting the top k, and `nearest`
+// can call this several times per query as its widening loop grows k, so a query
+// that under-fills its page re-sorts from scratch each round. A heap or
+// quickselect would make it O(n log k) and remove the repeated work. Left as a
+// full sort deliberately: at this corpus size the scan that precedes it
+// dominates (2,583 cosine products over 1536 dimensions against ~30k
+// comparisons), so the change would be unmeasurable here and should be made when
+// a corpus exists that can show it — not on the strength of the asymptotics
+// alone.
 func (p *vectorPopulation) exactSearch(query []float32, k int) []hnsw.Node[string] {
 	if k <= 0 || len(p.nodes) == 0 {
 		return nil

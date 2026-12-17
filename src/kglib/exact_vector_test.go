@@ -220,11 +220,18 @@ func TestExactSearchClampsK(t *testing.T) {
 	}
 }
 
-func TestExactPopulationBuildsNoGraph(t *testing.T) {
+func TestEachModeStoresVectorsOnce(t *testing.T) {
+	// Each mode populates exactly the store it reads and leaves the other empty.
 	// The cost claim in exactSearch's doc comment — that an exact population
-	// skips the graph build entirely — is only true if no graph is built. An
-	// approximate one must still hold both, because `nodes` is what makes the
-	// exact answer available as ground truth.
+	// skips the graph build entirely — holds only if no graph is built; the
+	// mirror of it, that approximate mode pays nothing for a slice nothing
+	// reads, holds only if that slice stays empty.
+	//
+	// This test used to assert the OPPOSITE of that second half: it required an
+	// approximate population to retain `nodes` too, annotated "ground truth for
+	// recall". No code ever used it that way — every recall measurement builds a
+	// separate exact population — so the assertion pinned a capability that did
+	// not exist, which is how a false doc comment survives review.
 	const d = 4
 	node := []hnsw.Node[string]{hnsw.MakeNode("a", axisVec(d, 0, 0))}
 
@@ -234,7 +241,7 @@ func TestExactPopulationBuildsNoGraph(t *testing.T) {
 		t.Error("exact population built an HNSW graph")
 	}
 	if len(exact.nodes) != 1 {
-		t.Errorf("exact population holds %d nodes, want 1", len(exact.nodes))
+		t.Errorf("exact population holds %d nodes, want 1 — exactSearch has nothing to scan without them", len(exact.nodes))
 	}
 
 	approx := newVectorPopulation(false)
@@ -242,9 +249,12 @@ func TestExactPopulationBuildsNoGraph(t *testing.T) {
 	if approx.graph == nil {
 		t.Error("approximate population built no HNSW graph")
 	}
-	if len(approx.nodes) != 1 {
-		t.Errorf("approximate population holds %d nodes, want 1 (ground truth for recall)", len(approx.nodes))
+	if len(approx.nodes) != 0 {
+		t.Errorf("approximate population retained %d nodes; nothing reads them, so they are per-vector dead weight on every index build", len(approx.nodes))
 	}
+
+	// Counted in both modes regardless of which store holds the vectors: the
+	// widening loop in `nearest` uses it as its ceiling either way.
 	if approx.nodeCount != 1 || exact.nodeCount != 1 {
 		t.Errorf("nodeCount: exact=%d approx=%d, want 1 each", exact.nodeCount, approx.nodeCount)
 	}
