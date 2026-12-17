@@ -71,6 +71,20 @@ below an install actually has.
     default is a separate change with its own evidence to gather.
   - A test comment in `rerank_swebench_test.go` referred to `applyRerank`, which
     does not exist; the comparator it mirrors is in `rerank()`.
+  - **`--snapshot` copied two of the four files a Kuzu database is made of**, and
+    the missing one was the write-ahead log. `--snapshot` exists because other
+    processes hold the live graph open and write to it, which is exactly when a
+    WAL holds writes not yet checkpointed into the main file -- so the copy could
+    silently drop them, `CorpusFingerprint` would digest the truncated copy, and
+    the header would claim "(pinned)" over a corpus short of the live graph. The
+    corpus-drift failure the flag exists to prevent, reintroduced one level
+    underneath it. `kglib.DatabaseSuffixes` is now the single definition of what
+    files constitute a database, and `WALPath` replaces the `dbPath + ".wal"`
+    literal that had been written out in three places -- `ArchiveDatabase`,
+    `PackDB`, and this third site, which had the list wrong. Nothing had
+    exercised `snapshotDatabase` at all; `TestSnapshotDatabaseCopiesTheWholeDatabase`
+    now plants a WAL, snapshots, and asserts both the sidecars and the corpus
+    fingerprint survive the copy.
 
 - **The documented cost of reranking was wrong in both directions, and is now
   measured.** `docs/kg-cli-reference.md` described the cost as "one model forward

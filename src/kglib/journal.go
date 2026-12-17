@@ -137,9 +137,11 @@ type Journal struct {
 	mu   sync.Mutex
 }
 
+const journalSuffix = ".journal.jsonl"
+
 // JournalPath returns the journal file that belongs to a database path.
 func JournalPath(dbPath string) string {
-	return dbPath + ".journal.jsonl"
+	return dbPath + journalSuffix
 }
 
 // NewJournal returns a journal writing beside dbPath. The file is created on

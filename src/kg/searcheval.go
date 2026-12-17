@@ -523,14 +523,26 @@ func openEvalStore() (*kglib.Store, string, string, bool, error) {
 	return store, projectID, copyPath, true, nil
 }
 
-// snapshotDatabase copies a Kuzu database and its format stamp into dir.
+// snapshotDatabase copies a Kuzu database and every sidecar into dir.
 //
-// The format stamp is copied, not optional. go-kuzu does not report a format
-// mismatch -- the open fails with a bare status and the sidecar is how this
-// repository tells one storage format from another. A snapshot taken with a
-// hand-rolled `cp` that omitted it would open against the wrong format
-// expectation and fail in a way that names nothing, which is exactly why this
-// is a flag rather than a line in the docs.
+// Which files those are is kglib.DatabaseSuffixes's to say, not this function's.
+// It used to name two of them here -- the database and the format stamp -- and
+// that omitted the write-ahead log, which is the one sidecar whose absence is
+// invisible AND wrong. `--snapshot` exists because other processes hold the live
+// graph open and write to it (see openEvalStore), which is precisely the state
+// in which a WAL is most likely to hold writes that have not been checkpointed
+// into the main file. Copy without it and those writes are silently dropped,
+// CorpusFingerprint then digests the truncated copy, and the report's header
+// claims "(pinned)" over a corpus that is short of the live graph -- the
+// corpus-drift failure this whole flag exists to prevent, reintroduced one level
+// underneath it.
+//
+// The format stamp is equally non-optional for a different reason: go-kuzu does
+// not report a format mismatch -- the open fails with a bare status, and the
+// sidecar is how this repository tells one storage format from another. A
+// snapshot taken with a hand-rolled `cp` that omitted it would open against the
+// wrong format expectation and fail in a way that names nothing, which is why
+// this is a flag rather than a line in the docs.
 func snapshotDatabase(dbPath, dir string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", fmt.Errorf("create snapshot directory: %w", err)
@@ -543,7 +555,7 @@ func snapshotDatabase(dbPath, dir string) (string, error) {
 	// failure. It reads the whole file into memory, which for a multi-hundred-MB
 	// graph is a large but brief allocation; acceptable for a tool that makes a
 	// snapshot once per measurement session.
-	for _, suffix := range []string{"", ".format.json"} {
+	for _, suffix := range kglib.DatabaseSuffixes() {
 		if err := copyFile(dbPath+suffix, dest+suffix); err != nil {
 			return "", fmt.Errorf("snapshot %s: %w", filepath.Base(dbPath+suffix), err)
 		}
