@@ -36,10 +36,9 @@ var (
 
 // compareVariant is one ranking under test.
 type compareVariant struct {
-	name          string
-	needsFTS      bool
-	needsReranker bool
-	run           func(store *kglib.Store, projectID, query string, limit int, cfg kglib.SearchConfig) ([]*kglib.SearchResult, error)
+	name     string
+	needsFTS bool
+	run      func(store *kglib.Store, projectID, query string, limit int, cfg kglib.SearchConfig) ([]*kglib.SearchResult, error)
 }
 
 // Fixed order, so two reports of the same database diff cleanly.
@@ -74,29 +73,6 @@ func compareVariants() []compareVariant {
 			name: "hybrid",
 			run: func(s *kglib.Store, p, q string, n int, cfg kglib.SearchConfig) ([]*kglib.SearchResult, error) {
 				cfg.Limit = n
-				qv := knowledge.SearchEmbedding(s, p, q)
-				return s.HybridSearch(p, q, qv.Vector, qv.Apply(cfg))
-			},
-		},
-		{
-			// The shipped default plus a cross-encoder over a wider candidate
-			// pool. Skipped unless KG_RERANK_MODEL is configured and this
-			// binary was built with a backend, so the report is identical to
-			// one from an unconfigured machine until there is something to
-			// measure.
-			//
-			// Measured against "hybrid" rather than on its own, because the
-			// question a reranker has to answer is whether reading the text
-			// beats the fused order — not whether it differs from it.
-			name:          "rerank",
-			needsFTS:      true,
-			needsReranker: true,
-			run: func(s *kglib.Store, p, q string, n int, cfg kglib.SearchConfig) ([]*kglib.SearchResult, error) {
-				cfg.Limit = n
-				applyReranker(&cfg)
-				if cfg.Reranker == nil {
-					return nil, fmt.Errorf("no reranker available")
-				}
 				qv := knowledge.SearchEmbedding(s, p, q)
 				return s.HybridSearch(p, q, qv.Vector, qv.Apply(cfg))
 			},
@@ -156,26 +132,15 @@ func compareVariants() []compareVariant {
 			// ShapeRouting=false under a name saying so, because comparing the
 			// default against itself measures nothing.
 			//
-			// It needs a reranker for the same reason "rerank" does, because
-			// half of what it measures is the DECISION not to call one: with no
-			// model installed it would silently become "routed fusion" and be
-			// reported under a name claiming more. That also keeps it and
-			// "hybrid" differing in exactly one thing.
-			//
 			// Goes last in the slice regardless of where it belongs
 			// conceptually, because inserting it would reorder every existing
 			// report -- the same reason "vector" was appended rather than
 			// inserted.
-			name:          "routed",
-			needsFTS:      true,
-			needsReranker: true,
+			name:     "routed",
+			needsFTS: true,
 			run: func(s *kglib.Store, p, q string, n int, cfg kglib.SearchConfig) ([]*kglib.SearchResult, error) {
 				cfg.Limit = n
 				cfg.ShapeRouting = true
-				applyReranker(&cfg)
-				if cfg.Reranker == nil {
-					return nil, fmt.Errorf("no reranker available")
-				}
 				qv := knowledge.SearchEmbedding(s, p, q)
 				return s.HybridSearch(p, q, qv.Vector, qv.Apply(cfg))
 			},
@@ -377,10 +342,6 @@ somewhere you are willing to keep it.
 			for _, v := range variants {
 				if v.needsFTS && !hasFTS {
 					errs[v.name] = fmt.Errorf("skipped: no full-text index")
-					continue
-				}
-				if v.needsReranker && !rerankerAvailable() {
-					errs[v.name] = fmt.Errorf("skipped: no reranker (see `kg rerank`)")
 					continue
 				}
 				results, err := v.run(store, projectID, query, cmpLimit, cfg)

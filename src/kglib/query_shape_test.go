@@ -15,7 +15,7 @@ func TestClassifyQuery(t *testing.T) {
 		{"checkEmbedModel", ShapeSymbol},
 		{"VectorProvenance", ShapeSymbol},
 		{"BM25SearchFiltered", ShapeSymbol},
-		{"rerankPool", ShapeSymbol},
+		{"FuseRankedLists", ShapeSymbol},
 		// Other symbol spellings in one token.
 		{"snake_case_name", ShapeSymbol},
 		{"Store.VectorProvenance", ShapeSymbol},
@@ -70,17 +70,5 @@ func TestRoutedWeightsFavourTheMeasuredLeg(t *testing.T) {
 			t.Errorf("%s: both legs must keep a non-zero weight, got keyword=%.3f vector=%.3f",
 				shape, kw, vec)
 		}
-	}
-}
-
-func TestRerankWorthItOnlyForSymbols(t *testing.T) {
-	// The cross-encoder is beaten by the vector legs alone on all three
-	// non-identifier shapes, so running it there costs 2.17s to come second.
-	if !rerankWorthIt(ShapeSymbol) {
-		t.Error("symbol queries must be reranked: 0.957 against bm25's 0.811")
-	}
-	if rerankWorthIt(ShapeNatural) {
-		t.Error("natural queries must not be reranked: the vector legs beat the " +
-			"cross-encoder on generic, phrase and prose")
 	}
 }

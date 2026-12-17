@@ -59,7 +59,7 @@ func (q QueryShape) String() string {
 // ClassifyQuery reports whether a query looks like a code identifier.
 //
 // The rule is one sentence: **a single whitespace-separated token that is not a
-// plain lowercase word**. `BM25SearchFiltered`, `checkEmbedModel`, `rerankPool`
+// plain lowercase word**. `BM25SearchFiltered`, `checkEmbedModel`, `StampMeta`
 // and `recipeToRecord` qualify; `embedding`, `search` and `vector` do not, and
 // neither does anything with a space in it.
 //
@@ -131,23 +131,4 @@ func routedWeights(shape QueryShape) (keyword, vector float64) {
 		return routedStrongWeight, routedWeakWeight
 	}
 	return routedWeakWeight, routedStrongWeight
-}
-
-// rerankWorthIt reports whether a cross-encoder pass earns its latency for this
-// query shape.
-//
-// Only for symbol queries, and the asymmetry is measured rather than assumed.
-// At the shipped page size the cross-encoder scores 0.957 on identifier queries
-// against BM25's 0.811 — a real gain on the shape that was already strongest.
-// On the other three shapes it is beaten by the vector legs alone: 0.157
-// against 0.302 on generic terms, 0.155 against 0.206 on phrases, 0.107 against
-// 0.224 on prose. So on 38 of 54 judged queries the model costs 2.17s to come
-// second to a leg that costs about 3ms.
-//
-// It also does not improve the top hit at any shape: scored at k=1 over a fixed
-// 100-result page, reranking is 0.267 against the fused order's 0.278. Its gain
-// is in ranks 2-20, which is a real gain for a reader who scans a page and no
-// gain at all for a caller that takes the first result.
-func rerankWorthIt(shape QueryShape) bool {
-	return shape == ShapeSymbol
 }

@@ -18,7 +18,6 @@ require (
 require (
 	github.com/coder/hnsw v0.6.1 // indirect
 	github.com/openai/openai-go v1.12.0 // indirect
-	github.com/yalue/onnxruntime_go v1.38.0 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
 )
 

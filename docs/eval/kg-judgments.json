@@ -1,5 +1,5 @@
 {
-  "about": "Relevance judgements for kg's own graph, over code-derived entities only.\n\nPROVENANCE, which decides how much these numbers are worth: these were written by Claude (Anthropic) while working in this repository, by reading the code each query asks about. They are NOT independently annotated, NOT crowd-sourced, and NOT validated by a second judge. Treat them as one informed author's opinion, which is enough to compare rankings against each other and not enough to publish as a benchmark.\n\nGrades: 3 = this is the answer, 2 = substantially answers it, 1 = related, 0 = judged and not relevant.\n\nOnly deterministic entity ids appear (kind:path:name, from indexer_treesitter.go). Hand-written notes are excluded deliberately: their ids are UUIDs minted per row, so a judgement naming one stops matching when the note is rewritten, and their content is the author's own rather than public source. search-eval refuses a file that names one.\n\nQuery shapes follow search-compare's: prose rationale (rare words, where BM25 weighting wins), terms that are near-worthless in THIS corpus (where substring matching returns noise), camelCase identifiers (which BM25 cannot tokenize), and multi-word phrases (where OR-matching every token is at its worst).\n\nEach query declares a shape so the aggregate cannot be read without the breakdown: the first run of this set scored 0.6-0.97 on identifier queries and 0.00-0.03 on prose and phrase queries for every variant, so the mean described identifier lookup while appearing to describe search.",
+  "about": "Relevance judgements for kg's own graph, over code-derived entities only.\n\nPROVENANCE, which decides how much these numbers are worth: these were written by Claude (Anthropic) while working in this repository, by reading the code each query asks about. They are NOT independently annotated, NOT crowd-sourced, and NOT validated by a second judge. Treat them as one informed author's opinion, which is enough to compare rankings against each other and not enough to publish as a benchmark.\n\nGrades: 3 = this is the answer, 2 = substantially answers it, 1 = related, 0 = judged and not relevant.\n\nOnly deterministic entity ids appear (kind:path:name, from indexer_treesitter.go). Hand-written notes are excluded deliberately: their ids are UUIDs minted per row, so a judgement naming one stops matching when the note is rewritten, and their content is the author's own rather than public source. search-eval refuses a file that names one.\n\nQuery shapes follow search-compare's: prose rationale (rare words, where BM25 weighting wins), terms that are near-worthless in THIS corpus (where substring matching returns noise), camelCase identifiers (which BM25 cannot tokenize), and multi-word phrases (where OR-matching every token is at its worst).\n\nEach query declares a shape so the aggregate cannot be read without the breakdown: the first run of this set scored 0.6-0.97 on identifier queries and 0.00-0.03 on prose and phrase queries for every variant, so the mean described identifier lookup while appearing to describe search.\n\nREDUCED FROM 54 TO 39 QUERIES when the cross-encoder was removed. The dropped 15 named entities only in src/kglib/rerank*.go and wordpiece.go, so against any graph indexed after that removal they would score 0 for every variant and drag every mean down by the same amount — measuring the deletion, not the ranking. They were removed rather than annotated: a judged set that names code which no longer exists is not a smaller set, it is a wrong one. Figures published before that removal were measured over the 54-query set and are NOT comparable with figures from this one.",
   "k": 10,
   "now": "2026-12-16T23:03:50Z",
   "queries": [
@@ -28,32 +28,6 @@
       "relevant": {
         "function:src/kglib/embeddings.go:Store.checkEmbedModel": 3,
         "type:src/kglib/stored_vector_model.go:VectorProvenance": 2
-      }
-    },
-    {
-      "query": "pad every pair to the model context window",
-      "shape": "prose",
-      "relevant": {
-        "function:src/kglib/wordpiece.go:WordPiece.EncodePair": 3,
-        "file:src/kglib/wordpiece.go": 2,
-        "function:src/kglib/rerank_onnx.go:ONNXReranker.Rerank": 1
-      }
-    },
-    {
-      "query": "one batched forward pass over the candidate pool",
-      "shape": "prose",
-      "relevant": {
-        "function:src/kglib/rerank_onnx.go:ONNXReranker.Rerank": 3,
-        "function:src/kglib/rerank.go:SearchConfig.rerankPool": 2,
-        "type:src/kglib/rerank_onnx.go:ONNXReranker": 1
-      }
-    },
-    {
-      "query": "how many candidates get reranked",
-      "shape": "prose",
-      "relevant": {
-        "function:src/kglib/rerank.go:SearchConfig.rerankPool": 3,
-        "file:src/kglib/rerank.go": 1
       }
     },
     {
@@ -131,30 +105,6 @@
       }
     },
     {
-      "query": "load the tokenizer vocabulary from disk",
-      "shape": "prose",
-      "relevant": {
-        "function:src/kglib/wordpiece.go:LoadWordPiece": 3,
-        "file:src/kglib/wordpiece.go": 2
-      }
-    },
-    {
-      "query": "find the onnx runtime shared library",
-      "shape": "prose",
-      "relevant": {
-        "function:src/kglib/rerank_discover.go:FindONNXLibrary": 3,
-        "file:src/kglib/rerank_discover.go": 2
-      }
-    },
-    {
-      "query": "discover a cross encoder model on disk",
-      "shape": "prose",
-      "relevant": {
-        "function:src/kglib/rerank_discover.go:DiscoverRerankerFiles": 3,
-        "file:src/kglib/rerank_discover.go": 2
-      }
-    },
-    {
       "query": "stamp provenance on an indexed database",
       "shape": "prose",
       "relevant": {
@@ -180,15 +130,6 @@
       }
     },
     {
-      "query": "reranking",
-      "shape": "generic",
-      "relevant": {
-        "file:src/kglib/rerank.go": 3,
-        "file:src/kglib/rerank_onnx.go": 2,
-        "type:src/kglib/rerank.go:Reranker": 2
-      }
-    },
-    {
       "query": "search",
       "shape": "generic",
       "relevant": {
@@ -202,14 +143,6 @@
       "relevant": {
         "type:src/kglib/stored_vector_model.go:VectorProvenance": 2,
         "file:src/kglib/hnsw_index.go": 1
-      }
-    },
-    {
-      "query": "tokenizer",
-      "shape": "generic",
-      "relevant": {
-        "file:src/kglib/wordpiece.go": 3,
-        "function:src/kglib/wordpiece.go:LoadWordPiece": 2
       }
     },
     {
@@ -257,13 +190,6 @@
       }
     },
     {
-      "query": "EncodePair",
-      "shape": "identifier",
-      "relevant": {
-        "function:src/kglib/wordpiece.go:WordPiece.EncodePair": 3
-      }
-    },
-    {
       "query": "CountUnembedded",
       "shape": "identifier",
       "relevant": {
@@ -278,33 +204,11 @@
       }
     },
     {
-      "query": "FindONNXLibrary",
-      "shape": "identifier",
-      "relevant": {
-        "function:src/kglib/rerank_discover.go:FindONNXLibrary": 3
-      }
-    },
-    {
-      "query": "DiscoverRerankerFiles",
-      "shape": "identifier",
-      "relevant": {
-        "function:src/kglib/rerank_discover.go:DiscoverRerankerFiles": 3
-      }
-    },
-    {
       "query": "VectorProvenance",
       "shape": "identifier",
       "relevant": {
         "type:src/kglib/stored_vector_model.go:VectorProvenance": 3,
         "function:src/kglib/stored_vector_model.go:Store.VectorProvenance": 3
-      }
-    },
-    {
-      "query": "rerankPool",
-      "shape": "identifier",
-      "relevant": {
-        "function:src/kglib/rerank.go:SearchConfig.rerankPool": 3,
-        "function:src/kg/rerank.go:rerankPool": 2
       }
     },
     {
@@ -344,26 +248,11 @@
       }
     },
     {
-      "query": "LoadWordPiece",
-      "shape": "identifier",
-      "relevant": {
-        "function:src/kglib/wordpiece.go:LoadWordPiece": 3
-      }
-    },
-    {
       "query": "embed model prefix trimming",
       "shape": "phrase",
       "relevant": {
         "function:src/kglib/stored_vector_model.go:sameEmbedModel": 3,
         "function:src/kglib/embeddings.go:Store.checkEmbedModel": 2
-      }
-    },
-    {
-      "query": "cross encoder reads the pair together",
-      "shape": "phrase",
-      "relevant": {
-        "type:src/kglib/rerank.go:Reranker": 3,
-        "function:src/kglib/rerank_onnx.go:ONNXReranker.Rerank": 2
       }
     },
     {
@@ -388,14 +277,6 @@
       "relevant": {
         "function:src/kglib/embeddings.go:Store.BatchEmbed": 3,
         "function:src/kglib/unembedded_counts.go:Store.CountUnembedded": 1
-      }
-    },
-    {
-      "query": "onnx session reuse and the mutex",
-      "shape": "phrase",
-      "relevant": {
-        "type:src/kglib/rerank_onnx.go:ONNXReranker": 3,
-        "function:src/kglib/rerank_onnx.go:ONNXReranker.Rerank": 2
       }
     },
     {

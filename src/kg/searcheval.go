@@ -273,7 +273,6 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 			}[store.ExactVectorSearch()])
 		fmt.Fprintf(out, "# weights:    keyword=%s vector=%s\n",
 			weightLabel(evalKeywordWt), weightLabel(evalVectorWt))
-		fmt.Fprintf(out, "# reranker:   available=%v\n", rerankerAvailable())
 		fmt.Fprintf(out, "# full-text index present: %v\n", hasFTS)
 		if !pinnedCorpus {
 			fmt.Fprintf(out, "#\n# WARNING: this ran against the LIVE graph, which other processes write\n")
@@ -327,10 +326,6 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 			for _, v := range variants {
 				t := totals[v.name]
 				if v.needsFTS && !hasFTS {
-					t.failed++
-					continue
-				}
-				if v.needsReranker && !rerankerAvailable() {
 					t.failed++
 					continue
 				}

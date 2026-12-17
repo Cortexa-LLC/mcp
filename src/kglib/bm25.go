@@ -1,7 +1,6 @@
 package kglib
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -417,36 +416,26 @@ func (s *Store) containsOnlyLeg(projectID, query string, limit int, filter Searc
 	return ids, nil
 }
 
-// fuseAndAttach scores the legs, truncates, fills in observations, and — when
-// a reranker is configured — re-scores the page from the text.
+// fuseAndAttach scores the legs, truncates, and fills in observations.
 //
 // Observations are fetched after truncation rather than before: only the rows
 // being returned need them.
 func (s *Store) fuseAndAttach(legs []rrfLeg, entities map[string]*Entity, projectID string, limit int) ([]*SearchResult, error) {
-	return s.fuseAttachAndRerank(legs, entities, projectID, "", SearchConfig{Limit: limit})
+	return s.fuseAndAttachObservations(legs, entities, projectID, SearchConfig{Limit: limit})
 }
 
-// fuseAttachAndRerank is fuseAndAttach with the query text and config a
-// reranker needs.
+// fuseAndAttachObservations is fuseAndAttach taking the whole config.
 //
-// The order of the stages is the whole design. Observations are attached
-// BEFORE reranking, because the prose is what a cross-encoder reads and
-// judging bare entity names against the query is the one thing it adds nothing
-// to. The page is truncated AFTER reranking, because a reranker's entire value
-// is promoting a candidate from below the page into it — truncating first
-// would leave it reordering rows the user was already going to see.
-//
-// So the fetch widens to the rerank pool and narrows again — but only the
-// SCORING is bounded by the pool, never the page: the reranked head and the
-// tail below it are both kept, and the page is cut to the limit afterwards.
-// The tail is then placed on the head's scale by rank, so one page never
-// carries two incomparable kinds of Score.
-// With no reranker configured it collapses to exactly the old behaviour:
-// pool == limit, one truncation, no model call.
-func (s *Store) fuseAttachAndRerank(
+// It used to also re-score the page with a cross-encoder, and the ordering of
+// its stages was built around that: observations attached BEFORE reranking
+// because the prose is what the model reads, the page truncated AFTER so the
+// model could promote a candidate from below it. With the reranker gone there
+// is one stage left — truncate, then attach — and the fetch no longer widens
+// to a pool it has to narrow back from.
+func (s *Store) fuseAndAttachObservations(
 	legs []rrfLeg,
 	entities map[string]*Entity,
-	projectID, query string,
+	projectID string,
 	config SearchConfig,
 ) ([]*SearchResult, error) {
 	limit := config.Limit
@@ -458,25 +447,8 @@ func (s *Store) fuseAttachAndRerank(
 	if len(results) == 0 {
 		return []*SearchResult{}, nil
 	}
-
-	// Two different quantities, deliberately kept apart. `pool` is the
-	// forward-pass budget — how many candidates can afford a model pass, capped
-	// at rerankPoolMax. `limit` is the page. Keeping only `pool` conflated them
-	// and silently truncated the page to the cap, so a caller asking for 200
-	// results with a reranker configured got 100. Keep the deeper of the two;
-	// observations are then attached to everything kept, because the page needs
-	// them whether or not its rows were reranked. For every request where
-	// limit <= pool — which is all of them below the cap — this is unchanged.
-	pool := limit
-	if config.Reranker != nil {
-		pool = config.rerankPool(limit)
-	}
-	keep := limit
-	if pool > keep {
-		keep = pool
-	}
-	if len(results) > keep {
-		results = results[:keep]
+	if len(results) > limit {
+		results = results[:limit]
 	}
 
 	ids := make([]string, 0, len(results))
@@ -486,9 +458,8 @@ func (s *Store) fuseAttachAndRerank(
 	obsMap, err := s.batchGetObservations(ids, projectID, 3)
 	if err != nil {
 		// Degrade gracefully — empty observations rather than failing the
-		// search, as the keyword path does. Reported for the same reason the
-		// reranker fallback below is: results that silently arrive with no
-		// prose look like entities that have none.
+		// search, as the keyword path does. Reported because results that
+		// silently arrive with no prose look like entities that have none.
 		log.Printf("search (project %s): fetching observations failed: %v; "+
 			"returning results without them", projectID, err)
 		obsMap = map[string][]*Observation{}
@@ -500,56 +471,6 @@ func (s *Store) fuseAttachAndRerank(
 			obs = []*Observation{}
 		}
 		r.Observations = obs
-	}
-
-	if config.Reranker != nil {
-		ctx := config.Context
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		// Only the head gets a forward pass — that is what rerankPoolMax
-		// bounds. The tail keeps its fused ORDER and sits below the reranked
-		// head, which is the standard rerank-top-K shape: a candidate that
-		// could not afford a model pass cannot be promoted above one that
-		// could, but it must still be available to fill the page. Its scores
-		// are then rewritten onto the head's scale below; only the order
-		// survives the split.
-		head, tail := results, []*SearchResult(nil)
-		if len(results) > pool {
-			head, tail = results[:pool], results[pool:]
-		}
-		reranked, scored, rerankErr := rerank(ctx, config.Reranker, query, head)
-		if rerankErr != nil {
-			// The fused order is a real ranking. Failing the search because an
-			// optional model was unreachable would be worse than returning it,
-			// for the same reason a missing full-text index falls back rather
-			// than erroring — but it is reported once rather than swallowed, so
-			// a reranker that is configured and silently never running cannot
-			// look like one that is working.
-			log.Printf("search (project %s): %v; returning the fused order", projectID, rerankErr)
-		}
-		if scored {
-			// One page, one scale. The head now carries cross-encoder logits
-			// and the tail still carries fused RRF sums, which are not
-			// comparable and can even invert — a negative logit sits below a
-			// positive RRF sum. Gated on `scored` rather than on rerankErr
-			// because the no-op paths return no error and no scores, and there
-			// the two halves are both still on the fused scale, which is
-			// already consistent.
-			rescoreTail(reranked, tail)
-		}
-		// Built fresh rather than append(reranked, tail...): head and tail
-		// alias one backing array, so appending into head's spare capacity
-		// would write over the tail it is copying from. rerank returns its
-		// input unchanged on the error path, which makes `reranked` literally
-		// be `head` exactly when that aliasing bites.
-		merged := make([]*SearchResult, 0, len(reranked)+len(tail))
-		merged = append(merged, reranked...)
-		merged = append(merged, tail...)
-		results = merged
-		if len(results) > limit {
-			results = results[:limit]
-		}
 	}
 
 	return results, nil

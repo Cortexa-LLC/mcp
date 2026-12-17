@@ -1,7 +1,6 @@
 package kglib
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -74,29 +73,6 @@ type SearchConfig struct {
 	// fused ranking uses recency only to break ties, where there is nothing to
 	// scale, so this is read only on the RankingSummed path.
 	RecencyWeight float64
-
-	// Reranker, when set, re-scores the fused candidates by reading their text
-	// instead of comparing vectors. Nil means no reranking, which is the
-	// default: a cross-encoder is a model the caller has to supply and pay a
-	// batched forward pass over the whole candidate pool for, so it is opt-in
-	// per search rather than something a Store carries.
-	//
-	// A reranker that fails does not fail the search. See rerank.
-	Reranker Reranker
-
-	// RerankPool is how many fused candidates to rerank. Zero means
-	// Limit*rerankPoolDefault, bounded by rerankPoolMax. It is read only when
-	// Reranker is set.
-	//
-	// The pool is where a reranker's value comes from: it can only promote a
-	// candidate that was fused into the pool in the first place, so a pool
-	// equal to Limit buys nothing but a reordering of the page the user would
-	// have seen anyway.
-	RerankPool int
-
-	// Context carries cancellation into the reranker, which is the only part
-	// of a search that calls out to a model. Nil means context.Background().
-	Context context.Context
 
 	// Provenance carries forward what the caller already learned about the
 	// stored vectors while deciding which model to build the query vector in.
@@ -788,38 +764,15 @@ func (s *Store) fusedHybridSearch(projectID, query string, queryEmbedding []floa
 	// vectorMergedOrder.
 	routeToVectors := config.ShapeRouting && shape == ShapeNatural && len(queryEmbedding) > 0
 
-	// Gate the reranker by CLEARING it, not by carrying a second flag.
-	//
-	// config is a value, so this is local to one search. Everything downstream
-	// then reads one fact: fetchDepth sizes the legs from it, and
-	// fuseAttachAndRerank decides the pool and the forward pass from it. A
-	// boolean beside a non-nil Reranker was the first attempt, and it left
-	// fetchDepth still reading the field — so a natural query fetched a
-	// 100-deep candidate pool for a model that was never going to be called.
-	//
-	// The reason to do it this way is that one fact cannot drift from itself,
-	// NOT that the deep pool was hurting. It was predicted to be hurting, by
-	// the argument on projectIndex that short entity names score spuriously
-	// high against short queries — and the prediction was wrong. Clearing the
-	// field cut the pool to the page and moved generic-term nDCG@20 from 0.141
-	// only to 0.151, still far below the vector ranking's own 0.302, while
-	// costing 0.015 overall (0.449 to 0.434). So the deep pool was mildly
-	// HELPING, the generic-term gap has some other cause that is not yet
-	// identified, and this comment previously asserted the opposite.
-	//
-	// The 0.015 is accepted rather than tuned away. Recovering it means making
-	// candidate depth a knob separate from model use — arguably correct, since
-	// the two were only ever tied together because the reranker was the one
-	// caller that wanted a deep pool — but that is a third constant justified
-	// by eight generic queries, which is the shape of every number this change
-	// retracts.
-	if config.ShapeRouting && config.Reranker != nil && !rerankWorthIt(shape) {
-		config.Reranker = nil
+	// Every leg fetches to the page's depth. It used to fetch to the rerank
+	// pool's instead, because a cross-encoder can only promote a candidate some
+	// leg produced; with the reranker gone there is no pool to widen to, and a
+	// leg that fetched five times the page was paying for rows nothing would
+	// read.
+	fetch := config.Limit
+	if fetch <= 0 {
+		fetch = DefaultSearchConfig().Limit
 	}
-
-	// Every leg fetches to the rerank pool's depth, not the page's: a reranker
-	// can only promote a candidate some leg produced. See fetchDepth.
-	fetch := config.fetchDepth(config.Limit)
 
 	if query != "" {
 		if _, err := s.prepareLexicalSearch(query, fetch); err != nil {
@@ -869,7 +822,7 @@ func (s *Store) fusedHybridSearch(projectID, query string, queryEmbedding []floa
 		}
 	}
 
-	return s.fuseAttachAndRerank(legs, entities, projectID, query, config)
+	return s.fuseAndAttachObservations(legs, entities, projectID, config)
 }
 
 // vectorMergedOrder returns ONE ranking over both vector populations, ordered by

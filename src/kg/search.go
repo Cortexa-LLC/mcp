@@ -224,7 +224,6 @@ func searchAllScopes(aiDir, projectID, query string) error {
 func searchConfig() knowledge.SearchConfig {
 	cfg := knowledge.DefaultSearchConfig()
 	cfg.Filter.PublicOnly = searchPublicOnly
-	applyReranker(&cfg)
 	return cfg
 }
 
