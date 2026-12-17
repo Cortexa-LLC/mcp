@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/cortexa-llc/mcp/kg/internal/knowledge"
+	"github.com/cortexa-llc/mcp/kglib"
 )
 
 // writeJudgments writes a judgement file and returns its path.
@@ -273,5 +276,81 @@ func TestSignTestPMatchesTheDocumentedResult(t *testing.T) {
 	got := signTestP(20, 4)
 	if got < 0.0010 || got > 0.0025 {
 		t.Errorf("signTestP(20,4) = %v, want ~0.0015 (prints as 0.002)", got)
+	}
+}
+
+// snapshotDatabase had no test at all until the reviewer on PR #31 pointed out
+// that it copied two of the four files a Kuzu database is made of. These pin
+// both halves of the fix: that a snapshot carries the real corpus, and that it
+// carries the sidecars — the WAL above all, whose omission is both invisible
+// and wrong.
+func TestSnapshotDatabaseCopiesTheWholeDatabase(t *testing.T) {
+	live := filepath.Join(t.TempDir(), "knowledge.db")
+	store, err := knowledge.OpenStore(live)
+	if err != nil {
+		t.Fatalf("open live store: %v", err)
+	}
+	const pid = "snap-test"
+	if _, err := store.CreateEntity("snapshotted.go", "file", pid); err != nil {
+		store.Close()
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	want, err := store.CorpusFingerprint(pid)
+	if err != nil {
+		store.Close()
+		t.Fatalf("fingerprint the live store: %v", err)
+	}
+	store.Close()
+
+	// A WAL that the close did not checkpoint away is the condition the fix is
+	// for, and a cleanly closed Kuzu database usually leaves none — so plant
+	// one. Its CONTENT is irrelevant here (reopening a database with a foreign
+	// WAL is not what this asserts); its presence is what must survive the
+	// copy, because the old code would have left it behind without a word.
+	walMarker := []byte("not a real WAL, just a file that must travel")
+	if err := os.WriteFile(live+".wal", walMarker, 0o600); err != nil {
+		t.Fatalf("plant a WAL: %v", err)
+	}
+
+	dir := filepath.Join(t.TempDir(), "snap")
+	copyPath, err := snapshotDatabase(live, dir)
+	if err != nil {
+		t.Fatalf("snapshotDatabase: %v", err)
+	}
+
+	// Every sidecar that exists beside the source must exist beside the copy.
+	// Driven off the same list snapshotDatabase iterates, so a suffix added
+	// there is covered here without editing this test — the duplication of that
+	// list across three sites is what produced the bug.
+	for _, suffix := range kglib.DatabaseSuffixes() {
+		src := live + suffix
+		if _, err := os.Stat(src); err != nil {
+			continue // absent beside the source; nothing to copy
+		}
+		if _, err := os.Stat(copyPath + suffix); err != nil {
+			t.Errorf("snapshot is missing %q, which exists beside the source: %v", suffix, err)
+		}
+	}
+	if got, err := os.ReadFile(copyPath + ".wal"); err != nil {
+		t.Errorf("read the snapshot's WAL: %v", err)
+	} else if string(got) != string(walMarker) {
+		t.Errorf("snapshot WAL = %q, want the source's contents", got)
+	}
+
+	// And the copy is the same corpus, not merely the same file names.
+	snap, err := knowledge.OpenStoreReadOnly(copyPath)
+	if err != nil {
+		t.Fatalf("open the snapshot: %v", err)
+	}
+	defer snap.Close()
+	got, err := snap.CorpusFingerprint(pid)
+	if err != nil {
+		t.Fatalf("fingerprint the snapshot: %v", err)
+	}
+	if got != want {
+		t.Errorf("snapshot fingerprint %s != live %s — the copy is not the corpus that was measured", got, want)
+	}
+	if got.Entities != 1 {
+		t.Errorf("snapshot holds %d entities, want the 1 written before the copy", got.Entities)
 	}
 }

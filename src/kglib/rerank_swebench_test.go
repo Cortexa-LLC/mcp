@@ -177,10 +177,10 @@ func swebenchShuffled(candidates []swebenchCandidate, rng *rand.Rand) []string {
 
 // swebenchRescored orders candidate ids by model score, highest first.
 //
-// Mirrors applyRerank's comparator exactly: a stable sort on score descending,
-// so ties keep the input order rather than falling to an arbitrary one. Any
-// other tie rule here would measure a ranking the production path does not
-// produce.
+// Mirrors rerank()'s comparator exactly (rerank.go, the sort.SliceStable near
+// the end of it): a stable sort on score descending, so ties keep the input
+// order rather than falling to an arbitrary one. Any other tie rule here would
+// measure a ranking the production path does not produce.
 func swebenchRescored(candidates []swebenchCandidate, scores []float64) []string {
 	idx := make([]int, len(candidates))
 	for i := range idx {

@@ -45,6 +45,8 @@ import (
 // FormatStampFile is the sidecar naming the engine build that wrote a database.
 const formatStampSuffix = ".format.json"
 
+const walSuffix = ".wal"
+
 // CurrentSchemaVersion is the kg knowledge-graph schema version this build
 // writes. Unlike KGVersion (the build string, which changes every release and
 // means nothing for compatibility), this is a monotonic integer bumped ONLY on
@@ -188,6 +190,36 @@ func FormatStampPath(dbPath string) string {
 	return dbPath + formatStampSuffix
 }
 
+// WALPath returns the write-ahead log beside a Kuzu database.
+//
+// A function rather than a `dbPath + ".wal"` at each site because there were
+// already three sites that each knew what a Kuzu database is made of —
+// ArchiveDatabase here, PackDB in internal/hub, and `kg search-eval --snapshot`
+// — and the third one had the list wrong. Knowledge spread across three
+// literals is knowledge that can disagree with itself, and it did.
+func WALPath(dbPath string) string {
+	return dbPath + walSuffix
+}
+
+// DatabaseSuffixes lists every file that constitutes the database at a given
+// path: the database itself (the empty suffix) and each sidecar.
+//
+// This is the single definition of "what files are this database", and anything
+// that copies, moves or packs one should iterate it rather than name the
+// sidecars itself. `kg search-eval --snapshot` named two of the four, so a
+// snapshot taken while another process held the graph open could omit an
+// un-checkpointed WAL — and then the corpus fingerprint would certify the
+// truncated copy as pinned, which is the exact failure the snapshot exists to
+// prevent, reintroduced one level below it.
+//
+// Every sidecar is optional: a database written before the stamp existed has
+// none, a database with no hand-written notes has no journal, and a cleanly
+// closed database has no WAL. Callers must tolerate a missing file rather than
+// treat it as an error.
+func DatabaseSuffixes() []string {
+	return []string{"", walSuffix, formatStampSuffix, journalSuffix}
+}
+
 // ReadFormatStamp returns the stamp beside a database, or (nil, nil) when the
 // database predates stamping.
 func ReadFormatStamp(dbPath string) (*FormatStamp, error) {
@@ -311,7 +343,7 @@ func ArchiveDatabase(dbPath string) (string, error) {
 		return "", fmt.Errorf("archive database: %w", err)
 	}
 	// The WAL belongs to the archived database, not to its replacement.
-	if err := os.Rename(dbPath+".wal", aside+".wal"); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Rename(WALPath(dbPath), WALPath(aside)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("archive write-ahead log: %w", err)
 	}
 	if err := os.Rename(FormatStampPath(dbPath), FormatStampPath(aside)); err != nil && !errors.Is(err, os.ErrNotExist) {
