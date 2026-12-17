@@ -362,3 +362,74 @@ func TestExactAndApproximateAgreeOnStoredVectors(t *testing.T) {
 		}
 	}
 }
+
+func TestExactSearchMatchesAFullSortAtEveryK(t *testing.T) {
+	// exactSearch selects the top k with a bounded heap instead of sorting the
+	// whole population. The heap is only correct if its comparator is the exact
+	// inverse of the output order — ties included — so this pins the one
+	// property that catches any disagreement: for every k, the selection must
+	// equal the first k of a full sort computed independently here.
+	//
+	// Heavy ties on purpose. With distinct similarities almost any wrong
+	// comparator still returns the right SET, and the bug would only show in the
+	// order; with many equal scores the key tiebreak decides membership too, so
+	// an inverted or half-inverted comparator evicts the wrong vector and the
+	// set itself changes.
+	const d = 16
+	const n = 300
+	pop := newVectorPopulation(true)
+	rng := rand.New(rand.NewSource(23)) //nolint:gosec // fixture, not secrecy
+	vecs := map[string][]float32{}
+	for i := 0; i < n; i++ {
+		v := make([]float32, d)
+		for j := range v {
+			// Quantised hard, so many vectors land on identical similarities.
+			v[j] = float32(rng.Intn(3))
+		}
+		key := fmt.Sprintf("n%03d", i)
+		vecs[key] = v
+		pop.add([]hnsw.Node[string]{hnsw.MakeNode(key, v)})
+	}
+
+	query := make([]float32, d)
+	for j := range query {
+		query[j] = float32(rng.Intn(3))
+	}
+
+	// The reference: score everything, sort by the output order, take k.
+	type pair struct {
+		key string
+		sim float64
+	}
+	truth := make([]pair, 0, n)
+	for key, v := range vecs {
+		truth = append(truth, pair{key, cosineSimilarity32(query, v)})
+	}
+	sort.Slice(truth, func(a, b int) bool {
+		if truth[a].sim != truth[b].sim {
+			return truth[a].sim > truth[b].sim
+		}
+		return truth[a].key < truth[b].key
+	})
+
+	// Boundaries worth hitting: below, at, and above the population size, plus
+	// the k=40 the real search asks for.
+	for _, k := range []int{1, 2, 7, 40, 299, 300, 301} {
+		got := keysOf(pop.search(query, k))
+		want := k
+		if want > n {
+			want = n
+		}
+		if len(got) != want {
+			t.Fatalf("k=%d returned %d nodes, want %d", k, len(got), want)
+		}
+		for i := range got {
+			if got[i] != truth[i].key {
+				t.Fatalf("k=%d, rank %d: got %s (sim %.6f), want %s (sim %.6f) — "+
+					"the heap's comparator disagrees with the output order",
+					k, i, got[i], cosineSimilarity32(query, vecs[got[i]]),
+					truth[i].key, truth[i].sim)
+			}
+		}
+	}
+}

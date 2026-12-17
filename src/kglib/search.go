@@ -788,13 +788,26 @@ func (s *Store) fusedHybridSearch(projectID, query string, queryEmbedding []floa
 			return nil, err
 		}
 		if routeToVectors {
-			// Reach, not order. Every lexical hit is collapsed to one rank
-			// below the whole vector ranking, so a lexical-only entity is still
-			// reachable — which is the thing a weight of zero would throw away
-			// — while contributing nothing to the order above it. Both legs
-			// share the one rank deliberately: on a natural query their
-			// internal orders are worth 0.033 and 0.022 nDCG, so preserving
-			// them would be encoding noise as precedence.
+			// Reach, not order: a lexical-only entity stays reachable — the
+			// thing a weight of zero would throw away — while contributing
+			// nothing above the vector ranking.
+			//
+			// What enforces that is the WEIGHT, not this rank. An earlier
+			// version of this comment credited the collapse, and mutation
+			// testing disproved it: setting uniformRank to 1 — the lexical tier
+			// at the very top — changes no order at all, because at 8:1 a
+			// lexical hit scores 1/61 against a vector hit's 8/100 even forty
+			// ranks down. Within any page RRF can return, the ratio dominates
+			// the rank.
+			//
+			// The collapse earns its place on the other axis: it discards the
+			// lexical legs' INTERNAL order, which would otherwise break ties
+			// among lexical-only entities by BM25 score. On a natural query
+			// those orders are worth 0.033 and 0.022 nDCG, so letting them
+			// decide anything is encoding noise as precedence. Both legs share
+			// the one rank for that reason, and `fetch + 1` rather than `fetch`
+			// so the tier is nominally below a full page even if the weights
+			// were ever equalised.
 			for i := range lexical {
 				lexical[i].uniformRank = fetch + 1
 			}
