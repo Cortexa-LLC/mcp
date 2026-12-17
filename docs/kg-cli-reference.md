@@ -1122,9 +1122,42 @@ BM25 and vector similarity cannot do: both score each side independently. It
 runs over a candidate pool several times the result limit and reorders it, so a
 result can be promoted from below the page into it.
 
-What it costs: one model forward pass per candidate. Measured on this
-repository's graph, reranking adds roughly 0.5–1.1s to a search depending on
-the pool size. Lower `KG_RERANK_POOL` to trade recall for latency.
+What it costs: the whole candidate pool runs as **one batched forward pass**
+over an `n × maxLen` tensor, not one pass per candidate. The cost is still
+linear in the pool, though, because the batch amortises the *call* and not the
+compute — per-candidate time is flat from a pool of 1 to the cap of 100.
+
+Measured with `ms-marco-MiniLM-L-6-v2` at its 512-token window, CPU ONNX
+Runtime, Apple M5 Max. Reproduce with `go test ./ -run '^$' -bench Rerank` in
+`src/kglib` (the benchmarks skip when no model is installed):
+
+| Pool | Added per search | Per candidate |
+|-----:|-----------------:|--------------:|
+|    5 |          0.10 s  |     20.1 ms   |
+|   10 |          0.20 s  |     19.8 ms   |
+|   25 |          0.50 s  |     20.1 ms   |
+|   50 |          1.04 s  |     20.8 ms   |
+|  100 |          2.17 s  |     21.7 ms   |
+
+**The default search pays the bottom row.** The pool is five times the result
+limit capped at 100, and the default limit is 20, so an ordinary `kg search`
+reranks the full 100 candidates. Lower `KG_RERANK_POOL` to trade recall for
+latency.
+
+Nearly all of that is padding rather than text. Every pair is padded to the
+model's full context window, so a twenty-token entity name costs exactly what a
+512-token document costs, and the time tracks `maxLen` almost proportionally:
+
+| `maxLen` | Pool of 50 | Per candidate |
+|---------:|-----------:|--------------:|
+|       64 |    0.11 s  |      2.2 ms   |
+|      128 |    0.21 s  |      4.3 ms   |
+|      256 |    0.45 s  |      9.0 ms   |
+|      512 |    1.03 s  |     20.6 ms   |
+
+Two things that are *not* the cost, measured so they can be ruled out:
+tokenization is 15.6 µs per pair, under 0.1% of a forward pass; and loading the
+model is 47 ms, paid once per process, less than a pool of 5 costs to score.
 
 Nothing is reported when no model is installed — that is the normal case. But a
 model that is present and *unusable* is reported on every search, because a

@@ -9,7 +9,37 @@ below an install actually has.
 
 ## [Unreleased]
 
-_Nothing yet._
+### Fixed
+
+- **The documented cost of reranking was wrong in both directions, and is now
+  measured.** `docs/kg-cli-reference.md` described the cost as "one model forward
+  pass per candidate" and put the figure at "roughly 0.5–1.1s"; neither survived
+  measurement. The pool runs as a single batched pass, not one per candidate — but
+  the batch amortises the call rather than the compute, so per-candidate time is
+  flat at ~20ms from a pool of 1 to the cap of 100, and the cost is linear in the
+  pool regardless. The stated range also understated the common case: the pool is
+  5× the result limit capped at 100 and the default limit is 20, so an ordinary
+  `kg search` reranks the full 100 candidates and pays **2.17s**, not 1.1s. Two
+  source comments claiming batching is "where most of the speed comes from" and
+  that loading "costs far more than a forward pass" have been corrected against the
+  same numbers.
+
+### Added
+
+- **Benchmarks for the ONNX cross-encoder**, so the figures above have provenance
+  and can be re-measured (`src/kglib/rerank_bench_test.go`). They were the
+  repository's first benchmarks of any kind. The pool sweep reports ns/candidate
+  next to ns/op, which is what shows batching failing to amortise; the `maxLen`
+  sweep prices the padding, since `EncodePair` pads every pair to the model's full
+  context window — at a pool of 50, `maxLen` 64 scores in 0.11s where 512 takes
+  1.03s for the same candidates, making a tensor sized to the longest pair in the
+  batch the obvious open optimisation. Tokenization (15.6µs/pair) and model load
+  (47ms, once per process) are measured so they can be ruled out as suspects.
+  - A real cross-encoder is required and this repository ships none, so every
+    benchmark **skips** when no model is installed; `go test -bench .` stays green
+    without one. `KG_RERANK_BENCH_DIR` points them at a specific directory.
+  - **These measure cost, not benefit.** Whether reranking earns its forward passes
+    is a question about ranking quality, and nothing here answers it.
 
 ## [v0.2.0] — 2026-12-14
 
