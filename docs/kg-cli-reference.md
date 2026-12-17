@@ -1420,20 +1420,30 @@ on six queries.
 the case for it is RECALL, not nDCG.** State it that way round, because the
 aggregate nDCG win does not survive contact with a significance test.
 
+Measured at k=20 over the 39 judged queries, corpus digest `c6de5459`:
+
 | variant | nDCG@20 | recall@20 | sign p vs default |
 |---|---:|---:|---:|
-| **routed (default)** | 0.339 | **0.545** | — |
-| `vector` | 0.319 | 0.464 | 0.345 |
-| `legacy` | 0.326 | 0.415 | 0.265 |
-| `bm25` / `fused` | 0.258 | 0.410 | 0.362 |
-| `unrouted` | 0.234 | 0.346 | **0.000** |
-| `contains` | 0.180 | 0.350 | **0.001** |
+| **routed (default)** | 0.368 | **0.545** | — |
+| `legacy` | 0.325 | 0.415 | 0.210 |
+| `vector` | 0.319 | 0.464 | **1.000** |
+| `bm25` / `fused` | 0.258 | 0.410 | 0.189 |
+| `unrouted` | 0.234 | 0.346 | **0.002** |
+| `contains` | 0.170 | 0.350 | **0.000** |
 
-On nDCG the judged set separates the default from only two variants, and both of
-those are worse. `vector` at −0.021 (p=0.345) and `legacy` at −0.014 (p=0.265)
-are **indistinguishable from it**, so "routing ranks best" is not a claim this
-set supports. What it does support is "routing beats equal-weight fusion"
-(p=0.000), which is a narrower statement about the thing it replaced.
+On nDCG the judged set separates the default from exactly two variants, and both
+are worse: `unrouted` (p=0.002) and `contains` (p=0.000). `vector` at −0.050 is
+**dead even on a per-query basis -- 11 wins, 11 losses, p=1.000** -- and `legacy`
+(p=0.210) and `bm25`/`fused` (p=0.189) are likewise indistinguishable. So
+"routing ranks best" is not a claim this set supports, and the fix in the next
+section did not make it one: it raised the default's nDCG from 0.339 to 0.368
+while `vector`'s p-value went from 0.345 to 1.000, because the extra nDCG arrived
+as larger wins on queries already being won rather than as new wins.
+
+What the set does support is the narrower statement, about the thing the flip
+actually replaced: **routing beats equal-weight fusion**, +0.134 nDCG and +0.199
+recall, p=0.002. Recall is the stronger half of that case and the only metric on
+which the default leads every variant outright.
 
 Recall is where the default earns its place, and that advantage is structural
 rather than measured: routing holds the losing leg at weight 1 instead of

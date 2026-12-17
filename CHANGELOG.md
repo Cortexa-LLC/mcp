@@ -9,7 +9,60 @@ below an install actually has.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A hand-write embedded the whole project's backlog, not the rows it dirtied.**
+  `embedHandWrite` delegated to `BatchEmbed`, which embeds *every* un-embedded row in
+  the project (its own doc says so; the getters take a project id with no id filter and
+  no `ORDER BY`), under a 10-second write budget. On any graph carrying a backlog --
+  one indexed before a model was configured, or one that deferred embedding -- a single
+  `add_entity`/`add_observation` sent up to 512 texts per batch, blew the deadline
+  before the first batch returned, and left the row the caller *just wrote* with no
+  vector, because it need not even be in that batch. The same doomed attempt then
+  repeated on every subsequent write. The comment asserting that `BatchEmbed` "covers
+  exactly the set a write dirtied" was simply false.
+  - `BatchEmbedRows(ctx, projectID, embedder, entityIDs, observationIDs)` now embeds
+    only the named rows, over a shared `batchEmbed` so the three guards, the recipe
+    stamp and the stamp-before-write ordering stay identical on both paths -- a bulk
+    path that skips a guard the narrow path performs is a defect this file has already
+    paid for once. An empty id set is a no-op and never widens to the project.
+  - `add_entity` passes the new entity; `add_observation` passes the observation **and
+    its parent**, because writing an observation clears the parent's vector.
+  - The pending count reported for a scoped run now counts the named rows, not the
+    project total.
+  - Why it was not caught here: the end-to-end check ran against a graph whose backlog
+    had just been emptied by `kg index --embed` -- the one state in which the false
+    claim holds. Testing the artifact, not the property, again.
+- **`index_project` could block an MCP call for 30 minutes with no way out.** The embed
+  step ran synchronously inside `withRW` with the store open, and the tool's schema had
+  no input properties at all, so no caller could decline it. The budget is now
+  2 minutes -- MCP hosts commonly cap tool calls far below 30, and a budget no client
+  honours yields a tool that never returned instead of a report -- and `no_embed` is
+  the caller's opt-out, mirroring `kg index --no-embed`. Exhausting the budget reports
+  the remainder and names `kg embed`; it never fails the index.
+- **`kg search-eval`'s weight sweep became a silent no-op when routing shipped on by
+  default.** `--keyword-weight`/`--vector-weight` were applied to a config whose
+  `ShapeRouting` was now true, and `routedWeights` overrides both legs, so the flags
+  measured nothing. They exist so a weight ratio can be *measured rather than
+  asserted*, which made this the flip silently disabling its own instrument. Passing
+  either flag now turns routing off for that run and says so in the report.
+- `kg index` rejects `--embed` and `--no-embed` together instead of silently preferring
+  `--embed`.
+- A failed or timed-out embed re-reads the un-embedded counts before reporting them,
+  because `embedInBatches` commits per batch, so the pre-run figures overstated what
+  was left.
+
 ### Documented
+
+- **The published results table for the routing default was stale**, still carrying the
+  pre-fix `0.339` and the pre-fix p-values. Re-measured at k=20 over the 39 judged
+  queries (corpus digest `c6de5459`): the default is 0.368 nDCG / 0.545 recall, and the
+  set separates it from exactly two variants, both worse -- `unrouted` (p=0.002) and
+  `contains` (p=0.000). `vector` is **dead even per query: 11 wins, 11 losses,
+  p=1.000**. The fix raised nDCG from 0.339 to 0.368 while `vector`'s p-value went from
+  0.345 to 1.000, because the gain arrived as larger wins on queries already won rather
+  than as new wins. Recall remains the only metric on which the default leads every
+  variant outright, and so remains the whole case for the flip.
 
 - **The generic-shape gap left by the routing fix is the visibility penalty, not routing
   -- and it is deliberately not closed.** The two paths demote unexported symbols through

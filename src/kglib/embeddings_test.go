@@ -399,3 +399,201 @@ func TestCheckEmbedModelAcceptsTheSameModelSpelledWithAPrefix(t *testing.T) {
 		}
 	}
 }
+
+// unembeddedIDSets reports which of a project's entities and observations still
+// have no vector, which is the only property a scoped embed is about: not "did
+// these rows get embedded" but "did ONLY these rows get embedded".
+func unembeddedIDSets(t *testing.T, store *Store, projectID string) (entities, observations map[string]bool) {
+	t.Helper()
+	entities = map[string]bool{}
+	observations = map[string]bool{}
+
+	ents, err := store.GetUnembeddedEntities(projectID)
+	if err != nil {
+		t.Fatalf("GetUnembeddedEntities: %v", err)
+	}
+	for _, e := range ents {
+		entities[e.ID] = true
+	}
+
+	obs, err := store.GetUnembeddedObservations(projectID)
+	if err != nil {
+		t.Fatalf("GetUnembeddedObservations: %v", err)
+	}
+	for _, o := range obs {
+		observations[o.ID] = true
+	}
+	return entities, observations
+}
+
+// BatchEmbedRows must embed the rows it was given and NOTHING else.
+//
+// The bug this pins: the hand-write path called BatchEmbed, which embeds every
+// un-embedded row in the project with no id filter and no ordering. Under a
+// ten-second write budget that does not merely cost too much, it embeds the
+// wrong rows -- the deadline fires inside the first batch and the row the
+// caller just wrote is as likely as not to be absent from it.
+func TestBatchEmbedRows_EmbedsOnlyTheNamedRows(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+
+	const projectID = "proj-scoped-embed"
+	ctx := context.Background()
+	embedder := &mockEmbedder{dim: embeddingDim}
+
+	named, err := store.CreateEntity("named.go", "file", projectID)
+	if err != nil {
+		t.Fatalf("CreateEntity named: %v", err)
+	}
+	// The backlog: rows that were already un-embedded before the write, which
+	// is what makes the unscoped call wrong rather than merely wasteful.
+	backlogA, err := store.CreateEntity("backlog_a.go", "file", projectID)
+	if err != nil {
+		t.Fatalf("CreateEntity backlogA: %v", err)
+	}
+	backlogB, err := store.CreateEntity("backlog_b.go", "file", projectID)
+	if err != nil {
+		t.Fatalf("CreateEntity backlogB: %v", err)
+	}
+
+	namedObs, err := store.CreateObservation(named.ID, "the observation this write created", projectID)
+	if err != nil {
+		t.Fatalf("CreateObservation named: %v", err)
+	}
+	backlogObs, err := store.CreateObservation(backlogA.ID, "prose nobody asked this run to embed", projectID)
+	if err != nil {
+		t.Fatalf("CreateObservation backlog: %v", err)
+	}
+
+	if err := store.BatchEmbedRows(ctx, projectID, embedder,
+		[]string{named.ID}, []string{namedObs.ID}); err != nil {
+		t.Fatalf("BatchEmbedRows: %v", err)
+	}
+
+	stillEntities, stillObservations := unembeddedIDSets(t, store, projectID)
+
+	if stillEntities[named.ID] {
+		t.Error("the named entity has no vector: a scoped embed that skips its own row embeds nothing useful")
+	}
+	if stillObservations[namedObs.ID] {
+		t.Error("the named observation has no vector")
+	}
+	for _, id := range []string{backlogA.ID, backlogB.ID} {
+		if !stillEntities[id] {
+			t.Errorf("entity %s was embedded although it was not named: BatchEmbedRows "+
+				"embedded the project's backlog, which is exactly what it exists not to do", id)
+		}
+	}
+	if !stillObservations[backlogObs.ID] {
+		t.Error("an un-named observation was embedded: BatchEmbedRows embedded the project's backlog")
+	}
+
+	// The same scoping has to hold for the COUNT, because that is the figure
+	// the hand-write reports back to its caller. The project total would say
+	// "2 entities and 1 observation have no embedding" about a write whose own
+	// rows are fully embedded.
+	pendingE, pendingO, err := store.CountUnembeddedRows(projectID, []string{named.ID}, []string{namedObs.ID})
+	if err != nil {
+		t.Fatalf("CountUnembeddedRows (named): %v", err)
+	}
+	if pendingE != 0 || pendingO != 0 {
+		t.Errorf("CountUnembeddedRows over the named rows = %d entities, %d observations; want 0, 0",
+			pendingE, pendingO)
+	}
+	pendingE, pendingO, err = store.CountUnembeddedRows(projectID,
+		[]string{backlogA.ID, backlogB.ID}, []string{backlogObs.ID})
+	if err != nil {
+		t.Fatalf("CountUnembeddedRows (backlog): %v", err)
+	}
+	if pendingE != 2 || pendingO != 1 {
+		t.Errorf("CountUnembeddedRows over the backlog = %d entities, %d observations; want 2, 1",
+			pendingE, pendingO)
+	}
+}
+
+// Naming no rows embeds no rows.
+//
+// An empty id set is a no-op, not "everything": the getters answer it without a
+// query (go-kuzu cannot bind an empty LIST anyway), and nothing falls back to
+// the project-wide sweep. A fallback here would reintroduce the whole bug for
+// any caller whose write produced no ids.
+func TestBatchEmbedRows_NoIDsEmbedsNothing(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+
+	const projectID = "proj-scoped-embed-empty"
+	ctx := context.Background()
+
+	entity, err := store.CreateEntity("untouched.go", "file", projectID)
+	if err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	obs, err := store.CreateObservation(entity.ID, "untouched prose", projectID)
+	if err != nil {
+		t.Fatalf("CreateObservation: %v", err)
+	}
+
+	if err := store.BatchEmbedRows(ctx, projectID, &mockEmbedder{dim: embeddingDim}, nil, nil); err != nil {
+		t.Fatalf("BatchEmbedRows with no ids: %v", err)
+	}
+
+	stillEntities, stillObservations := unembeddedIDSets(t, store, projectID)
+	if !stillEntities[entity.ID] || !stillObservations[obs.ID] {
+		t.Error("BatchEmbedRows with no ids embedded rows anyway: an empty scope must be a " +
+			"no-op, never the whole project")
+	}
+}
+
+// An observation write dirties TWO rows, and the scoped path has to cover both.
+//
+// Writing an observation clears its parent entity's vector, because the
+// entity's embed text is built from its observation prose as well as its own
+// name and type. So the parent is un-embedded again the moment the observation
+// exists, and a scope that named only the new row would leave the entity
+// searchable by keyword alone with nothing left to detect it.
+func TestBatchEmbedRows_CoversTheInvalidatedParent(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+
+	const projectID = "proj-scoped-embed-parent"
+	ctx := context.Background()
+	embedder := &mockEmbedder{dim: embeddingDim}
+
+	entity, err := store.CreateEntity("parent.go", "file", projectID)
+	if err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	// Embed the entity first, so the invalidation below has a vector to clear.
+	if err := store.BatchEmbed(ctx, projectID, embedder); err != nil {
+		t.Fatalf("BatchEmbed (seed): %v", err)
+	}
+
+	obs, err := store.CreateObservation(entity.ID, "a caveat discovered during the task", projectID)
+	if err != nil {
+		t.Fatalf("CreateObservation: %v", err)
+	}
+
+	// The premise: both rows are un-embedded after the write.
+	stillEntities, stillObservations := unembeddedIDSets(t, store, projectID)
+	if !stillEntities[entity.ID] {
+		t.Fatal("the parent entity kept its vector across an observation write; this test " +
+			"no longer tests what it claims to (see InvalidateEntityEmbeddings)")
+	}
+	if !stillObservations[obs.ID] {
+		t.Fatal("the new observation already has a vector; nothing was left to embed")
+	}
+
+	if err := store.BatchEmbedRows(ctx, projectID, embedder,
+		[]string{obs.EntityID}, []string{obs.ID}); err != nil {
+		t.Fatalf("BatchEmbedRows: %v", err)
+	}
+
+	stillEntities, stillObservations = unembeddedIDSets(t, store, projectID)
+	if stillEntities[entity.ID] {
+		t.Error("the invalidated parent entity was not re-embedded, so its vector stays missing " +
+			"and the entity ranks lexically only")
+	}
+	if stillObservations[obs.ID] {
+		t.Error("the written observation was not embedded")
+	}
+}

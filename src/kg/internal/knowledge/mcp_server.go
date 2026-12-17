@@ -97,8 +97,8 @@ func buildTools(aiDir string, scopeConfig *ScopeConfig, projectID, projectRoot s
 		},
 		{
 			Name:        "index_project",
-			Description: "Re-index the entire project codebase into the knowledge graph (scans all source files, updates entities and relations). Call this after making significant code changes.",
-			InputSchema: jsonSchema(map[string]string{}),
+			Description: "Re-index the entire project codebase into the knowledge graph (scans all source files, updates entities and relations). Call this after making significant code changes. Indexing then embeds what it left un-embedded when a local embedding model is configured, which can take a while on a large project; set no_embed to true to index without embedding and have the pending rows reported instead (the MCP equivalent of `kg index --no-embed`).",
+			InputSchema: jsonSchema(map[string]string{"no_embed": "boolean"}),
 		},
 	}
 
@@ -252,9 +252,12 @@ func buildTools(aiDir string, scopeConfig *ScopeConfig, projectID, projectRoot s
 				if err != nil {
 					return nil, err
 				}
+				// One entity, no observations: the row this call created is
+				// the whole set it dirtied, and naming it keeps the embed off
+				// the project's backlog.
 				return handWriteResult{
 					Written:   entity,
-					Embedding: embedHandWrite(s, projectID, aiDir),
+					Embedding: embedHandWrite(s, projectID, aiDir, []string{entity.ID}, nil),
 				}, nil
 			})
 		},
@@ -267,9 +270,13 @@ func buildTools(aiDir string, scopeConfig *ScopeConfig, projectID, projectRoot s
 				if err != nil {
 					return nil, err
 				}
+				// Two rows, not one. The entity's vector is built from its
+				// observation prose as well as its own name and type, so
+				// CreateObservation cleared the parent's vector -- naming the
+				// parent here is what gets it rebuilt.
 				return handWriteResult{
 					Written:   obs,
-					Embedding: embedHandWrite(s, projectID, aiDir),
+					Embedding: embedHandWrite(s, projectID, aiDir, []string{obs.EntityID}, []string{obs.ID}),
 				}, nil
 			})
 		},
@@ -284,6 +291,9 @@ func buildTools(aiDir string, scopeConfig *ScopeConfig, projectID, projectRoot s
 		},
 
 		"index_project": func(req *mcp.ToolCallRequest) (any, error) {
+			// Read before the store is opened: the embed step runs inside the
+			// closure below, while the database is held open.
+			noEmbed, _ := req.Arguments["no_embed"].(bool)
 			return withRW(func(s *Store) (any, error) {
 				indexer, err := NewIndexer(s, projectID, projectRoot)
 				if err != nil {
@@ -330,7 +340,18 @@ func buildTools(aiDir string, scopeConfig *ScopeConfig, projectID, projectRoot s
 				// So it embeds when the resolved provider is local, and still
 				// defers to `kg embed` when it is hosted or unconfigured --
 				// see embedAfterIndexProject for why those two keep the old behaviour.
-				if note := embedAfterIndexProject(s, projectID, aiDir); note != "" {
+				//
+				// no_embed is the caller's opt-out, because the embed step runs
+				// synchronously inside this closure and a host that caps tool
+				// calls shorter than the budget would otherwise have no way to
+				// ask for an index alone.
+				var note string
+				if noEmbed {
+					note = skippedEmbedNote(s, projectID)
+				} else {
+					note = embedAfterIndexProject(s, projectID, aiDir)
+				}
+				if note != "" {
 					msg += "\n" + note
 				}
 				return msg, nil

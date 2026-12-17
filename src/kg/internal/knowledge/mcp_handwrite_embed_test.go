@@ -1,6 +1,7 @@
 package knowledge
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -128,5 +129,85 @@ func TestRowsPhrasePluralisation(t *testing.T) {
 	}
 	if got, want := rowsPhrase(0, 2), "0 entities and 2 observations"; got != want {
 		t.Errorf("rowsPhrase(0, 2) = %q, want %q", got, want)
+	}
+}
+
+// A scoped write reports ITS OWN rows, not the project's backlog.
+//
+// The note is the caller's only signal about whether what it just wrote is
+// searchable semantically, so counting the whole project tells a caller whose
+// note embedded fine that N entities have no embedding -- on a freshly indexed
+// graph, every entity in the tree. Deferral is used as the vehicle because it
+// reaches the same counts with no provider and no network: the figures are read
+// before anything is embedded either way.
+func TestFillMissingVectorsCountsOnlyTheNamedRows(t *testing.T) {
+	writeUserConfig(t, "")
+	t.Setenv("KNOWLEDGE_EMBED_MODEL", "")
+
+	store, err := OpenStore(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	const projectID = "proj-scoped-note"
+	// The backlog an index left behind, which the write did not dirty.
+	for _, name := range []string{"backlog_a.go", "backlog_b.go", "backlog_c.go"} {
+		if _, err := store.CreateEntity(name, "file", projectID); err != nil {
+			t.Fatalf("CreateEntity %s: %v", name, err)
+		}
+	}
+
+	written, err := store.CreateEntity("written.go", "file", projectID)
+	if err != nil {
+		t.Fatalf("CreateEntity written: %v", err)
+	}
+	obs, err := store.CreateObservation(written.ID, "what this write recorded", projectID)
+	if err != nil {
+		t.Fatalf("CreateObservation: %v", err)
+	}
+
+	note := fillMissingVectors(store, projectID, t.TempDir(), true, handWriteEmbedTimeout,
+		[]string{obs.EntityID}, []string{obs.ID})
+
+	if !strings.Contains(note, "1 entity and 1 observation") {
+		t.Errorf("note = %q, want it to report the write's own two rows (1 entity and 1 observation)", note)
+	}
+	if strings.Contains(note, "4 entities") {
+		t.Errorf("note = %q, want it to leave the project's backlog out: the write is not "+
+			"answerable for rows it did not touch", note)
+	}
+}
+
+// index_project's opt-out still has to say what it skipped.
+//
+// no_embed suppresses the embed step, and a caller that is told nothing cannot
+// tell an indexed-and-embedded graph from an indexed one. Same contract as
+// every other deferral here: name the counts and name `kg embed`.
+func TestSkippedEmbedNoteReportsThePendingBacklog(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	const projectID = "proj-no-embed"
+	if note := skippedEmbedNote(store, projectID); note != "" {
+		t.Errorf("skippedEmbedNote on an empty project = %q, want nothing to report", note)
+	}
+
+	entity, err := store.CreateEntity("indexed.go", "file", projectID)
+	if err != nil {
+		t.Fatalf("CreateEntity: %v", err)
+	}
+	if _, err := store.CreateObservation(entity.ID, "indexed prose", projectID); err != nil {
+		t.Fatalf("CreateObservation: %v", err)
+	}
+
+	note := skippedEmbedNote(store, projectID)
+	for _, want := range []string{"1 entity and 1 observation", "no_embed", "kg embed"} {
+		if !strings.Contains(note, want) {
+			t.Errorf("skippedEmbedNote() = %q, want it to contain %q", note, want)
+		}
 	}
 }

@@ -310,6 +310,20 @@ rewrite nor yours to publish. The loader refuses a file that names one.`,
 		// own comment asks for.
 		cfg.KeywordWeight = evalKeywordWt
 		cfg.VectorWeight = evalVectorWt
+		// Routing OVERRIDES both of those. routedWeights replaces each leg's
+		// weight whenever ShapeRouting is on, and DefaultSearchConfig now ships
+		// with it on -- so a sweep that left it alone would set the flags,
+		// measure the routed weights instead, and report the difference as
+		// though the weights had moved. Neither silent choice is acceptable
+		// here: ignoring the flags measures nothing, and ignoring routing
+		// without saying so hides which ranking was actually measured.
+		if evalKeywordWt != 0 || evalVectorWt != 0 {
+			cfg.ShapeRouting = false
+			fmt.Fprintf(out, "# NOTE: shape routing DISABLED for this run because explicit leg\n")
+			fmt.Fprintf(out, "# weights were given; routing overrides them, so the two cannot be\n")
+			fmt.Fprintf(out, "# measured together. Drop --keyword-weight/--vector-weight to measure\n")
+			fmt.Fprintf(out, "# the routed ranking instead.\n#\n")
+		}
 
 		type agg struct {
 			ndcg    float64

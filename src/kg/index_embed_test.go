@@ -219,3 +219,42 @@ func currentEmbedTextRecipe(t *testing.T, store *knowledge.Store, projectID stri
 	}
 	return state.Current
 }
+
+// --embed and --no-embed ask for opposite things, so passing both is a usage
+// error rather than a preference.
+//
+// The switch in runIndex tests --embed first, so before this was marked the
+// pair embedded and silently ignored the flag that said not to -- the worst
+// available reading of an ambiguous invocation, since --no-embed exists
+// precisely for someone who must not touch a provider.
+func TestIndexEmbedFlagsAreMutuallyExclusive(t *testing.T) {
+	flags := indexCmd.Flags()
+	t.Cleanup(func() {
+		// These are package-level flags on a package-level command, so the
+		// state has to go back exactly as it was for every other test here.
+		for _, name := range []string{"embed", "no-embed"} {
+			if err := flags.Set(name, "false"); err != nil {
+				t.Fatalf("reset --%s: %v", name, err)
+			}
+			flags.Lookup(name).Changed = false
+		}
+		indexEmbed, indexNoEmbed = false, false
+	})
+
+	for _, name := range []string{"embed", "no-embed"} {
+		if err := flags.Set(name, "true"); err != nil {
+			t.Fatalf("set --%s: %v", name, err)
+		}
+	}
+
+	err := indexCmd.ValidateFlagGroups()
+	if err == nil {
+		t.Fatal("--embed and --no-embed together were accepted; the run would embed and " +
+			"ignore --no-embed entirely")
+	}
+	for _, want := range []string{"embed", "no-embed"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name --%s, so it does not say what to drop", err, want)
+		}
+	}
+}
