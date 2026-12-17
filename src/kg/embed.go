@@ -23,9 +23,11 @@ var embedCmd = &cobra.Command{
 	Short: "Generate and attach vector embeddings for entities and observations",
 	Long: `Backfill vector embeddings for anything in the graph that lacks them.
 
-Indexing does not embed — this command is the only thing that writes vectors,
-so a freshly indexed project has none and search is keyword-only until it runs.
-It embeds only what is missing, so re-running it after an index is cheap.
+It embeds only what is missing, so running this after an index is cheap — and
+often a no-op, because "kg index" and the MCP write tools now embed what they
+create whenever a LOCAL model is configured. This remains the way to embed
+through a hosted provider, to embed after a run that had no model configured,
+and to recover after a provider was unreachable.
 
 An entity's vector is built from its type and name, that name split into words,
 and its observation prose. Writing an observation therefore clears its parent's

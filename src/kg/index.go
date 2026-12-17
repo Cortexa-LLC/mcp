@@ -15,6 +15,7 @@ var (
 	indexAll        bool
 	indexWipe       bool
 	indexEmbed      bool
+	indexNoEmbed    bool
 	indexEmbedModel string
 )
 
@@ -26,19 +27,29 @@ var indexCmd = &cobra.Command{
 By default, indexes the default scope (or all scopes if no default is set).
 Use --scope to index a specific scope, or --all to index all defined scopes.
 
-Indexing writes no vectors. It reports how many rows are left un-embedded, and
-search stays keyword-only over them until "kg embed" runs. Use --embed to do
-both in one command; that resolves an embedding model the same way "kg embed"
-does, and the choice decides whether the graph's text leaves this machine, so
-it is never implied. --embed refuses on a graph whose vectors were built from
-an older text recipe, because adding to that mix does not make it searchable
-under one recipe — "kg embed --reset" is what does.
+Indexing writes no vectors itself, but it now fills in what it left missing
+when it can do so locally and for free: when "kg config set-embed-model" names
+a LOCAL model, this embeds the rows this run created, so semantic search works
+without a second command. Nothing is sent anywhere in the two cases that would
+be someone else's decision — with no model configured nothing is embedded and
+nothing leaves the machine, and a HOSTED model (OpenAI) is never used
+implicitly, because indexing a whole project through one is thousands of paid
+calls carrying every entity name and every line of prose off this machine. Both
+print what they skipped and what to run.
+
+Use --embed to embed regardless, including through a hosted provider; it
+resolves a model the way "kg embed" does and fails rather than degrading if it
+cannot. Use --no-embed to index without touching a provider at all. --embed
+refuses on a graph whose vectors were built from an older text recipe, because
+adding to that mix does not make it searchable under one recipe — "kg embed
+--reset" is what does.
 
 Examples:
-  kg index                  # Index default scope (or legacy knowledge.db)
+  kg index                  # Index, embedding locally if a local model is set
   kg index --scope selling  # Index only the selling scope
   kg index --all            # Index all scopes
-  kg index --embed          # Index, then embed what has no vector`,
+  kg index --embed          # Embed even through a hosted provider
+  kg index --no-embed       # Index only, never contact a provider`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cwd, err := os.Getwd()
 		if err != nil {
@@ -260,29 +271,93 @@ func indexScopeDB(root, aiDir, scopeName string, missingPKHint *bool) error {
 		fmt.Printf("🏷️  Provenance: commit %s%s\n", short, dirty)
 	}
 
-	// Indexing writes no vectors — `kg embed` is the only thing that does —
-	// so a freshly indexed project searches by keyword alone and said nothing
-	// about it. Reported rather than acted on: embedding resolves a model, and
-	// that choice decides whether the graph's text leaves the machine. An
-	// index run is offline, free and fast, and must not acquire a network
-	// egress, a paid API call or a dependency on a model server by default.
-	// `--embed` is how someone asks for it.
+	// Indexing writes no vectors itself, so a freshly indexed project searches
+	// by keyword alone. This used to stop at REPORTING that, on the grounds
+	// that embedding resolves a model and that choice decides whether the
+	// graph's text leaves the machine -- an index run being offline, free and
+	// fast, and not something that should acquire a network egress, a paid API
+	// call or a dependency on a model server by default.
+	//
+	// Two of those three still hold, and are still enforced below: nothing is
+	// embedded when no model is configured (no egress, nothing sent), and
+	// nothing is embedded against a HOSTED provider (no paid call) unless
+	// --embed asks for it. What does not hold is the third, once the user has
+	// run `kg config set-embed-model` with a local model: they have already
+	// accepted a model server, and deferring then just means every index leaves
+	// the graph keyword-only until a second command nobody remembers to run.
+	//
+	// So the default is now "embed what this run left missing, if that can be
+	// done locally and silently". --no-embed restores the old behaviour for
+	// anyone scripting an index that must not touch a provider at all.
 	if pendingEntities, pendingObservations, err := unembeddedCounts(store, projectID); err != nil {
 		// A count that cannot be taken is not worth failing an index over.
 		fmt.Printf("Warning: counting un-embedded rows failed: %v\n", err)
 	} else if pendingEntities > 0 || pendingObservations > 0 {
-		if indexEmbed {
+		switch {
+		case indexEmbed:
+			// Explicit --embed keeps its old contract exactly: it resolves a
+			// model the way `kg embed` does and FAILS if it cannot, because
+			// someone who typed it is entitled to an error rather than a
+			// silent downgrade.
 			fmt.Println()
 			if err := embedAfterIndex(store, projectID, aiDir); err != nil {
 				return err
 			}
-		} else if notice := unembeddedNotice(pendingEntities, pendingObservations); notice != "" {
-			fmt.Println(notice)
+		case indexNoEmbed:
+			if notice := unembeddedNotice(pendingEntities, pendingObservations); notice != "" {
+				fmt.Println(notice)
+			}
+		case localEmbedModelConfigured(store, projectID, aiDir):
+			fmt.Println()
+			if err := embedAfterIndex(store, projectID, aiDir); err != nil {
+				// Implicit, so a failure here must not fail the index: the
+				// graph is correct and complete, only its vectors are behind.
+				fmt.Printf("Warning: embedding failed, so semantic search covers "+
+					"only previously embedded rows — run `kg embed` to retry: %v\n", err)
+			}
+		default:
+			if notice := unembeddedNotice(pendingEntities, pendingObservations); notice != "" {
+				fmt.Println(notice)
+			}
 		}
 	}
 
 	fmt.Printf("✅ Total duration: %.3fs\n", time.Since(start).Seconds())
 	return nil
+}
+
+// localEmbedModelConfigured reports whether this index run may embed what it
+// left missing without asking anyone anything.
+//
+// True only when a model resolves AND that model is local. Both halves matter
+// and for different reasons: an unresolved model must never be guessed, because
+// every guess either uploads the graph's text or silently declines to; and a
+// hosted one must never be used implicitly, because a full index against it is
+// thousands of paid calls carrying every entity name and every line of prose
+// off the machine. A local model is the one case where the user has already
+// decided and the decision costs nothing to honour.
+//
+// Deliberately mirrors knowledge.embedDecision rather than sharing code with
+// it: the two differ in what they do with the answer -- this one picks between
+// embedding and a notice, that one between embedding and a reported deferral --
+// and the shared part, the rule itself, lives in ResolveEmbedModelForWrite and
+// kglib.ProviderFor, which both call.
+func localEmbedModelConfigured(store *knowledge.Store, projectID, aiDir string) bool {
+	var storedModel string
+	if meta, err := store.GetMeta(projectID); err == nil && meta != nil {
+		storedModel = meta.EmbedModel
+	}
+
+	choice, err := knowledge.ResolveEmbedModelForWrite(knowledge.EmbedModelRequest{
+		Stored: storedModel,
+		AIDir:  aiDir,
+	})
+	if err != nil {
+		return false
+	}
+
+	provider, _ := kglib.ProviderFor(choice.Model)
+	return !provider.Hosted()
 }
 
 // unembeddedNotice is the line `kg index` prints about rows it left without a
@@ -359,6 +434,8 @@ func init() {
 	indexCmd.Flags().BoolVar(&indexWipe, "wipe", false, "Clear ALL project data (including hand-written knowledge) before indexing")
 	indexCmd.Flags().BoolVar(&indexEmbed, "embed", false,
 		"Embed what the index leaves un-embedded, so the project is searchable semantically in one command")
+	indexCmd.Flags().BoolVar(&indexNoEmbed, "no-embed", false,
+		"Index without embedding, even when a local embedding model is configured")
 	indexCmd.Flags().StringVar(&indexEmbedModel, "embed-model", "",
 		"Embedding model for --embed (overrides $KNOWLEDGE_EMBED_MODEL and the configured model)")
 }

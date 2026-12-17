@@ -9,6 +9,39 @@ below an install actually has.
 
 ## [Unreleased]
 
+### Changed
+
+- **Writing knowledge now embeds it, instead of leaving a `kg embed` reminder.** The
+  MCP `add_entity`/`add_observation` tools, the MCP `index_project` tool and `kg index`
+  fill in the vectors they leave missing, so a note is searchable semantically the
+  moment it is written and a fresh index does not search by keyword alone.
+  - **The rule that deferred it was sound only while the model was UNRESOLVED.** Never
+    embedding implicitly protected one thing: choosing a model decides whether the
+    graph's text leaves the machine, and no tool call should choose that for anyone.
+    Once `kg config set-embed-model` names a model the choice is already made, and
+    re-asking it meant every note and every index stayed lexical-only until someone
+    remembered a second command. Using a model the user picked is not the same act as
+    picking one for them.
+  - **Nothing is sent anywhere in the two cases that would still be someone else's
+    decision.** With no model configured nothing is embedded and nothing leaves the
+    machine. With a HOSTED model, `kg index` and `index_project` still defer, because
+    indexing a whole project through OpenAI is thousands of paid calls carrying every
+    entity name and every line of prose off the machine; a single hand-write is two
+    rows, so that one proceeds. `--no-embed` opts out entirely and `--embed` keeps its
+    old contract, hosted providers included, failing rather than degrading.
+  - **A note dirties two rows, not one.** An entity's vector is built from its type and
+    name AND its observation prose, so writing an observation CLEARS its parent's
+    vector -- annotating an entity used to make that entity *less* findable until the
+    next `kg embed`. `BatchEmbed` embeds only what is missing, so it covers exactly the
+    set a write dirtied.
+  - **Every failure is non-fatal.** The write or index has already committed; returning
+    an error over a missing vector would cost the caller durable work to report a
+    degraded search. An unreachable provider, an unresolvable model or a model
+    mismatch all fall back to precisely the old behaviour -- written, journalled,
+    keyword-searchable -- and say so in the tool's response.
+  - The write tools now return `{"written": ..., "embedding": ...}`, so a caller can
+    tell a fully searchable note from a lexical-only one.
+
 ### Fixed
 
 - **Removed the cross-encoder reranker.** `kg rerank`, the `KG_RERANK_*` and
