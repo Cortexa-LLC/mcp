@@ -11,6 +11,42 @@ below an install actually has.
 
 ### Fixed
 
+- **`get_file_context` never looked at a file.** The handler read its `file` argument
+  and passed it to `ListEntities`, whose second parameter is an entity **type**. Both
+  are strings, so the wrong one type-checked and nothing failed. A real path matched no
+  type, so every file in the graph returned nothing; the one input that appeared to work
+  was an entity type, reaching the filter the parameter actually was. The other half was
+  worse: a missing or misspelled argument hit `file, _ := req.Arguments["file"].(string)`,
+  whose discarded error yields `""`, which `ListEntities` reads as *no filter* -- so the
+  tool answered with every entity in the project, ~580 KB, past the MCP token limit. Two
+  differently-misspelled arguments returning byte-identical payloads is what exposed it.
+  - `kglib.GetFileContext` now traverses `CONTAINS|IMPORTS` from the `file:<path>` node,
+    the edges the indexer already writes. An id-prefix match on `type:path:` would serve
+    the symbols but drop **every import**, since an import entity is global
+    (`import:context`) and carries no path -- correct-looking for functions and types,
+    silently incomplete.
+  - Absolute paths resolve against the project root (`kglib.ResolveFilePath`): an agent
+    that has just read a file holds one, and the graph stores none. A path outside the
+    project is left alone rather than rewritten into something that happens to match.
+  - An empty path is now an error, never a listing. `BELONGS_TO` is excluded: it names
+    the module the file is in, which is context *about* the file, not content *of* it.
+- **MCP tool arguments were never checked against the tools' own schemas.** Every
+  handler read arguments as `v, _ := req.Arguments[k].(string)`, so a missing, misspelled
+  or wrongly-typed argument became a zero value the handler served as if it had been
+  asked for, and an **undeclared** argument was dropped in silence -- an `observations`
+  array passed to `add_entity` went nowhere while the call still reported success and the
+  entity landed empty. The schema already declared what each tool accepts and which are
+  required; it was simply never consulted.
+  - Validation now runs at the single dispatch point in `handleToolCall`, against each
+    tool's own `InputSchema`, so every tool is covered including any added later.
+    Unknown, missing, empty-required and wrongly-typed arguments are tool errors that
+    name the offending key and list the accepted ones. Reported as a tool error rather
+    than a protocol error: the call was well-formed JSON-RPC.
+  - JSON numbers decode to `float64` whatever the schema calls them, so an `integer` is
+    checked for an integral `float64`; a check wanting a Go `int` would reject every real
+    request. An explicit `null` counts as absent. A tool declaring no properties accepts
+    anything, since a schema that says nothing cannot contradict anything.
+
 - **A hand-write embedded the whole project's backlog, not the rows it dirtied.**
   `embedHandWrite` delegated to `BatchEmbed`, which embeds *every* un-embedded row in
   the project (its own doc says so; the getters take a project id with no id filter and
