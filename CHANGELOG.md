@@ -64,6 +64,56 @@ are detailed under Changed below:
 
 ### Fixed
 
+- **A Windows drive-relative path was reinterpreted as project-relative, and answered with
+  the wrong file.** `\src\kglib\search.go` names the root of the current drive on a
+  Windows machine. Off Windows there is no current drive for it to be relative to, but
+  nothing refused it: it is not `filepath.IsAbs` on a POSIX host, so `ResolveFilePath`
+  never stripped the project root from it, and `NormalizeFilePath` then converted its
+  separators, cleaned it, and trimmed the leading slash as though it were the
+  root-relative convenience form. An input naming another machine's drive root reached
+  the query as `Users/someone/project/src/kglib/search.go` -- an ordinary-looking relative
+  path, which a repository with a matching top-level directory answers with the **wrong
+  file**, not with nothing.
+  - **The separator count was never what mattered.** Reported as a three-backslash path,
+    but one, three and four launder identically; only exactly two were ever caught, as a
+    UNC root. All of them are now refused by name.
+  - **Path handling is split by dialect, not by host** (`path_kind.go` plus
+    `path_policy_posix.go` / `path_policy_windows.go`). `classifyPath` names the dialect a
+    path string is written in, independent of the host; the build-tagged
+    `unresolvableHere` says what this server can do about that dialect. So a POSIX build
+    recognises `C:\repo\src\a.go` in order to refuse it by name, rather than failing to
+    parse it and answering with silence.
+  - The cost is a POSIX path that legitimately begins with a backslash -- a file named
+    `\weird` in the repository root -- which is refused rather than looked up. Same trade
+    as the drive-element check, for the same reason.
+
+- **An absolute path outside the project was answered with an in-project lookalike.**
+  The eighth member of the same family and the first reachable with no Windows dialect
+  involved: `ResolveFilePath("/Users/me/project", "/etc/passwd")` returned
+  `etc/passwd`, so a repository with a top-level `etc/` answered about a file nobody
+  asked for. `ResolveFilePath`'s own guard declines to rewrite such a path -- `filepath.Rel`
+  returns `../../../etc/passwd` with a **nil** error, so the error check catches nothing
+  and the `..` test is what refuses it -- and then `NormalizeFilePath`'s unconditional
+  `strings.TrimPrefix(p, "/")` rewrote it anyway, one function later. A guard and its
+  undoing, four lines apart.
+  - `ResolveFilePath` now returns such a path **as given**, root marker intact, and
+    `GetFileContext` refuses any still-rooted path by name. Only `ResolveFilePath` holds a
+    `projectRoot` to measure containment against, so it is the only one that can strip a
+    root; `GetFileContext` cannot tell an in-project root from an out-of-project one and
+    refuses every rooted path. The MCP handler calls `ResolveFilePath` first, so paths
+    inside the project are unaffected.
+  - A path is refused for being **rooted**, never for its letters. `etc/config.go` is an
+    ordinary file in a repository and still resolves; only `/etc/config.go` names
+    somewhere else.
+  - An **unknown** project root is treated like a root known not to contain the path: both
+    come back unchanged. In this binary the root is always known (`findProjectRoot` falls
+    back to the working directory), so that branch is reachable only by a direct library
+    caller.
+  - Unchanged on Windows, where neither a POSIX root nor a drive-relative root is
+    `filepath.IsAbs` (`volumeNameLen` is 0 for both), so `filepath.Rel` never runs for
+    them and only the leading separator is trimmed. That residue is documented on
+    `path_policy_windows.go` and is not addressed here.
+
 - **A tool call with more than one bad argument reported a different one each run.**
   `validateArguments` ranged over the arguments map directly, and Go randomizes map
   iteration, so the same malformed call produced different messages on different runs: a
