@@ -1,0 +1,212 @@
+package kglib
+
+import (
+	"path/filepath"
+	"runtime"
+	"testing"
+)
+
+// indexedFile builds the shape the indexer writes for one file: a file node,
+// the symbols it declares joined by CONTAINS, and the packages it imports
+// joined by IMPORTS. Import entities are global, exactly as the indexer makes
+// them — no path in the id, shared by every file importing them.
+func indexedFile(t *testing.T, s *Store, projectID, path string, symbols map[string]string, imports []string) {
+	t.Helper()
+
+	fileID := "file:" + path
+	if _, err := s.createEntityWithID(fileID, filepath.Base(path), "file", projectID); err != nil {
+		t.Fatalf("create file entity %s: %v", fileID, err)
+	}
+	for name, kind := range symbols {
+		id := kind + ":" + path + ":" + name
+		if _, err := s.createEntityWithID(id, name, kind, projectID); err != nil {
+			t.Fatalf("create %s: %v", id, err)
+		}
+		if err := s.CreateRelation(fileID, id, "CONTAINS", projectID); err != nil {
+			t.Fatalf("link CONTAINS %s: %v", id, err)
+		}
+	}
+	for _, imp := range imports {
+		id := "import:" + imp
+		if _, err := s.GetEntity(id, projectID); err != nil {
+			if _, err := s.createEntityWithID(id, imp, "import", projectID); err != nil {
+				t.Fatalf("create %s: %v", id, err)
+			}
+		}
+		if err := s.CreateRelation(fileID, id, "IMPORTS", projectID); err != nil {
+			t.Fatalf("link IMPORTS %s: %v", id, err)
+		}
+	}
+}
+
+func entityIDSet(entities []*Entity) map[string]bool {
+	got := map[string]bool{}
+	for _, e := range entities {
+		got[e.ID] = true
+	}
+	return got
+}
+
+// The defect: the MCP tool passed its file argument to ListEntities, whose
+// second parameter is an entity type. A real path matched no type, so every
+// file in the graph returned nothing. This asserts the path actually selects
+// that file's contents — and, because the old code would have returned the
+// whole project for an unmatched filter, that it excludes the other file's.
+func TestGetFileContextReturnsOneFilesContents(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function", "SearchConfig": "type"},
+		[]string{"fmt", "sort"})
+	indexedFile(t, store, "proj1", "src/kglib/elsewhere.go",
+		map[string]string{"NotThisOne": "function"},
+		[]string{"os"})
+
+	got, err := store.GetFileContext("proj1", "src/kglib/search.go")
+	if err != nil {
+		t.Fatalf("GetFileContext: %v", err)
+	}
+
+	ids := entityIDSet(got)
+	for _, want := range []string{
+		"function:src/kglib/search.go:HybridSearch",
+		"type:src/kglib/search.go:SearchConfig",
+		"import:fmt",
+		"import:sort",
+	} {
+		if !ids[want] {
+			t.Errorf("missing %s from the file's context; got %v", want, ids)
+		}
+	}
+	if ids["function:src/kglib/elsewhere.go:NotThisOne"] {
+		t.Error("returned a symbol from another file: the path is not selecting")
+	}
+	if ids["import:os"] {
+		t.Error("returned an import belonging only to another file")
+	}
+	if len(got) != 4 {
+		t.Errorf("want exactly the 4 entities this file holds, got %d: %v", len(got), ids)
+	}
+}
+
+// Imports are the reason this traverses edges instead of matching the id
+// prefix "type:path:". An import entity is global and carries no path, so a
+// prefix match would silently drop every import while looking correct for
+// functions and types.
+func TestGetFileContextIncludesSharedImports(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "a.go", map[string]string{"A": "function"}, []string{"fmt"})
+	indexedFile(t, store, "proj1", "b.go", map[string]string{"B": "function"}, []string{"fmt"})
+
+	for _, path := range []string{"a.go", "b.go"} {
+		got, err := store.GetFileContext("proj1", path)
+		if err != nil {
+			t.Fatalf("GetFileContext(%s): %v", path, err)
+		}
+		if !entityIDSet(got)["import:fmt"] {
+			t.Errorf("%s lost its shared import; a prefix match on the id would do exactly this", path)
+		}
+	}
+}
+
+// An empty path is the value the old handler produced from a missing argument,
+// and the one ListEntities read as "no filter" before answering with the whole
+// project. It must be an error, never a listing.
+func TestGetFileContextRejectsEmptyPath(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "a.go", map[string]string{"A": "function"}, []string{"fmt"})
+
+	got, err := store.GetFileContext("proj1", "")
+	if err == nil {
+		t.Fatalf("an empty path was accepted and returned %d entities; this is the whole-project dump", len(got))
+	}
+	if got != nil {
+		t.Errorf("an empty path returned entities alongside its error: %v", entityIDSet(got))
+	}
+}
+
+// A path the graph has never indexed is empty, not an error and not everything.
+func TestGetFileContextUnknownFileIsEmpty(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "a.go", map[string]string{"A": "function"}, []string{"fmt"})
+
+	got, err := store.GetFileContext("proj1", "never/indexed.go")
+	if err != nil {
+		t.Fatalf("an unindexed path should be empty, not an error: %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("an unindexed path returned %d entities: %v", len(got), entityIDSet(got))
+	}
+}
+
+// Another project's identically-named file must not leak through. The file id
+// is the same string in both, so only the project_id filter separates them.
+func TestGetFileContextIsScopedToItsProject(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "a.go", map[string]string{"Mine": "function"}, nil)
+	indexedFile(t, store, "proj2", "a.go", map[string]string{"Theirs": "function"}, nil)
+
+	got, err := store.GetFileContext("proj1", "a.go")
+	if err != nil {
+		t.Fatalf("GetFileContext: %v", err)
+	}
+	ids := entityIDSet(got)
+	if ids["function:a.go:Theirs"] {
+		t.Error("another project's entity leaked into this file's context")
+	}
+	if !ids["function:a.go:Mine"] {
+		t.Errorf("lost this project's own entity; got %v", ids)
+	}
+}
+
+func TestNormalizeFilePath(t *testing.T) {
+	cases := map[string]string{
+		"src/kglib/search.go":   "src/kglib/search.go",
+		"./src/kglib/search.go": "src/kglib/search.go",
+		"/src/kglib/search.go":  "src/kglib/search.go",
+		"  src/a.go  ":          "src/a.go",
+		"":                      "",
+		"   ":                   "",
+	}
+	for in, want := range cases {
+		if got := NormalizeFilePath(in); got != want {
+			t.Errorf("NormalizeFilePath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// An agent that has just read a file holds its absolute path, while the graph
+// holds only repo-relative ones. Without this the honest answer to a perfectly
+// good path is an empty list.
+func TestResolveFilePathStripsTheProjectRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX paths")
+	}
+	root := "/Users/me/Projects/mcp"
+
+	if got := ResolveFilePath(root, "/Users/me/Projects/mcp/src/kglib/search.go"); got != "src/kglib/search.go" {
+		t.Errorf("absolute path inside the project = %q, want src/kglib/search.go", got)
+	}
+	if got := ResolveFilePath(root, "src/kglib/search.go"); got != "src/kglib/search.go" {
+		t.Errorf("a relative path should pass through, got %q", got)
+	}
+	// A path outside the project is wrong rather than reinterpretable:
+	// rewriting it into "../.."-relative junk, or into something that happens
+	// to match, would both be worse than finding nothing.
+	outside := "/etc/passwd"
+	if got := ResolveFilePath(root, outside); got != "etc/passwd" {
+		t.Errorf("a path outside the project = %q; it must not be rewritten relative to the root", got)
+	}
+	if got := ResolveFilePath("", "/Users/me/Projects/mcp/src/a.go"); got != "Users/me/Projects/mcp/src/a.go" {
+		t.Errorf("with no project root the path cannot be stripped, got %q", got)
+	}
+}
