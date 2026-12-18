@@ -67,6 +67,22 @@ are detailed under Changed below:
     argument \"file_path\"; it accepts: file", which names the fix, where checking
     required arguments first would answer "requires the argument \"file\"" and leave
     the caller to notice that the key they sent is not that one.
+  - Determinism costs nothing on the valid path. Keeping the lowest-sorting fault during
+    the single pass gives the same answer as sorting the keys first -- the fault whose
+    name sorts lowest, either way -- without the slice and the sort that version paid for
+    on every call, including the overwhelmingly common one where nothing is wrong.
+    `TestValidCallDoesNotAllocate` pins it, since no other test here would fail if a
+    per-call sort came back.
+- **`get_file_context` answered a Windows path with silence.** On a POSIX server
+  `filepath.IsAbs` says no to `C:\repo\src\a.go`, so nothing strips the drive letter and
+  the lookup found no id -- reported as an empty result, which reads as "that file is not
+  indexed" when the real problem is that the path describes a different machine than the
+  one that indexed the graph. The surviving drive prefix is now named in an error instead.
+  The path is still not translated: guessing at foreign path syntax is how a lookup starts
+  matching the wrong file rather than no file. Matched on a letter, a colon and a
+  separator, which rejects a POSIX path whose first segment is literally named `C:` --
+  a deliberate trade, since a directory named for a drive letter is far rarer than a
+  Windows path arriving here, and the cost is a message rather than a wrong answer.
 
 - **`get_file_context` never looked at a file.** The handler read its `file` argument
   and passed it to `ListEntities`, whose second parameter is an entity **type**. Both

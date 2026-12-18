@@ -243,3 +243,56 @@ func TestMisspelledRequiredArgumentNamesTheMisspelling(t *testing.T) {
 		t.Errorf("reported as a missing argument rather than a misspelled one, which hides the fix: %v", err)
 	}
 }
+
+// Validation runs on every tool call, and almost every call is valid, so the
+// path where nothing is wrong is the one that matters. Sorting the argument
+// keys bought determinism at the cost of a slice and a sort on all of them;
+// tracking the lowest-sorting fault instead gives the same answer and allocates
+// only when there is something to report.
+//
+// Pinned as a property rather than a benchmark: a later refactor that
+// reintroduces a per-call sort would not fail any other test here.
+func TestValidCallDoesNotAllocate(t *testing.T) {
+	search := Tool{
+		Name: "search_knowledge",
+		InputSchema: schemaFor(map[string]string{
+			"query": "string", "limit": "integer", "public_only": "boolean",
+		}, "query"),
+	}
+	args := map[string]any{
+		"query": "embed write", "limit": float64(12), "public_only": true,
+	}
+	if err := validateArguments(search, args); err != nil {
+		t.Fatalf("precondition: the call must be valid, got %v", err)
+	}
+
+	if got := testing.AllocsPerRun(200, func() {
+		_ = validateArguments(search, args)
+	}); got != 0 {
+		t.Errorf("a valid call allocated %v times per run, want 0", got)
+	}
+}
+
+// The minimum-tracking has to survive the lowest-sorting fault arriving last in
+// map order, which is the case a sort handled for free. Many keys and repeated
+// runs so the randomization actually puts "aaa" late sometimes.
+func TestLowestFaultWinsWhateverOrderItArrivesIn(t *testing.T) {
+	tool := Tool{
+		Name:        "t",
+		InputSchema: schemaFor(map[string]string{"declared": "string"}),
+	}
+	args := map[string]any{"declared": "fine"}
+	for _, k := range []string{"zzz", "mmm", "ggg", "ttt", "qqq", "aaa", "ccc"} {
+		args[k] = 1
+	}
+
+	for i := 0; i < 300; i++ {
+		err := validateArguments(tool, args)
+		if err == nil {
+			t.Fatal("undeclared arguments were accepted")
+		}
+		if !strings.Contains(err.Error(), `"aaa"`) {
+			t.Fatalf("run %d reported %v; the lowest-sorting fault must win regardless of map order", i, err)
+		}
+	}
+}

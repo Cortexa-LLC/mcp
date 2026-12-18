@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -29,6 +30,17 @@ func (s *Store) GetFileContext(projectID, filePath string) ([]*Entity, error) {
 	filePath = NormalizeFilePath(filePath)
 	if filePath == "" {
 		return nil, fmt.Errorf("file path is empty")
+	}
+	// A foreign-looking path is named rather than searched for. On a POSIX
+	// server filepath.IsAbs says no to "C:\repo\src\a.go", so ResolveFilePath
+	// leaves the drive letter on and the lookup finds nothing -- a valid path
+	// from the caller's point of view, answered with silence, which is the
+	// defect this file exists to fix. The path cannot be translated: it
+	// describes a different machine than the one that indexed this graph. So
+	// say that, instead of reporting it as a file nobody has indexed.
+	if drive, ok := foreignWindowsPath(filePath); ok {
+		return nil, fmt.Errorf("file path %q carries the Windows drive prefix %q, which this server cannot resolve; pass a path relative to the project root, such as src/kglib/search.go",
+			filePath, drive)
 	}
 
 	// The file node's own id, as the indexer writes it.
@@ -106,11 +118,11 @@ func NormalizeFilePath(p string) string {
 //
 // Absoluteness is decided by the GOOS this server runs on, so a Windows-style
 // path ("C:\repo\src\a.go") reaching a POSIX server is not recognised as
-// absolute and keeps its drive letter; it then matches no id and reads as an
-// unindexed file. Accepted rather than handled: the path would have to have
-// come from a different machine than the graph it is being asked about, and
-// guessing at foreign path syntax is how a lookup starts matching the wrong
-// file instead of no file.
+// absolute and keeps its drive letter. It is not translated here -- guessing at
+// foreign path syntax is how a lookup starts matching the wrong file instead of
+// no file -- but GetFileContext reports the surviving drive prefix rather than
+// searching for it, so the caller is told what is wrong instead of being handed
+// an empty result that reads as "this file is not indexed".
 func ResolveFilePath(projectRoot, p string) string {
 	p = strings.TrimSpace(p)
 	if p == "" {
@@ -123,4 +135,32 @@ func ResolveFilePath(projectRoot, p string) string {
 		}
 	}
 	return NormalizeFilePath(p)
+}
+
+// foreignWindowsPath reports a leading Windows drive prefix ("C:") that this
+// server cannot resolve.
+//
+// Only off Windows. On Windows such a prefix is ordinary and filepath handles
+// it: ResolveFilePath turns a path inside the project into a relative one, and
+// a path outside it is left alone under the same rule as any other foreign
+// tree. Off Windows, filepath.IsAbs returns false for it, so nothing strips it
+// and it reaches the query as a literal segment that no id can match.
+//
+// Matched on a letter, a colon and a separator, which costs one real case: a
+// POSIX path whose first segment is literally named "C:" ("C:/notes.md") is
+// rejected rather than looked up. That is the deliberate trade. A directory
+// named for a drive letter is vanishingly rare, a Windows path arriving at this
+// tool is not, and the rejection is a message naming the prefix rather than a
+// wrong answer -- whereas without the separator check a bare "C:foo", which is
+// an ordinary POSIX filename, would be rejected too.
+func foreignWindowsPath(p string) (string, bool) {
+	if runtime.GOOS == "windows" || len(p) < 3 {
+		return "", false
+	}
+	c := p[0]
+	isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	if !isLetter || p[1] != ':' || (p[2] != '/' && p[2] != '\\') {
+		return "", false
+	}
+	return p[:2], true
 }

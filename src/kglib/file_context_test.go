@@ -259,3 +259,59 @@ func TestResolveFilePathStripsTheProjectRoot(t *testing.T) {
 		t.Errorf("with no project root the path cannot be stripped, got %q", got)
 	}
 }
+
+// A Windows path reaching a POSIX server used to be answered with an empty
+// result, which reads as "that file is not indexed" when the real problem is
+// that the path describes a different machine. The caller cannot act on
+// silence, so the drive prefix is now named.
+func TestGetFileContextNamesAForeignWindowsPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a drive prefix is ordinary on Windows and filepath resolves it")
+	}
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+
+	for _, in := range []string{
+		`C:\repo\src\kglib\search.go`,
+		"C:/repo/src/kglib/search.go",
+		`d:\repo\a.go`,
+	} {
+		got, err := store.GetFileContext("proj1", in)
+		if err == nil {
+			t.Errorf("GetFileContext(%q) returned %d entities and no error; a path this server cannot resolve must say so, not read as an unindexed file",
+				in, len(got))
+			continue
+		}
+		if !strings.Contains(err.Error(), "drive") {
+			t.Errorf("GetFileContext(%q) error does not name the drive prefix: %v", in, err)
+		}
+	}
+}
+
+// The drive check must not swallow ordinary POSIX paths. A bare "C:foo" has no
+// separator after the colon and is a legal filename, so it stays a lookup --
+// one that finds nothing, which is the correct answer for a file nobody indexed.
+func TestForeignWindowsPathLeavesOrdinaryPathsAlone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX filenames")
+	}
+	for _, in := range []string{
+		"src/kglib/search.go",
+		"C:foo",
+		"CC:/x",
+		"1:/x",
+		"src/C:/x",
+	} {
+		if drive, ok := foreignWindowsPath(in); ok {
+			t.Errorf("foreignWindowsPath(%q) claimed drive %q; this is an ordinary path", in, drive)
+		}
+	}
+	for _, in := range []string{`C:\x`, "C:/x", `z:\x`} {
+		if _, ok := foreignWindowsPath(in); !ok {
+			t.Errorf("foreignWindowsPath(%q) missed a drive prefix", in)
+		}
+	}
+}
