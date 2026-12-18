@@ -11,8 +11,20 @@ below an install actually has.
 
 ### Upgrading
 
-Nothing here needs a graph migration. The storage schema, the embed text recipe (still
-3) and the Kuzu dependency are all unchanged, so there is no `kg migrate` and no
+**A graph indexed on Windows must be re-indexed** (`kg index`). Its entity ids were
+written with backslashes, and nothing reads them that way — see the id-canonicalisation
+fix under Fixed. One `kg index` rewrites every code-derived id; hand-written knowledge is
+untouched, being keyed by UUID rather than by path. Application-log entities (`log:`) are
+not code-derived and so are not rewritten, but the re-index no longer duplicates them: the
+idempotency guard now compares separator-normalised keys, so a backslash-keyed `log:` name
+written before this release still matches its file. One consequence reaches POSIX hosts
+too, where a backslash is a legal filename character: a log file literally named
+`a\b.log` now keys the same as one at `a/b.log`, so a project holding both spellings at
+once would index only the first. Graphs indexed anywhere else are otherwise unaffected,
+their ids having always been slash-separated.
+
+Nothing else here needs a migration. The storage schema, the embed text recipe (still 3)
+and the Kuzu dependency are all unchanged, so there is no `kg migrate` and no
 `kg embed --reset` to run — and the rewritten `get_file_context` traverses `CONTAINS`
 and `IMPORTS` edges from the `file:<path>` node, which the indexer has written since
 the first kg commit. It was checked against a graph indexed by the *previous* binary,
@@ -144,6 +156,52 @@ are detailed under Changed below:
     that claims a bound in its own comment is worth testing at the bound, from both sides:
     the regression test asserts that three and four leading slashes resolve *and* that two
     are still refused, so neither widening the check back nor deleting it passes.
+
+- **Entity ids carried the separator of whichever OS indexed the graph.** `relPath` comes
+  from `filepath.Rel`, which returns the host's separator, and it is the identity of
+  everything the walk produces -- every entity id is `<kind>:<relPath>:<name>` and every
+  file node is `file:<relPath>`. Nothing normalised it on that path (the one
+  `ToSlash(relPath)` in the tree is in `scope.go`, for scope filtering, not for the id).
+  So a repository indexed on Windows held `file:src\pkg\thing.go` while the same
+  repository indexed anywhere else held `file:src/pkg/thing.go` -- two incompatible id
+  vocabularies for one project, in a graph that can be exported, served over the hub, or
+  queried from another machine.
+  - The practical consequence was worse than cosmetic: every lookup normalises toward
+    slashes, so on a Windows-indexed graph **nothing with a directory in its path could be
+    found at all**. `get_file_context` returned no entities and no error for a perfectly
+    good path -- the silence defect again, this time caused by the write side rather than
+    the read side.
+  - `relPath` is now canonicalised once, immediately after `filepath.Rel`, in both walks
+    that build ids from it: the source indexer and the application-log indexer
+    (`log:<relPath>:<name>`). `filepath.ToSlash` is the right primitive *here*, unlike on
+    the lookup side, precisely because this input came from a host filesystem API and so
+    carries the host separator by construction. Reading file contents still uses the
+    absolute walk path, which keeps its host form. Both filters fed by `relPath` wanted
+    slashes anyway -- gitignore patterns are slash-separated by specification, and
+    `ShouldIncludePath` is from here on handed a slash-form `relPath` unconditionally.
+    That callee does *not* normalise its own argument -- only `matchesModulePath` does,
+    inside the `modules/` branch, while the `Exclude`/`Include` loops match on whatever
+    they were given -- so feeding it slashes is itself what makes matching more correct
+    on Windows, not merely redundant with something it already did.
+  - **The application-log indexer's idempotency guard needed the same fix read-side.**
+    `relPath` is also the key that walk dedups against, and the map it checks is built by
+    splitting existing `log:<relPath>:<name>` entity names back apart. Canonicalising only
+    the write side would have left every pre-fix Windows graph with backslash-keyed names
+    that the new slash-form `relPath` no longer matches -- and log-derived entities are
+    deliberately excluded from `codeDerivedIDPrefixes` on the assumption that their
+    producers are idempotent by entity name, so the miss would not have overwritten a
+    stale row but *added* a permanent duplicate that no re-index clears and only `--wipe`
+    removes. Both sides of that comparison now go through `logDedupKey`, which converts
+    unconditionally rather than with `ToSlash`: the stored name came out of the graph and
+    the host that wrote it is unknowable, so re-indexing a Windows graph from Linux -- the
+    very case this release exists for -- would otherwise leave `ToSlash` a no-op. The id
+    that gets written is still the host-canonical `relPath`; only the comparison is
+    normalised.
+  - **Why no test caught it:** the only source file in the MCP handler fixture was
+    `main.go`, at the project root. A fixture with no directory in any path it produces
+    cannot tell the two id vocabularies apart, so the Windows CI job passed throughout.
+    The new fixture nests a file at `src/pkg/thing.go`, and the assertions fail on a host
+    whose separator is not `/`.
 
 - **`get_file_context` never looked at a file.** The handler read its `file` argument
   and passed it to `ListEntities`, whose second parameter is an entity **type**. Both

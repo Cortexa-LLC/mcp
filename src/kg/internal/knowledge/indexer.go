@@ -472,6 +472,27 @@ func (idx *Indexer) Index() (*IndexStats, error) {
 		if err != nil {
 			return err
 		}
+		// Canonicalised to forward slashes here, once, because relPath becomes
+		// the identity of everything this walk produces: every entity id is
+		// "<kind>:<relPath>:<name>" and every file node is "file:<relPath>".
+		// filepath.Rel returns the host's separator, so without this a graph
+		// indexed on Windows held "file:src\kglib\search.go" while one indexed
+		// anywhere else held "file:src/kglib/search.go" -- the same repository
+		// described by two incompatible id vocabularies, and every lookup
+		// normalises toward slashes, so on Windows nothing with a directory in
+		// its path could be found at all.
+		//
+		// relPath is identity and filtering only; file contents are always read
+		// through `path`, the absolute walk path, which keeps its host form.
+		// The two filters this feeds both want slashes anyway: gitignore
+		// patterns are slash-separated by specification, and ShouldIncludePath
+		// is from here on handed a slash-form relPath unconditionally. Note
+		// that it does NOT normalise its own argument -- only matchesModulePath
+		// does, inside the `modules/` branch, while the Exclude and Include
+		// loops call filepath.Match on whatever they were given -- so handing
+		// it slashes is itself what makes its matching more correct on Windows,
+		// not merely redundant with something the callee already did.
+		relPath = filepath.ToSlash(relPath)
 
 		if info.IsDir() {
 			// Skip the root itself

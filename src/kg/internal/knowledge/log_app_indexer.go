@@ -27,6 +27,34 @@ var defaultExcludeDirs = []string{
 	".gradle", ".idea", ".vscode", "__pycache__", ".pytest_cache",
 }
 
+// logDedupKey normalises the <relPath> component of a "log:<relPath>:<name>"
+// entity name for comparison between runs -- and only for that comparison,
+// never for the id a run writes.
+//
+// The two sides being compared have different provenance, which is why neither
+// filepath.ToSlash nor leaving them alone is enough. The relPath computed by
+// the walk below is host-produced and already slash-canonical. The stored side
+// came back out of the graph, and which host wrote it is unknowable from the
+// string: a graph indexed on Windows before ids were canonicalised holds
+// "src\pkg\app.log", and re-indexing it from anywhere else -- the cross-host
+// case this fix exists for -- leaves filepath.ToSlash a no-op and the key still
+// backslashed. The conversion is therefore unconditional, the same conclusion
+// the lookup side reached for client-supplied paths.
+//
+// This matters more here than anywhere else the separator appears, because
+// log-derived entities are deliberately excluded from codeDerivedIDPrefixes
+// (see kg_types.go) on the stated assumption that their producers are
+// idempotent by entity name. A missed key does not overwrite a stale row, it
+// adds a second one that no re-index will ever clear.
+//
+// The cost is that a POSIX file whose NAME legitimately contains a backslash
+// keys the same as a differently-nested file: "a\b.log" and "a/b.log" collide.
+// Both sides are converted identically, so such a file still dedups against
+// itself; only a repository holding both spellings at once would skip one.
+func logDedupKey(relPath string) string {
+	return strings.ReplaceAll(relPath, `\`, "/")
+}
+
 // IndexApplicationLogs scans projectRoot for application log files and indexes
 // them using registered log plugins (Spring Boot, Android, iOS, etc.).
 //
@@ -97,7 +125,7 @@ func IndexApplicationLogs(store *Store, projectID, projectRoot string, scopeFilt
 		// Extract relative path from name pattern: log:{path}:...
 		parts := strings.SplitN(name, ":", 3)
 		if len(parts) >= 2 {
-			indexedLogs[parts[1]] = true
+			indexedLogs[logDedupKey(parts[1])] = true
 		}
 	}
 	result.Close()
@@ -132,6 +160,13 @@ func IndexApplicationLogs(store *Store, projectID, projectRoot string, scopeFilt
 		if err != nil {
 			relPath = path
 		}
+		// Slashes, for the same reason as the source indexer: relPath becomes
+		// part of every id this walk writes ("log:<relPath>:<name>") and is the
+		// key this run dedups against, so letting it carry the host separator
+		// gives one repository two id vocabularies depending on where it was
+		// indexed. Applied after the fallback too, since that assigns the
+		// absolute path and is no more host-neutral than Rel's output.
+		relPath = filepath.ToSlash(relPath)
 
 		// Apply scope filter if provided.
 		if scopeFilter != nil && !scopeFilter.ShouldIncludePath(relPath) {
@@ -140,8 +175,9 @@ func IndexApplicationLogs(store *Store, projectID, projectRoot string, scopeFilt
 
 		stats.FilesScanned++
 
-		// Skip if already indexed.
-		if indexedLogs[relPath] {
+		// Skip if already indexed. Keyed through logDedupKey so a name written
+		// by a host with a different separator still matches this run's relPath.
+		if indexedLogs[logDedupKey(relPath)] {
 			stats.LogsSkipped++
 			return nil
 		}
