@@ -44,7 +44,7 @@ func (s *Store) GetFileContext(projectID, filePath string) ([]*Entity, error) {
 	// describes a different machine than the one that indexed this graph. So
 	// say that, instead of reporting it as a file nobody has indexed.
 	if drive, ok := foreignWindowsPath(filePath); ok {
-		return nil, fmt.Errorf("file path %q contains the Windows drive element %q, which this server cannot resolve; pass a path relative to the project root, such as src/kglib/search.go",
+		return nil, fmt.Errorf("file path %q contains the Windows drive element %q, which this server cannot resolve; pass a path relative to the project root, with no drive letter, as the indexer records them",
 			filePath, drive)
 	}
 
@@ -102,9 +102,11 @@ func (s *Store) GetFileContext(projectID, filePath string) ([]*Entity, error) {
 // only loses the evidence but names a real indexed file. The caller would get a
 // confident answer about a local file for a path describing another machine,
 // which is the "wrong file rather than no file" this package refuses elsewhere.
-// Guarding here rather than in GetFileContext because this is the one chokepoint
-// every path crosses: ResolveFilePath normalizes before GetFileContext is
-// reached, so a check downstream of this would inspect an already-cleaned path.
+// Guarded here, ahead of this function's own Clean, because a check downstream
+// of it would inspect an already-cleaned path. ResolveFilePath guards its raw
+// input separately, ahead of filepath.Rel, which cleans too -- this function is
+// not a chokepoint for paths that reach Rel first, and an earlier version of
+// this comment wrongly claimed it was.
 //
 // It cannot strip a repo root it has not been told about; ResolveFilePath does
 // that. This handles the forms that need no knowledge of where the repo is.
@@ -140,13 +142,28 @@ func NormalizeFilePath(p string) string {
 // path ("C:\repo\src\a.go") reaching a POSIX server is not recognised as
 // absolute and keeps its drive letter. It is not translated here -- guessing at
 // foreign path syntax is how a lookup starts matching the wrong file instead of
-// no file -- but GetFileContext reports the surviving drive prefix rather than
-// searching for it, so the caller is told what is wrong instead of being handed
-// an empty result that reads as "this file is not indexed".
+// no file -- but GetFileContext reports the drive element rather than searching
+// for it, so the caller is told what is wrong instead of being handed a result
+// that reads as "this file is not indexed", or worse, one about a real file.
+//
+// The drive check runs on the RAW input, before filepath.Rel. Rel cleans both
+// of its arguments as its first step, so an embedded drive followed by ".."
+// disappears inside it: Rel("/root", "/root/C:/../src/kglib/search.go") is
+// "src/kglib/search.go" with no trace of the drive left -- structurally absent,
+// not merely unclean -- and that names a real indexed file. Three separate
+// cleaning primitives have now eaten this evidence (path.Clean twice,
+// filepath.Rel once), which is the actual rule: ANY path primitive upstream of
+// the check can delete what the check looks for. So every exported entry point
+// here tests the raw string before calling anything, rather than one of them
+// being nominated as a chokepoint -- an earlier comment claimed exactly that
+// guarantee for NormalizeFilePath and was false for every absolute input.
 func ResolveFilePath(projectRoot, p string) string {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return ""
+	}
+	if _, foreign := foreignWindowsPath(filepath.ToSlash(p)); foreign {
+		return NormalizeFilePath(p)
 	}
 	if projectRoot != "" && filepath.IsAbs(p) {
 		if rel, err := filepath.Rel(projectRoot, p); err == nil &&

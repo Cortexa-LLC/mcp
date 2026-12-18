@@ -101,6 +101,16 @@ are detailed under Changed below:
     survives it. Both separators are split on, because a Windows path reaching a POSIX
     server contains no `/` at all. This widens the trade to any directory literally named
     `C:`, `"src/C:/x"` included, on the same reasoning.
+  - Checked at **every exported entry point, on the raw string**, rather than at one
+    nominated chokepoint. `ResolveFilePath` guards ahead of `filepath.Rel`, which cleans
+    both its arguments as its first step, so for an absolute input the drive was
+    structurally gone before `NormalizeFilePath` ran:
+    `Rel("/root", "/root/C:/../src/kglib/search.go")` is `"src/kglib/search.go"`, a real
+    indexed file. Three cleaning primitives ate this evidence in turn -- `path.Clean`
+    twice and `filepath.Rel` once -- which is the rule: any path primitive upstream of
+    the check can delete what it looks for. One test now covers every entry point
+    against every input family, so a fourth primitive fails it rather than needing to be
+    found. Ordinary absolute paths, the case this resolution exists for, keep resolving.
 
 - **`get_file_context` never looked at a file.** The handler read its `file` argument
   and passed it to `ListEntities`, whose second parameter is an entity **type**. Both

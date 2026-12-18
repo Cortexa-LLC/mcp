@@ -409,3 +409,90 @@ func TestGetFileContextCatchesADrivePrecededByAnotherElement(t *testing.T) {
 		}
 	}
 }
+
+// Three separate cleaning primitives have eaten the drive evidence in turn --
+// path.Clean at offset 0, path.Clean behind a preceding element, and
+// filepath.Rel inside ResolveFilePath. The rule they share is that ANY path
+// primitive upstream of the check can delete what the check looks for, so this
+// covers every exported entry point against every input family at once rather
+// than adding one case per primitive discovered.
+//
+// filepath.Rel is the one that bit hardest: it cleans both arguments as its
+// first step, so for an absolute input the drive is structurally gone before
+// NormalizeFilePath is ever called, and what it resolves to is a REAL indexed
+// file rather than nothing.
+func TestDriveElementSurvivesEveryEntryPoint(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a drive element is ordinary on Windows")
+	}
+	store := setupTestStore(t)
+	defer store.Close()
+
+	const root = "/Users/someone/project"
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+
+	inputs := []string{
+		// Bare, at offset 0.
+		"C:/../src/kglib/search.go",
+		`C:\repo\src\kglib\search.go`,
+		// Behind a preceding element.
+		"./C:/../src/kglib/search.go",
+		"a/../C:/../src/kglib/search.go",
+		"src/C:/x",
+		// Absolute, so ResolveFilePath routes through filepath.Rel.
+		root + "/C:/../src/kglib/search.go",
+		root + "/a/../C:/../src/kglib/search.go",
+		root + "/C:/../foo",
+		root + "/src/C:/x",
+	}
+
+	for _, in := range inputs {
+		t.Run(in, func(t *testing.T) {
+			// Entry point 1: the raw string, as a direct caller passes it.
+			if _, ok := foreignWindowsPath(filepath.ToSlash(strings.TrimSpace(in))); !ok {
+				t.Errorf("foreignWindowsPath missed the drive in the raw input")
+			}
+			// Entry point 2: GetFileContext directly.
+			if got, err := store.GetFileContext("proj1", in); err == nil {
+				t.Errorf("GetFileContext answered with %d entities instead of naming the drive", len(got))
+			}
+			// Entry point 3: the MCP handler's own route, ResolveFilePath first.
+			resolved := ResolveFilePath(root, in)
+			if _, ok := foreignWindowsPath(resolved); !ok {
+				t.Errorf("ResolveFilePath returned %q, with the drive cleaned away", resolved)
+			}
+			if got, err := store.GetFileContext("proj1", resolved); err == nil {
+				t.Errorf("GetFileContext(ResolveFilePath(...)) = %q answered with %d entities", resolved, len(got))
+			}
+		})
+	}
+}
+
+// The guard must not swallow the ordinary absolute path it exists to support:
+// an agent that has just read a file passes one, and it must still resolve.
+func TestOrdinaryAbsolutePathStillResolves(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX paths")
+	}
+	store := setupTestStore(t)
+	defer store.Close()
+
+	const root = "/Users/someone/project"
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+
+	for _, in := range []string{
+		root + "/src/kglib/search.go",
+		root + "/src/kglib/../kglib/search.go",
+		"src/kglib/search.go",
+	} {
+		got, err := store.GetFileContext("proj1", ResolveFilePath(root, in))
+		if err != nil {
+			t.Fatalf("GetFileContext(ResolveFilePath(%q)): %v", in, err)
+		}
+		if !entityIDSet(got)["function:src/kglib/search.go:HybridSearch"] {
+			t.Errorf("ordinary path %q no longer resolves; got %v", in, entityIDSet(got))
+		}
+	}
+}
