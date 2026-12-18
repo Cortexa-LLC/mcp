@@ -29,6 +29,10 @@ type Server struct {
 	in       *bufio.Reader
 	out      io.Writer
 
+	// toolsByName indexes tools for argument validation on every call, which
+	// would otherwise scan the slice per request.
+	toolsByName map[string]Tool
+
 	// errLog receives diagnostics. This is a stdio JSON-RPC server: out carries
 	// the protocol and anything else written there corrupts the session, so
 	// panics and stack traces go here instead. Defaults to os.Stderr; tests
@@ -37,12 +41,17 @@ type Server struct {
 }
 
 func NewServer(tools []Tool, handlers map[string]ToolHandler, in *bufio.Reader, out io.Writer) *Server {
+	byName := make(map[string]Tool, len(tools))
+	for _, t := range tools {
+		byName[t.Name] = t
+	}
 	return &Server{
-		tools:    tools,
-		handlers: handlers,
-		in:       in,
-		out:      out,
-		errLog:   os.Stderr,
+		tools:       tools,
+		handlers:    handlers,
+		in:          in,
+		out:         out,
+		toolsByName: byName,
+		errLog:      os.Stderr,
 	}
 }
 
@@ -202,6 +211,21 @@ func (s *Server) handleToolCall(id any, rawParams json.RawMessage) {
 	if !ok {
 		s.sendError(id, -32601, "Unknown tool: "+params.Name)
 		return
+	}
+
+	// Check the arguments against the tool's declared schema before the handler
+	// sees them, so a missing or misspelled argument is an error the caller can
+	// act on rather than a zero value the handler treats as a real request.
+	// Reported as a tool error, not a protocol error: the call was well-formed
+	// JSON-RPC, and the client should show the message to whoever can fix it.
+	if tool, known := s.toolsByName[params.Name]; known {
+		if err := validateArguments(tool, params.Arguments); err != nil {
+			s.sendResult(id, CallToolResult{
+				Content: []ContentBlock{{Type: "text", Text: err.Error()}},
+				IsError: true,
+			})
+			return
+		}
 	}
 
 	resp, err := s.callHandler(handler, &ToolCallRequest{Name: params.Name, Arguments: params.Arguments})

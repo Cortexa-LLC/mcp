@@ -87,7 +87,7 @@ func buildTools(aiDir string, scopeConfig *ScopeConfig, projectID, projectRoot s
 		},
 		{
 			Name:        "get_file_context",
-			Description: "Return all entities associated with a file path (functions, types, imports defined in that file).",
+			Description: "Return the entities a file holds: the functions and types declared in it, plus the packages it imports. Takes a repo-relative path such as src/kglib/search.go; an absolute path inside the project is accepted and resolved. Returns an empty result for a file the graph has not indexed, so re-index if a new file comes back empty.",
 			InputSchema: jsonSchema(map[string]string{"file": "string"}, "file"),
 		},
 		{
@@ -212,7 +212,10 @@ func buildTools(aiDir string, scopeConfig *ScopeConfig, projectID, projectRoot s
 		"get_file_context": func(req *mcp.ToolCallRequest) (any, error) {
 			return withRO(func(s *Store) (any, error) {
 				file, _ := req.Arguments["file"].(string)
-				return s.ListEntities(projectID, file)
+				// Resolved against the project root because an agent that has
+				// just read a file holds its absolute path, while the graph
+				// stores only repo-relative ones.
+				return s.GetFileContext(projectID, kglib.ResolveFilePath(projectRoot, file))
 			})
 		},
 
