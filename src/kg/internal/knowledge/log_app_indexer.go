@@ -132,6 +132,13 @@ func IndexApplicationLogs(store *Store, projectID, projectRoot string, scopeFilt
 		if err != nil {
 			relPath = path
 		}
+		// Slashes, for the same reason as the source indexer: relPath becomes
+		// part of every id this walk writes ("log:<relPath>:<name>") and is the
+		// key this run dedups against, so letting it carry the host separator
+		// gives one repository two id vocabularies depending on where it was
+		// indexed. Applied after the fallback too, since that assigns the
+		// absolute path and is no more host-neutral than Rel's output.
+		relPath = filepath.ToSlash(relPath)
 
 		// Apply scope filter if provided.
 		if scopeFilter != nil && !scopeFilter.ShouldIncludePath(relPath) {
