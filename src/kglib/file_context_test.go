@@ -315,3 +315,55 @@ func TestForeignWindowsPathLeavesOrdinaryPathsAlone(t *testing.T) {
 		}
 	}
 }
+
+// path.Clean has no concept of a volume name, so a ".." immediately after the
+// drive root used to consume the drive prefix before the guard could see it:
+// Clean("C:/../src/kglib/search.go") is "src/kglib/search.go". That does not
+// merely lose the evidence -- it names a REAL indexed file, so the caller got a
+// confident answer about a local file for a path describing another machine.
+//
+// Driven through ResolveFilePath as well as GetFileContext, because the MCP
+// handler normalizes first and a guard downstream of that would inspect an
+// already-cleaned path.
+func TestGetFileContextCatchesADriveSwallowedByClean(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a drive prefix is ordinary on Windows")
+	}
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+
+	for _, in := range []string{
+		"C:/../src/kglib/search.go",
+		"C:/../foo",
+		"C:/../../src/kglib/search.go",
+		"c:/../src/kglib/search.go",
+	} {
+		// Direct.
+		got, err := store.GetFileContext("proj1", in)
+		if err == nil {
+			t.Errorf("GetFileContext(%q) answered with %d entities instead of naming the drive prefix; Clean ate it",
+				in, len(got))
+		}
+		// Through the handler's own path, which normalizes first.
+		resolved := ResolveFilePath("/Users/someone/project", in)
+		got, err = store.GetFileContext("proj1", resolved)
+		if err == nil {
+			t.Errorf("GetFileContext(ResolveFilePath(%q)) = %q answered with %d entities; the guard must survive the handler's normalization",
+				in, resolved, len(got))
+		}
+	}
+}
+
+// The guard must not be bought by disabling cleaning for everyone: ordinary
+// interior ".." must still resolve.
+func TestCleaningStillAppliesToOrdinaryPaths(t *testing.T) {
+	if got := NormalizeFilePath("src/kglib/../kglib/search.go"); got != "src/kglib/search.go" {
+		t.Errorf("ordinary interior .. no longer cleaned: got %q", got)
+	}
+	if got := NormalizeFilePath("./src/./a.go"); got != "src/a.go" {
+		t.Errorf("ordinary cleaning regressed: got %q", got)
+	}
+}

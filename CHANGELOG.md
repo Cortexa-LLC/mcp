@@ -83,6 +83,15 @@ are detailed under Changed below:
   separator, which rejects a POSIX path whose first segment is literally named `C:` --
   a deliberate trade, since a directory named for a drive letter is far rarer than a
   Windows path arriving here, and the cost is a message rather than a wrong answer.
+  - The guard runs **before** `path.Clean`, which otherwise deletes the prefix it is
+    looking for. `Clean` has no concept of a volume name, so a `..` straight after the
+    drive root consumes it: `Clean("C:/../src/kglib/search.go")` is
+    `"src/kglib/search.go"`, which does not merely lose the evidence but names a real
+    indexed file -- the caller would have received a confident answer about a local file
+    for a path describing another machine. Checked in `NormalizeFilePath`, the one
+    chokepoint every path crosses, because `ResolveFilePath` normalizes before
+    `GetFileContext` is reached and a check downstream of it would inspect an
+    already-cleaned path. Ordinary interior `..` still resolves as before.
 
 - **`get_file_context` never looked at a file.** The handler read its `file` argument
   and passed it to `ListEntities`, whose second parameter is an entity **type**. Both

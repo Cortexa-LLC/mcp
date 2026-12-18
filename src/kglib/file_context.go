@@ -27,6 +27,11 @@ import (
 // deliberately left out; it points at the module the file is part of, which is
 // context about the file rather than content of it.
 func (s *Store) GetFileContext(projectID, filePath string) ([]*Entity, error) {
+	// Normalized here as well as in ResolveFilePath, which the MCP handler calls
+	// first. Deliberate, not redundant: NormalizeFilePath is idempotent, and
+	// this is the only normalization a direct caller of GetFileContext gets --
+	// every test below among them. Removing it as a duplicate would leave those
+	// callers passing raw paths straight into the query.
 	filePath = NormalizeFilePath(filePath)
 	if filePath == "" {
 		return nil, fmt.Errorf("file path is empty")
@@ -90,6 +95,17 @@ func (s *Store) GetFileContext(projectID, filePath string) ([]*Entity, error) {
 // Cleaning runs on the slash form via path.Clean rather than filepath.Clean,
 // which on Windows would hand back backslashes and so never match an id.
 //
+// A foreign drive prefix is returned uncleaned, so that GetFileContext can see
+// it and say so. path.Clean has no concept of a volume name — "C:" is an
+// ordinary element to it — so a ".." straight after the drive root consumes the
+// prefix: Clean("C:/../src/kglib/search.go") is "src/kglib/search.go", which not
+// only loses the evidence but names a real indexed file. The caller would get a
+// confident answer about a local file for a path describing another machine,
+// which is the "wrong file rather than no file" this package refuses elsewhere.
+// Guarding here rather than in GetFileContext because this is the one chokepoint
+// every path crosses: ResolveFilePath normalizes before GetFileContext is
+// reached, so a check downstream of this would inspect an already-cleaned path.
+//
 // It cannot strip a repo root it has not been told about; ResolveFilePath does
 // that. This handles the forms that need no knowledge of where the repo is.
 func NormalizeFilePath(p string) string {
@@ -97,7 +113,11 @@ func NormalizeFilePath(p string) string {
 	if p == "" {
 		return ""
 	}
-	p = path.Clean(filepath.ToSlash(p))
+	p = filepath.ToSlash(p)
+	if _, foreign := foreignWindowsPath(p); foreign {
+		return p
+	}
+	p = path.Clean(p)
 	p = strings.TrimPrefix(p, "/")
 	// Clean turns "." and "./" into ".", which names the project root rather
 	// than any file: no id can match it, and returning it would read as a real
