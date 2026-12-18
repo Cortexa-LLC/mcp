@@ -74,40 +74,15 @@ are detailed under Changed below:
   the query as `Users/someone/project/src/kglib/search.go` -- an ordinary-looking relative
   path, which a repository with a matching top-level directory answers with the **wrong
   file**, not with nothing.
-  - **The leading-separator count was never what mattered.** This was reported as a
-    three-backslash path, but one, three and four launder identically; only exactly two
-    were ever caught, as a UNC root. The regression test pins several counts so a fix
-    special-casing the reported one cannot pass.
-  - **Path handling is now split by dialect, not by host** (`path_kind.go` plus
-    `path_policy_posix.go` / `path_policy_windows.go`). `classifyPath` says which dialect
-    a raw string is written in -- a property of the string, so it is host-independent and
-    runs on every host -- and the build-tagged `unresolvableHere` says what this machine
-    can do about that dialect. The tempting alternative, one path handler per GOOS, bakes
-    in the assumption every defect in this family came from: that a path is written in the
-    dialect of the machine that received it. It is not. This is a server, an agent on
-    Windows can query a graph served on Linux, and `C:\repo\src\a.go` is something a POSIX
-    build must *recognise* in order to refuse it by name rather than fail to parse it and
-    answer with silence.
-  - What that replaced was a `runtime.GOOS` check inside the matcher, which returned "not
-    foreign" wholesale on Windows. The cost was not tidiness: the entire guard family was
-    inert on Windows, so every test of it was POSIX-only and **the Windows CI job
-    validated none of it**, while the Windows behaviour itself was written down nowhere --
-    it was whatever fell out of `filepath`. It is now one small file per GOOS, and the
-    classifier's tests are meaningful on both.
-  - Classification runs on the **raw** string at every entry point. A leading `\`
-    converted to `/` stops being a Windows drive-relative root and becomes
-    indistinguishable from an ordinary POSIX absolute path -- the same string, a different
-    dialect, a different answer. That makes four primitives that have now deleted the
-    evidence a guard downstream of them was looking for (`path.Clean` twice,
-    `filepath.Rel` once, separator conversion once), which is why there is no nominated
-    chokepoint.
-  - Bound pinned from **both** sides, per the lesson of the seventh gap: three forward
-    slashes still resolve, three backslashes are refused, and exactly two remain a network
-    root in either spelling. Mutation-checked in three directions -- dropping the new
-    dialect from the policy returns the decoy ("the wrong file, not no file"), adding
-    `pathPOSIXRoot` to it breaks the absolute-path resolution this release established,
-    and converting separators before classifying restores the laundering through
-    `ResolveFilePath`.
+  - **The separator count was never what mattered.** Reported as a three-backslash path,
+    but one, three and four launder identically; only exactly two were ever caught, as a
+    UNC root. All of them are now refused by name.
+  - **Path handling is split by dialect, not by host** (`path_kind.go` plus
+    `path_policy_posix.go` / `path_policy_windows.go`). `classifyPath` names the dialect a
+    path string is written in, independent of the host; the build-tagged
+    `unresolvableHere` says what this server can do about that dialect. So a POSIX build
+    recognises `C:\repo\src\a.go` in order to refuse it by name, rather than failing to
+    parse it and answering with silence.
   - The cost is a POSIX path that legitimately begins with a backslash -- a file named
     `\weird` in the repository root -- which is refused rather than looked up. Same trade
     as the drive-element check, for the same reason.
@@ -122,28 +97,18 @@ are detailed under Changed below:
   `strings.TrimPrefix(p, "/")` rewrote it anyway, one function later. A guard and its
   undoing, four lines apart.
   - `ResolveFilePath` now returns such a path **as given**, root marker intact, and
-    `GetFileContext` refuses any still-rooted path by name. The refusal is split that way
-    because only `ResolveFilePath` holds a `projectRoot` to measure containment against;
-    `GetFileContext` cannot tell an in-project root from an out-of-project one, so it
-    refuses every rooted path and says so. That is not a narrowing — the MCP handler calls
-    `ResolveFilePath` first, which strips the root from the paths that are inside the
-    project.
+    `GetFileContext` refuses any still-rooted path by name. Only `ResolveFilePath` holds a
+    `projectRoot` to measure containment against, so it is the only one that can strip a
+    root; `GetFileContext` cannot tell an in-project root from an out-of-project one and
+    refuses every rooted path. The MCP handler calls `ResolveFilePath` first, so paths
+    inside the project are unaffected.
   - A path is refused for being **rooted**, never for its letters. `etc/config.go` is an
     ordinary file in a repository and still resolves; only `/etc/config.go` names
-    somewhere else. Pinned from both sides, and mutation-checked in three directions:
-    restoring the trim in `ResolveFilePath` returns the decoy, deleting the
-    `GetFileContext` check returns the decoy by the other route, and keying the refusal on
-    the path's contents instead of its root marker breaks the legitimate relative form.
-  - An **unknown** project root is now treated like a root known not to contain the path:
-    both come back unchanged. With nothing to compare against, "inside the project" is
-    unestablished, and trimming on an unestablished premise is the laundering itself. In
-    this binary the root is always known (`findProjectRoot` falls back to the working
-    directory), so that branch is reachable only by a direct library caller.
-  - A test was pinning the bug. `TestResolveFilePathStripsTheProjectRoot` asserted
-    `== "etc/passwd"` directly beneath a comment saying that rewriting such a path "into
-    something that happens to match would be worse than finding nothing" -- the assertion
-    required exactly what the comment called worse. Whoever wrote it was reasoning about
-    the `../..` half and did not notice the trim doing the other half.
+    somewhere else.
+  - An **unknown** project root is treated like a root known not to contain the path: both
+    come back unchanged. In this binary the root is always known (`findProjectRoot` falls
+    back to the working directory), so that branch is reachable only by a direct library
+    caller.
   - Unchanged on Windows, where neither a POSIX root nor a drive-relative root is
     `filepath.IsAbs` (`volumeNameLen` is 0 for both), so `filepath.Rel` never runs for
     them and only the leading separator is trimmed. That residue is documented on

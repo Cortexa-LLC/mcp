@@ -264,12 +264,21 @@ func ResolveFilePath(projectRoot, p string) string {
 // answer. There is no chokepoint; every exported entry point classifies its own
 // raw input.
 //
-// So this runs up to twice for one call -- ResolveFilePath classifies, then the
-// NormalizeFilePath it delegates to classifies again. That is the design, not an
-// oversight, and it is cheap: classifyPath is one pass over a path-length string
-// plus the FieldsFunc slice it splits into, against a graph query. Collapsing
-// the second call is exactly how the chokepoint assumption comes back, so if a
-// profiling pass ever questions it, hoist the KIND rather than dropping a check.
+// So one MCP call classifies the same string FIVE times when the path resolves,
+// and three when it is refused -- measured, not estimated: ResolveFilePath here,
+// the NormalizeFilePath it delegates to, then GetFileContext's foreign check, its
+// rooted-path check, and the NormalizeFilePath inside that. A refusal short-
+// circuits the rest. That is the design, not an oversight, and it is cheap:
+// classifyPath is one pass over a path-length string plus the FieldsFunc slice it
+// splits into, against a graph query. Collapsing a call is exactly how the
+// chokepoint assumption comes back, so if a profiling pass ever questions it,
+// hoist the KIND through the call chain rather than dropping a check.
+//
+// Keep the count honest when a guard is added or moved. It read "up to twice"
+// until GetFileContext grew its rooted-path check, and a comment that undercounts
+// its own call sites is the defect class this file exists to document. Counting
+// by eye is how it drifted: an instrumented counter said five where a hand trace
+// of the same code said four.
 func foreignWindowsPath(p string) (string, bool) {
 	kind, what := classifyPath(p)
 	if !unresolvableHere(kind) {
