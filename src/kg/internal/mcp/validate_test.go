@@ -188,3 +188,58 @@ func TestDecodedJSONSchemaShapeIsUnderstood(t *testing.T) {
 		t.Fatalf("a valid call against a decoded-JSON schema was rejected: %v", err)
 	}
 }
+
+// Go randomizes map iteration, so a call carrying two faults used to report
+// whichever one the runtime reached first. Repeated here rather than once: a
+// single call cannot observe the randomization, and with two candidate
+// messages a one-shot test passes half the time by luck.
+func TestErrorIsDeterministicAcrossRuns(t *testing.T) {
+	search := Tool{
+		Name: "search_knowledge",
+		InputSchema: schemaFor(map[string]string{
+			"query": "string", "limit": "integer", "public_only": "boolean",
+		}, "query"),
+	}
+	// Three faults at once: two undeclared arguments and one of the wrong type.
+	args := map[string]any{
+		"query":       "embed write",
+		"zebra":       1,
+		"alpha":       2,
+		"public_only": "not a bool",
+	}
+
+	first := validateArguments(search, args)
+	if first == nil {
+		t.Fatal("a call with three faults was accepted")
+	}
+	for i := 0; i < 200; i++ {
+		got := validateArguments(search, args)
+		if got == nil {
+			t.Fatalf("run %d accepted a call the first run rejected", i)
+		}
+		if got.Error() != first.Error() {
+			t.Fatalf("message varies between runs:\n  %v\n  %v\nwhichever fault is reported, it must be the same one every time",
+				first, got)
+		}
+	}
+	// Sorted order makes "alpha" the reported fault, ahead of "public_only"
+	// and "zebra". The specific winner is arbitrary; that it is the FIRST in a
+	// defined order, rather than an arbitrary one, is the property.
+	if !strings.Contains(first.Error(), "alpha") {
+		t.Errorf("expected the lowest-sorting fault to be reported, got: %v", first)
+	}
+}
+
+// A misspelled required argument must be reported as the misspelling, naming
+// the argument that does exist, rather than as the absence it also is.
+func TestMisspelledRequiredArgumentNamesTheMisspelling(t *testing.T) {
+	err := validateArguments(fileContextTool, map[string]any{
+		"file_path": "src/kglib/search.go",
+	})
+	if err == nil {
+		t.Fatal("a misspelled required argument was accepted")
+	}
+	if !strings.Contains(err.Error(), "unknown argument") {
+		t.Errorf("reported as a missing argument rather than a misspelled one, which hides the fix: %v", err)
+	}
+}

@@ -52,6 +52,22 @@ are detailed under Changed below:
 
 ### Fixed
 
+- **A tool call with more than one bad argument reported a different one each run.**
+  `validateArguments` ranged over the arguments map directly, and Go randomizes map
+  iteration, so the same malformed call produced different messages on different runs: a
+  caller who fixed the named fault met a second unrelated message, and a test pinning
+  either one was flaky by construction. The arguments are now checked in sorted order.
+  Which fault is reported is arbitrary either way -- only one can be returned, and fixing
+  it reveals the next -- but arbitrary and stable beats arbitrary and shifting, because
+  it can be reproduced from a bug report. The required-argument pass already iterated the
+  schema's own order and was never affected.
+  - Unknown arguments are still checked **before** missing ones, which determinism now
+    makes observable and therefore worth stating: a misspelled required argument should
+    be reported as the misspelling it is. `file_path` for `file` answers "unknown
+    argument \"file_path\"; it accepts: file", which names the fix, where checking
+    required arguments first would answer "requires the argument \"file\"" and leave
+    the caller to notice that the key they sent is not that one.
+
 - **`get_file_context` never looked at a file.** The handler read its `file` argument
   and passed it to `ListEntities`, whose second parameter is an entity **type**. Both
   are strings, so the wrong one type-checked and nothing failed. A real path matched no

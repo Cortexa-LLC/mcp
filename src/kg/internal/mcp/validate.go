@@ -37,7 +37,22 @@ func validateArguments(tool Tool, args map[string]any) error {
 		return nil
 	}
 
-	for key, raw := range args {
+	// Sorted rather than ranged over directly. Go randomizes map iteration, so
+	// a call carrying two faults reported whichever one the runtime happened to
+	// reach first: the same bad call produced different messages on different
+	// runs, a caller fixing the named fault met a second unrelated message, and
+	// a test pinning either one was flaky by construction. Which fault gets
+	// reported is arbitrary either way -- only one can be returned, and fixing
+	// it reveals the next -- but arbitrary and stable beats arbitrary and
+	// shifting, because it is reproducible in a bug report.
+	keys := make([]string, 0, len(args))
+	for key := range args {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	for _, key := range keys {
+		raw := args[key]
 		prop, declared := properties[key]
 		if !declared {
 			return fmt.Errorf("unknown argument %q for tool %q; it accepts: %s",
@@ -57,6 +72,13 @@ func validateArguments(tool Tool, args map[string]any) error {
 		}
 	}
 
+	// After the loop above, not before it, so a misspelled required argument is
+	// reported as the misspelling it is. `file_path` for `file` yields
+	// "unknown argument \"file_path\"; it accepts: file", which names the fix;
+	// checking required arguments first would answer the same call with
+	// "requires the argument \"file\"" and leave the caller to notice that the
+	// key they sent is not that one. requiredNames preserves the schema's own
+	// order, so this loop is already stable.
 	for _, key := range requiredNames(tool.InputSchema) {
 		raw, present := args[key]
 		if !present || raw == nil {
