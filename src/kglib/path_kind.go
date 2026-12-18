@@ -132,7 +132,15 @@ func classifyPath(raw string) (pathKind, string) {
 	case lead > 0 && p[0] == '\\':
 		return pathWindowsRoot, `a Windows drive-relative root ("\")`
 	case lead > 0:
-		return pathPOSIXRoot, ""
+		// Described, even though a POSIX host resolves it. The descriptor is a
+		// property of the STRING, like the kind beside it, so it cannot be gated
+		// on whether some host happens to accept the dialect: Windows refuses
+		// this one, because a leading separator with no volume behind it names
+		// the root of whichever drive the process happens to be on. "Resolvable
+		// dialects get no descriptor" was the earlier rule and it was wrong at
+		// the seam -- it left the Windows refusal with nothing to name, which is
+		// the generic-fallback case foreignWindowsPath documents.
+		return pathPOSIXRoot, `a root with no drive letter ("/")`
 	default:
 		return pathRelative, ""
 	}

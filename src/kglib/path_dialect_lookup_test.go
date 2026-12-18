@@ -154,74 +154,97 @@ func TestPOSIXPolicyRefusesTheWindowsDialects(t *testing.T) {
 	}
 }
 
-// The Windows half of the policy, which until now nothing asserted: every test
-// above skips on Windows, so the build-tagged function the Windows CI job
-// compiles was the one function in this family no test on any host ever called.
+// The Windows half of the policy, as a table rather than a blanket claim.
 //
-// Pinned as the mirror of TestPOSIXPolicyRefusesTheWindowsDialects so that a
-// future edit to either file fails saying which policy entry changed, rather
-// than surfacing as a confusing wrong-file message from a lookup test.
-func TestWindowsPolicyResolvesEveryDialect(t *testing.T) {
+// It used to assert that NOTHING is refused on Windows, which was true of the
+// code and wrong about the platform: the two no-volume dialects were not refused
+// AND not resolved either -- they were laundered into project-relative paths by
+// NormalizeFilePath's leading-separator trim. The split here is on whether the
+// path carries a volume, which is the only thing that decides whether filepath
+// can place it without consulting process state.
+//
+// Pinned as the mirror of TestPOSIXPolicyRefusesTheWindowsDialects so that an
+// edit to either file fails saying which policy entry changed, rather than
+// surfacing as a confusing wrong-file message from a lookup test. Note the two
+// tables are NOT the same shape: pathPOSIXRoot is resolvable off Windows and
+// refused on it, which is the one entry that differs by host and the reason this
+// pair cannot be collapsed into one host-independent assertion.
+func TestWindowsPolicyRefusesTheVolumelessRoots(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("this pins the Windows policy")
 	}
-	for _, kind := range []pathKind{
-		pathRelative, pathPOSIXRoot, pathWindowsRoot, pathWindowsDrive, pathWindowsUNC,
+	for kind, want := range map[pathKind]bool{
+		pathRelative:     false,
+		pathWindowsDrive: false,
+		pathWindowsUNC:   false,
+		pathWindowsRoot:  true,
+		pathPOSIXRoot:    true,
 	} {
-		if unresolvableHere(kind) {
-			t.Errorf("unresolvableHere(%v) = true; this host can reach a file through every dialect, so nothing is refused here", kind)
+		if got := unresolvableHere(kind); got != want {
+			t.Errorf("unresolvableHere(%v) = %v, want %v", kind, got, want)
 		}
 	}
 }
 
 // HOW a path is resolved on Windows, not merely that it is -- because the
-// comment on unresolvableHere used to claim the wrong mechanism for two of the
-// five dialects, and "it resolved" cannot tell the two mechanisms apart.
+// comment on unresolvableHere has twice claimed the wrong mechanism, and
+// "it resolved" cannot tell two mechanisms apart.
 //
-// For a drive-relative root and a POSIX-rooted path, volumeNameLen is 0 on
-// Windows -- no drive letter, and not two leading separators -- so
-// filepath.IsAbs is FALSE for both, ResolveFilePath's filepath.Rel branch is
-// never entered, and NormalizeFilePath's unconditional leading-separator trim is
-// what resolves them. The project root is not stripped from them at all.
+// The split is the VOLUME. A drive element or a UNC host gives volumeNameLen > 0,
+// so filepath.IsAbs is true, ResolveFilePath enters its filepath.Rel branch and
+// strips the project root. A drive-relative root and a POSIX-rooted path have
+// volumeNameLen 0 -- no drive letter, and not two leading separators -- so IsAbs
+// is FALSE for both, Rel never runs, and nothing in filepath can place them: on
+// Windows they mean "the root of the current drive", which is process state. They
+// are now refused.
 //
-// Asserted from both sides in one test on purpose. The trim half alone would
-// pass if filepath.Rel stopped working entirely; the Rel half alone would pass
-// if the trim quietly started stripping project roots. Neither mistake can hide
-// here, and only the contrast distinguishes the two mechanisms -- which is the
-// whole of what the old comment got wrong.
+// Asserted from both sides in one test on purpose. The refusal half alone would
+// pass if filepath.Rel stopped working entirely and every dialect were refused;
+// the Rel half alone would pass if the refusal were dropped and the trim came
+// back. Neither mistake can hide here, and only the contrast distinguishes the
+// two mechanisms -- which is what the comment got wrong twice.
 //
-// Note what the first loop pins: "Users/someone/project/src/kglib/search.go" is
-// handed to the query as though it were project-relative. That is the same
-// laundering this change refuses off Windows, RETAINED here. The test records it
-// as current behaviour, not as desirable behaviour; refusing these dialects on
-// Windows would be a behavioural change and is a decision for the project, not
-// for a comment. See unresolvableHere in path_policy_windows.go.
-func TestWindowsRootedPathIsTrimmedNotRelResolved(t *testing.T) {
+// This test previously asserted the laundering: it required
+// ResolveFilePath(root, `\Users\someone\project\src\kglib\search.go`) to equal
+// "Users/someone/project/src/kglib/search.go", the project root intact and the
+// string handed to the query as though it were relative. It recorded that as
+// current-not-desirable behaviour, in a comment, which is how a test comes to
+// protect a defect -- see the eighth entry in this package's catalogue of test
+// defects. The assertion is now the opposite.
+func TestWindowsVolumelessRootIsRefusedNotTrimmed(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("this pins the Windows resolution path")
 	}
-	const root = `C:\Users\someone\project`
-	const laundered = "Users/someone/project/src/kglib/search.go"
+	store := setupTestStore(t)
+	defer store.Close()
 
-	// Resolved by the leading-separator trim. The project root SURVIVES, which is
-	// exactly what "turned into a path relative to the project" would have
-	// removed -- so this inequality is the finding, stated as an assertion.
+	const root = `C:\Users\someone\project`
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+	// The hostile precondition, and the whole reason this is worth refusing: the
+	// laundered form names a real file. A regression returns THIS one.
+	indexedFile(t, store, "proj1", "Users/someone/project/src/kglib/search.go",
+		map[string]string{"Decoy": "function"}, nil)
+
+	// Refused: no volume, so nothing can place them from the request alone.
 	for _, in := range []string{
 		`\Users\someone\project\src\kglib\search.go`,
 		"/Users/someone/project/src/kglib/search.go",
+		`\src\kglib\search.go`,
+		"/src/kglib/search.go",
 	} {
-		got := ResolveFilePath(root, in)
-		if got != laundered {
-			t.Errorf("ResolveFilePath(%q, %q) = %q, want %q; neither dialect is filepath.IsAbs on Windows, so nothing strips the project root and only the leading separator is trimmed",
-				root, in, got, laundered)
+		resolved := ResolveFilePath(root, in)
+		got, err := store.GetFileContext("proj1", resolved)
+		if err == nil {
+			t.Errorf("GetFileContext(ResolveFilePath(%q, %q) = %q) resolved to %v; a root with no volume names the current drive, which is process state, and must be refused rather than trimmed into a project-relative path",
+				root, in, resolved, entityIDSet(got))
 		}
-		if got == "src/kglib/search.go" {
-			t.Errorf("ResolveFilePath(%q, %q) stripped the project root; filepath.Rel does not run for this dialect, so if it is now relative the mechanism changed and path_policy_windows.go's comment needs rewriting again",
-				root, in)
+		if entityIDSet(got)["function:Users/someone/project/src/kglib/search.go:Decoy"] {
+			t.Errorf("ResolveFilePath(%q, %q) matched the laundered path — the wrong file, not no file", root, in)
 		}
 	}
 
-	// Resolved by filepath.Rel -- the mechanism the two above do NOT get. A drive
+	// Resolved by filepath.Rel -- the mechanism the four above do NOT get. A drive
 	// element gives volumeNameLen 2 with a separator behind it, so IsAbs is true
 	// and the Rel branch runs.
 	for _, in := range []string{
@@ -232,6 +255,14 @@ func TestWindowsRootedPathIsTrimmedNotRelResolved(t *testing.T) {
 		if got := ResolveFilePath(root, in); got != want {
 			t.Errorf("ResolveFilePath(%q, %q) = %q, want %q; a drive-rooted path IS filepath.IsAbs here, so Rel strips the project root from it",
 				root, in, got, want)
+		}
+		got, err := store.GetFileContext("proj1", ResolveFilePath(root, in))
+		if err != nil {
+			t.Errorf("GetFileContext(ResolveFilePath(%q)) = %v; a drive-rooted path inside the project must still resolve", in, err)
+			continue
+		}
+		if !entityIDSet(got)["function:src/kglib/search.go:HybridSearch"] {
+			t.Errorf("ResolveFilePath(%q) did not reach the file it names; got %v", in, entityIDSet(got))
 		}
 	}
 
