@@ -43,9 +43,9 @@ func (s *Store) GetFileContext(projectID, filePath string) ([]*Entity, error) {
 	// defect this file exists to fix. The path cannot be translated: it
 	// describes a different machine than the one that indexed this graph. So
 	// say that, instead of reporting it as a file nobody has indexed.
-	if drive, ok := foreignWindowsPath(filePath); ok {
-		return nil, fmt.Errorf("file path %q contains the Windows drive element %q, which this server cannot resolve; pass a path relative to the project root, with no drive letter, as the indexer records them",
-			filePath, drive)
+	if foreign, ok := foreignWindowsPath(filePath); ok {
+		return nil, fmt.Errorf("file path %q names another machine (%s), which this server cannot resolve; pass a path relative to the project root, as the indexer records them",
+			filePath, foreign)
 	}
 
 	// The file node's own id, as the indexer writes it.
@@ -174,8 +174,10 @@ func ResolveFilePath(projectRoot, p string) string {
 	return NormalizeFilePath(p)
 }
 
-// foreignWindowsPath reports a Windows drive reference ("C:") that this server
-// cannot resolve, wherever in the path it appears.
+// foreignWindowsPath reports a path that names a machine rather than a location in
+// this project: a Windows drive reference ("C:") anywhere in the path, or a UNC root
+// ("\\\\fileserver") at the front of it. Neither is resolvable here, and both are
+// returned as a short description for the error message.
 //
 // Only off Windows. On Windows such a prefix is ordinary and filepath handles
 // it: ResolveFilePath turns a path inside the project into a relative one, and
@@ -206,6 +208,32 @@ func ResolveFilePath(projectRoot, p string) string {
 func foreignWindowsPath(p string) (string, bool) {
 	if runtime.GOOS == "windows" {
 		return "", false
+	}
+	// A UNC root names a HOST, not a directory: "\\\\fileserver\\repo\\a.go" describes a
+	// machine on the network, and no amount of separator work makes it local.
+	//
+	// Checked before the drive scan and before path.Clean, because Clean is what
+	// made this the worst-behaved member of the family. Separator conversion turns
+	// the input into "//fileserver/repo/a.go"; Clean's first documented rule
+	// collapses repeated separators, giving "/fileserver/repo/a.go"; the leading
+	// slash is then trimmed as an absolute-path marker. What reaches the query is
+	// "fileserver/repo/a.go" -- not merely unmatched but laundered into a perfectly
+	// ordinary-looking relative path, with the host silently demoted to a directory.
+	// Every other family in this file merely failed to match; this one fabricates a
+	// plausible path, so it is the one that could match the WRONG file rather than
+	// none.
+	//
+	// The cost is a POSIX path beginning with exactly two slashes, which POSIX itself
+	// leaves implementation-defined and which naive string joining can produce. Such
+	// a path is refused with a message instead of being collapsed and looked up. Same
+	// trade as the rest of this file, and for the same reason: a named refusal beats
+	// a confident answer about a file the caller did not ask for.
+	if strings.HasPrefix(toSlashAnyHost(p), "//") {
+		host := strings.SplitN(strings.TrimLeft(toSlashAnyHost(p), "/"), "/", 2)[0]
+		if host == "" {
+			host = "(empty)"
+		}
+		return `\\` + host, true
 	}
 	for _, elem := range strings.FieldsFunc(p, func(r rune) bool {
 		return r == '/' || r == '\\'

@@ -120,6 +120,16 @@ are detailed under Changed below:
     why every test here missed it. Such a path now resolves to the file the caller
     meant, which beats refusing it; a drive-bearing one is still refused, since a drive
     names a machine and no separator fixing makes it local.
+  - A **UNC root** (`\\fileserver\repo\a.go`) is refused too, checked before `path.Clean`.
+    This family was the worst-behaved, and unconditional separator conversion is what made
+    it so: the input becomes `//fileserver/repo/a.go`, `Clean` collapses the doubled
+    separator, and the leading slash is trimmed as an absolute marker -- leaving
+    `fileserver/repo/a.go`, an ordinary-looking relative path with the host silently
+    demoted to a directory. Every other family merely failed to match; this one
+    fabricates a plausible path, so it is the only one that could match the **wrong**
+    file rather than none, which a repository with a top-level directory sharing the
+    host's name demonstrates. Only a *leading* double separator is a UNC root; an
+    interior one still resolves.
 
 - **`get_file_context` never looked at a file.** The handler read its `file` argument
   and passed it to `ListEntities`, whose second parameter is an entity **type**. Both

@@ -274,10 +274,15 @@ func TestGetFileContextNamesAForeignWindowsPath(t *testing.T) {
 	indexedFile(t, store, "proj1", "src/kglib/search.go",
 		map[string]string{"HybridSearch": "function"}, nil)
 
-	for _, in := range []string{
-		`C:\repo\src\kglib\search.go`,
-		"C:/repo/src/kglib/search.go",
-		`d:\repo\a.go`,
+	// The element that made the path unresolvable, not the wording around it:
+	// asserting on the word "drive" pinned a phrasing rather than the property,
+	// and broke when the message grew to cover UNC roots too.
+	for in, want := range map[string]string{
+		`C:\repo\src\kglib\search.go`: "C:",
+		"C:/repo/src/kglib/search.go": "C:",
+		`d:\repo\a.go`:                "d:",
+		`\\fileserver\repo\a.go`:      "fileserver",
+		"//fileserver/repo/a.go":      "fileserver",
 	} {
 		got, err := store.GetFileContext("proj1", in)
 		if err == nil {
@@ -285,8 +290,8 @@ func TestGetFileContextNamesAForeignWindowsPath(t *testing.T) {
 				in, len(got))
 			continue
 		}
-		if !strings.Contains(err.Error(), "drive") {
-			t.Errorf("GetFileContext(%q) error does not name the drive prefix: %v", in, err)
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("GetFileContext(%q) error does not name %q, the element that made it unresolvable: %v", in, want, err)
 		}
 	}
 }
@@ -560,6 +565,70 @@ func TestBackslashPathWithDriveIsStillRefused(t *testing.T) {
 		if got, err := store.GetFileContext("proj1", in); err == nil {
 			t.Errorf("GetFileContext(%q) answered with %d entities; a drive element must still be refused after separator conversion",
 				in, len(got))
+		}
+	}
+}
+
+// Fifth input family: a Windows UNC path, which names a HOST and has no drive
+// letter to trip either earlier check.
+//
+// This one was the worst-behaved, and the separator conversion is what made it
+// so: "\\fileserver\repo\a.go" converts to "//fileserver/repo/a.go", path.Clean
+// collapses the doubled separator to "/fileserver/repo/a.go", and the leading
+// slash is trimmed as an absolute marker -- leaving "fileserver/repo/a.go", an
+// ordinary-looking relative path with the host silently demoted to a directory.
+// Every other family merely failed to match; this one fabricates a plausible
+// path, so it is the only one that could match the WRONG file rather than none.
+func TestUNCPathIsRefusedRatherThanCollapsed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("UNC is resolvable on Windows")
+	}
+	store := setupTestStore(t)
+	defer store.Close()
+
+	// The trap concretely: a repo with a top-level directory sharing the host's
+	// name would otherwise be matched for a path naming another machine.
+	indexedFile(t, store, "proj1", "fileserver/repo/a.go",
+		map[string]string{"Decoy": "function"}, nil)
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+
+	for _, in := range []string{
+		`\\fileserver\repo\a.go`,
+		"//fileserver/repo/a.go",
+		`\\fileserver\repo\src\kglib\search.go`,
+	} {
+		got, err := store.GetFileContext("proj1", in)
+		if err == nil {
+			t.Errorf("GetFileContext(%q) answered with %d entities (%v); a UNC path names another machine and must be refused, not collapsed into a relative path",
+				in, len(got), entityIDSet(got))
+		}
+	}
+
+	// And specifically: the decoy must never be returned for the UNC path.
+	got, _ := store.GetFileContext("proj1", `\\fileserver\repo\a.go`)
+	if entityIDSet(got)["function:fileserver/repo/a.go:Decoy"] {
+		t.Error("a UNC path matched a real local file whose top directory happened to share the host name — the wrong file, not no file")
+	}
+}
+
+// A doubled separator mid-path is not a UNC root and must still resolve: only a
+// LEADING one names a host.
+func TestInteriorDoubleSeparatorStillResolves(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+
+	for _, in := range []string{"src//kglib/search.go", `src\\kglib\search.go`} {
+		got, err := store.GetFileContext("proj1", in)
+		if err != nil {
+			t.Fatalf("GetFileContext(%q): %v", in, err)
+		}
+		if !entityIDSet(got)["function:src/kglib/search.go:HybridSearch"] {
+			t.Errorf("GetFileContext(%q) found nothing; only a LEADING double separator is a UNC root, got %v",
+				in, entityIDSet(got))
 		}
 	}
 }
