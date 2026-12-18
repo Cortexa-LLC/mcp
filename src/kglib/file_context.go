@@ -280,8 +280,15 @@ func foreignWindowsPath(p string) (string, bool) {
 	// a future policy that refuses a kind classifyPath describes as "" would
 	// otherwise produce "it names ;". Not worth a test -- asserting an outcome
 	// no build can reach is how this package has previously pinned fictions.
+	//
+	// The wording deliberately differs from the out-of-project refusal in
+	// GetFileContext, which says "a location outside this project". These are two
+	// different guards and the message is the only thing that tells them apart in
+	// a bug report: if this fallback ever fires and reads like that one, whoever
+	// is debugging goes looking at the wrong check. It names its own provenance
+	// instead -- a dialect this build refuses but does not describe.
 	if what == "" {
-		what = "a location outside this project"
+		what = "a root this server cannot resolve"
 	}
 	return what, true
 }
