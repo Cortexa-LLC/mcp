@@ -77,7 +77,7 @@ are detailed under Changed below:
   `filepath.IsAbs` says no to `C:\repo\src\a.go`, so nothing strips the drive letter and
   the lookup found no id -- reported as an empty result, which reads as "that file is not
   indexed" when the real problem is that the path describes a different machine than the
-  one that indexed the graph. The surviving drive prefix is now named in an error instead.
+  one that indexed the graph. The drive element is now named in an error instead.
   The path is still not translated: guessing at foreign path syntax is how a lookup starts
   matching the wrong file rather than no file. Matched on a letter, a colon and a
   separator, which rejects a POSIX path whose first segment is literally named `C:` --
@@ -92,6 +92,15 @@ are detailed under Changed below:
     chokepoint every path crosses, because `ResolveFilePath` normalizes before
     `GetFileContext` is reached and a check downstream of it would inspect an
     already-cleaned path. Ordinary interior `..` still resolves as before.
+  - Matched per **element**, not per position: no element of the path may be a bare drive
+    letter. Keying on offset 0 was defeated by anything preceding the drive --
+    `"./C:/../foo"` and `"a/../C:/../foo"` both clean to `"foo"`, since `..` consumes
+    whatever precedes it, drive letters included -- and a leading `"./"` is input this
+    very function documents as expected. Position is the wrong key when the
+    transformation being guarded against reorders and deletes elements; element identity
+    survives it. Both separators are split on, because a Windows path reaching a POSIX
+    server contains no `/` at all. This widens the trade to any directory literally named
+    `C:`, `"src/C:/x"` included, on the same reasoning.
 
 - **`get_file_context` never looked at a file.** The handler read its `file` argument
   and passed it to `ListEntities`, whose second parameter is an entity **type**. Both

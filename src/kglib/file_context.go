@@ -44,7 +44,7 @@ func (s *Store) GetFileContext(projectID, filePath string) ([]*Entity, error) {
 	// describes a different machine than the one that indexed this graph. So
 	// say that, instead of reporting it as a file nobody has indexed.
 	if drive, ok := foreignWindowsPath(filePath); ok {
-		return nil, fmt.Errorf("file path %q carries the Windows drive prefix %q, which this server cannot resolve; pass a path relative to the project root, such as src/kglib/search.go",
+		return nil, fmt.Errorf("file path %q contains the Windows drive element %q, which this server cannot resolve; pass a path relative to the project root, such as src/kglib/search.go",
 			filePath, drive)
 	}
 
@@ -157,8 +157,8 @@ func ResolveFilePath(projectRoot, p string) string {
 	return NormalizeFilePath(p)
 }
 
-// foreignWindowsPath reports a leading Windows drive prefix ("C:") that this
-// server cannot resolve.
+// foreignWindowsPath reports a Windows drive reference ("C:") that this server
+// cannot resolve, wherever in the path it appears.
 //
 // Only off Windows. On Windows such a prefix is ordinary and filepath handles
 // it: ResolveFilePath turns a path inside the project into a relative one, and
@@ -166,21 +166,40 @@ func ResolveFilePath(projectRoot, p string) string {
 // tree. Off Windows, filepath.IsAbs returns false for it, so nothing strips it
 // and it reaches the query as a literal segment that no id can match.
 //
-// Matched on a letter, a colon and a separator, which costs one real case: a
-// POSIX path whose first segment is literally named "C:" ("C:/notes.md") is
-// rejected rather than looked up. That is the deliberate trade. A directory
-// named for a drive letter is vanishingly rare, a Windows path arriving at this
-// tool is not, and the rejection is a message naming the prefix rather than a
-// wrong answer -- whereas without the separator check a bare "C:foo", which is
-// an ordinary POSIX filename, would be rejected too.
+// The rule is per ELEMENT, not per position: no element of the path may be a
+// bare drive letter. An earlier version checked only offset 0, which any
+// preceding element defeated -- "./C:/../foo" and "a/../C:/../foo" both clean to
+// "foo", because path.Clean lets a ".." consume whatever precedes it, drive
+// letters included. Position is the wrong thing to key on when the very
+// transformation being guarded against reorders and deletes elements; element
+// identity survives it. A leading "./" is explicitly expected here (see
+// NormalizeFilePath), so that was not a contrived input.
+//
+// Splitting on both separators, because a Windows path reaching a POSIX server
+// has no "/" in it at all: "C:\\repo\\a.go" is a single element until
+// backslashes are treated as separators too.
+//
+// The cost is a POSIX path containing a directory literally named "C:" --
+// "C:/notes.md", or "src/C:/x" -- which is rejected rather than looked up. That
+// is the deliberate trade: such a directory is pathological, a Windows path
+// arriving at this tool is not, and the rejection is a message naming the
+// element rather than a confident answer about the wrong file. A bare "C:foo"
+// is an ordinary filename and is left alone, since the colon is not followed by
+// a separator and so the element is not a bare drive.
 func foreignWindowsPath(p string) (string, bool) {
-	if runtime.GOOS == "windows" || len(p) < 3 {
+	if runtime.GOOS == "windows" {
 		return "", false
 	}
-	c := p[0]
-	isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-	if !isLetter || p[1] != ':' || (p[2] != '/' && p[2] != '\\') {
-		return "", false
+	for _, elem := range strings.FieldsFunc(p, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
+		if len(elem) != 2 || elem[1] != ':' {
+			continue
+		}
+		c := elem[0]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			return elem, true
+		}
 	}
-	return p[:2], true
+	return "", false
 }

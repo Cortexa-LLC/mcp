@@ -300,18 +300,23 @@ func TestForeignWindowsPathLeavesOrdinaryPathsAlone(t *testing.T) {
 	}
 	for _, in := range []string{
 		"src/kglib/search.go",
-		"C:foo",
-		"CC:/x",
-		"1:/x",
-		"src/C:/x",
+		"C:foo", // no separator after the colon: an ordinary filename
+		"CC:/x", // two letters is not a drive
+		"1:/x",  // not a letter
+		"a/bc:/x",
 	} {
 		if drive, ok := foreignWindowsPath(in); ok {
 			t.Errorf("foreignWindowsPath(%q) claimed drive %q; this is an ordinary path", in, drive)
 		}
 	}
-	for _, in := range []string{`C:\x`, "C:/x", `z:\x`} {
+	// Matched per element, not per position -- "./" and a preceding segment
+	// both defeated an offset-0 check, and path.Clean then ate the drive.
+	for _, in := range []string{
+		`C:\x`, "C:/x", `z:\x`,
+		"./C:/../foo", "a/../C:/../foo", "src/C:/x", `foo\C:\x`,
+	} {
 		if _, ok := foreignWindowsPath(in); !ok {
-			t.Errorf("foreignWindowsPath(%q) missed a drive prefix", in)
+			t.Errorf("foreignWindowsPath(%q) missed a drive element", in)
 		}
 	}
 }
@@ -365,5 +370,42 @@ func TestCleaningStillAppliesToOrdinaryPaths(t *testing.T) {
 	}
 	if got := NormalizeFilePath("./src/./a.go"); got != "src/a.go" {
 		t.Errorf("ordinary cleaning regressed: got %q", got)
+	}
+}
+
+// An offset-0 check was defeated by anything preceding the drive letter, and
+// path.Clean then consumed it: "./C:/../src/kglib/search.go" cleaned to
+// "src/kglib/search.go", a real indexed file, so the caller got a confident
+// answer about a local file for a path naming another machine. A leading "./"
+// is expected input here by NormalizeFilePath's own documentation, so this was
+// not exotic.
+func TestGetFileContextCatchesADrivePrecededByAnotherElement(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a drive prefix is ordinary on Windows")
+	}
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+
+	for _, in := range []string{
+		"./C:/../foo",
+		"./C:/../src/kglib/search.go",
+		"a/../C:/../foo",
+		"a/../C:/../src/kglib/search.go",
+		"src/C:/x",
+	} {
+		got, err := store.GetFileContext("proj1", in)
+		if err == nil {
+			t.Errorf("GetFileContext(%q) answered with %d entities; a drive element preceded by another element must still be caught",
+				in, len(got))
+		}
+		resolved := ResolveFilePath("/Users/someone/project", in)
+		got, err = store.GetFileContext("proj1", resolved)
+		if err == nil {
+			t.Errorf("GetFileContext(ResolveFilePath(%q)) = %q answered with %d entities; the guard must survive the handler's normalization",
+				in, resolved, len(got))
+		}
 	}
 }
