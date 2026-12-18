@@ -259,3 +259,437 @@ func TestResolveFilePathStripsTheProjectRoot(t *testing.T) {
 		t.Errorf("with no project root the path cannot be stripped, got %q", got)
 	}
 }
+
+// A Windows path reaching a POSIX server used to be answered with an empty
+// result, which reads as "that file is not indexed" when the real problem is
+// that the path describes a different machine. The caller cannot act on
+// silence, so the drive prefix is now named.
+func TestGetFileContextNamesAForeignWindowsPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a drive prefix is ordinary on Windows and filepath resolves it")
+	}
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+
+	// The element that made the path unresolvable, not the wording around it:
+	// asserting on the word "drive" pinned a phrasing rather than the property,
+	// and broke when the message grew to cover UNC roots too.
+	for in, want := range map[string]string{
+		`C:\repo\src\kglib\search.go`: "C:",
+		"C:/repo/src/kglib/search.go": "C:",
+		`d:\repo\a.go`:                "d:",
+		`\\fileserver\repo\a.go`:      "fileserver",
+		"//fileserver/repo/a.go":      "fileserver",
+	} {
+		got, err := store.GetFileContext("proj1", in)
+		if err == nil {
+			t.Errorf("GetFileContext(%q) returned %d entities and no error; a path this server cannot resolve must say so, not read as an unindexed file",
+				in, len(got))
+			continue
+		}
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("GetFileContext(%q) error does not name %q, the element that made it unresolvable: %v", in, want, err)
+		}
+	}
+}
+
+// The drive check must not swallow ordinary POSIX paths. A bare "C:foo" has no
+// separator after the colon and is a legal filename, so it stays a lookup --
+// one that finds nothing, which is the correct answer for a file nobody indexed.
+func TestForeignWindowsPathLeavesOrdinaryPathsAlone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX filenames")
+	}
+	for _, in := range []string{
+		"src/kglib/search.go",
+		"C:foo", // no separator after the colon: an ordinary filename
+		"CC:/x", // two letters is not a drive
+		"1:/x",  // not a letter
+		"a/bc:/x",
+	} {
+		if drive, ok := foreignWindowsPath(in); ok {
+			t.Errorf("foreignWindowsPath(%q) claimed drive %q; this is an ordinary path", in, drive)
+		}
+	}
+	// Matched per element, not per position -- "./" and a preceding segment
+	// both defeated an offset-0 check, and path.Clean then ate the drive.
+	for _, in := range []string{
+		`C:\x`, "C:/x", `z:\x`,
+		"./C:/../foo", "a/../C:/../foo", "src/C:/x", `foo\C:\x`,
+	} {
+		if _, ok := foreignWindowsPath(in); !ok {
+			t.Errorf("foreignWindowsPath(%q) missed a drive element", in)
+		}
+	}
+}
+
+// path.Clean has no concept of a volume name, so a ".." immediately after the
+// drive root used to consume the drive prefix before the guard could see it:
+// Clean("C:/../src/kglib/search.go") is "src/kglib/search.go". That does not
+// merely lose the evidence -- it names a REAL indexed file, so the caller got a
+// confident answer about a local file for a path describing another machine.
+//
+// Driven through ResolveFilePath as well as GetFileContext, because the MCP
+// handler normalizes first and a guard downstream of that would inspect an
+// already-cleaned path.
+func TestGetFileContextCatchesADriveSwallowedByClean(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a drive prefix is ordinary on Windows")
+	}
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+
+	for _, in := range []string{
+		"C:/../src/kglib/search.go",
+		"C:/../foo",
+		"C:/../../src/kglib/search.go",
+		"c:/../src/kglib/search.go",
+	} {
+		// Direct.
+		got, err := store.GetFileContext("proj1", in)
+		if err == nil {
+			t.Errorf("GetFileContext(%q) answered with %d entities instead of naming the drive prefix; Clean ate it",
+				in, len(got))
+		}
+		// Through the handler's own path, which normalizes first.
+		resolved := ResolveFilePath("/Users/someone/project", in)
+		got, err = store.GetFileContext("proj1", resolved)
+		if err == nil {
+			t.Errorf("GetFileContext(ResolveFilePath(%q)) = %q answered with %d entities; the guard must survive the handler's normalization",
+				in, resolved, len(got))
+		}
+	}
+}
+
+// The guard must not be bought by disabling cleaning for everyone: ordinary
+// interior ".." must still resolve.
+func TestCleaningStillAppliesToOrdinaryPaths(t *testing.T) {
+	if got := NormalizeFilePath("src/kglib/../kglib/search.go"); got != "src/kglib/search.go" {
+		t.Errorf("ordinary interior .. no longer cleaned: got %q", got)
+	}
+	if got := NormalizeFilePath("./src/./a.go"); got != "src/a.go" {
+		t.Errorf("ordinary cleaning regressed: got %q", got)
+	}
+}
+
+// An offset-0 check was defeated by anything preceding the drive letter, and
+// path.Clean then consumed it: "./C:/../src/kglib/search.go" cleaned to
+// "src/kglib/search.go", a real indexed file, so the caller got a confident
+// answer about a local file for a path naming another machine. A leading "./"
+// is expected input here by NormalizeFilePath's own documentation, so this was
+// not exotic.
+func TestGetFileContextCatchesADrivePrecededByAnotherElement(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a drive prefix is ordinary on Windows")
+	}
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+
+	for _, in := range []string{
+		"./C:/../foo",
+		"./C:/../src/kglib/search.go",
+		"a/../C:/../foo",
+		"a/../C:/../src/kglib/search.go",
+		"src/C:/x",
+	} {
+		got, err := store.GetFileContext("proj1", in)
+		if err == nil {
+			t.Errorf("GetFileContext(%q) answered with %d entities; a drive element preceded by another element must still be caught",
+				in, len(got))
+		}
+		resolved := ResolveFilePath("/Users/someone/project", in)
+		got, err = store.GetFileContext("proj1", resolved)
+		if err == nil {
+			t.Errorf("GetFileContext(ResolveFilePath(%q)) = %q answered with %d entities; the guard must survive the handler's normalization",
+				in, resolved, len(got))
+		}
+	}
+}
+
+// Three separate cleaning primitives have eaten the drive evidence in turn --
+// path.Clean at offset 0, path.Clean behind a preceding element, and
+// filepath.Rel inside ResolveFilePath. The rule they share is that ANY path
+// primitive upstream of the check can delete what the check looks for, so this
+// covers every exported entry point against every input family at once rather
+// than adding one case per primitive discovered.
+//
+// filepath.Rel is the one that bit hardest: it cleans both arguments as its
+// first step, so for an absolute input the drive is structurally gone before
+// NormalizeFilePath is ever called, and what it resolves to is a REAL indexed
+// file rather than nothing.
+func TestDriveElementSurvivesEveryEntryPoint(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a drive element is ordinary on Windows")
+	}
+	store := setupTestStore(t)
+	defer store.Close()
+
+	const root = "/Users/someone/project"
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+
+	inputs := []string{
+		// Bare, at offset 0.
+		"C:/../src/kglib/search.go",
+		`C:\repo\src\kglib\search.go`,
+		// Behind a preceding element.
+		"./C:/../src/kglib/search.go",
+		"a/../C:/../src/kglib/search.go",
+		"src/C:/x",
+		// Absolute, so ResolveFilePath routes through filepath.Rel.
+		root + "/C:/../src/kglib/search.go",
+		root + "/a/../C:/../src/kglib/search.go",
+		root + "/C:/../foo",
+		root + "/src/C:/x",
+	}
+
+	for _, in := range inputs {
+		t.Run(in, func(t *testing.T) {
+			// Entry point 1: the raw string, as a direct caller passes it.
+			if _, ok := foreignWindowsPath(filepath.ToSlash(strings.TrimSpace(in))); !ok {
+				t.Errorf("foreignWindowsPath missed the drive in the raw input")
+			}
+			// Entry point 2: GetFileContext directly.
+			if got, err := store.GetFileContext("proj1", in); err == nil {
+				t.Errorf("GetFileContext answered with %d entities instead of naming the drive", len(got))
+			}
+			// Entry point 3: the MCP handler's own route, ResolveFilePath first.
+			resolved := ResolveFilePath(root, in)
+			if _, ok := foreignWindowsPath(resolved); !ok {
+				t.Errorf("ResolveFilePath returned %q, with the drive cleaned away", resolved)
+			}
+			if got, err := store.GetFileContext("proj1", resolved); err == nil {
+				t.Errorf("GetFileContext(ResolveFilePath(...)) = %q answered with %d entities", resolved, len(got))
+			}
+		})
+	}
+}
+
+// The guard must not swallow the ordinary absolute path it exists to support:
+// an agent that has just read a file passes one, and it must still resolve.
+func TestOrdinaryAbsolutePathStillResolves(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX paths")
+	}
+	store := setupTestStore(t)
+	defer store.Close()
+
+	const root = "/Users/someone/project"
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+
+	for _, in := range []string{
+		root + "/src/kglib/search.go",
+		root + "/src/kglib/../kglib/search.go",
+		"src/kglib/search.go",
+	} {
+		got, err := store.GetFileContext("proj1", ResolveFilePath(root, in))
+		if err != nil {
+			t.Fatalf("GetFileContext(ResolveFilePath(%q)): %v", in, err)
+		}
+		if !entityIDSet(got)["function:src/kglib/search.go:HybridSearch"] {
+			t.Errorf("ordinary path %q no longer resolves; got %v", in, entityIDSet(got))
+		}
+	}
+}
+
+// The fourth input family, and the one every test above missed: a Windows RELATIVE
+// path, with no drive letter to trip the drive check.
+//
+// filepath.ToSlash converts the LOCAL separator, so on a POSIX host it does nothing,
+// and the "path" package does not treat "\" as a separator either -- so the whole
+// backslash string survived as one opaque element, matched no id, and was answered
+// with no entities and no error. Silence, for a path naming a real indexed file.
+//
+// Resolving it beats refusing it: the caller gets the file they meant.
+func TestBackslashPathWithoutDriveResolves(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, []string{"fmt"})
+
+	for _, in := range []string{
+		`src\kglib\search.go`,
+		`src\kglib\..\kglib\search.go`,
+		`.\src\kglib\search.go`,
+	} {
+		got, err := store.GetFileContext("proj1", in)
+		if err != nil {
+			t.Fatalf("GetFileContext(%q): %v", in, err)
+		}
+		if !entityIDSet(got)["function:src/kglib/search.go:HybridSearch"] {
+			t.Errorf("GetFileContext(%q) found nothing; a Windows relative path must reach the file it names, got %v",
+				in, entityIDSet(got))
+		}
+	}
+}
+
+func TestToSlashAnyHostConvertsRegardlessOfHost(t *testing.T) {
+	cases := map[string]string{
+		`src\kglib\search.go`: "src/kglib/search.go",
+		`\repo\src\a.go`:      "/repo/src/a.go",
+		"src/kglib/search.go": "src/kglib/search.go",
+		`C:\repo\a.go`:        "C:/repo/a.go",
+		`mixed/sep\here.go`:   "mixed/sep/here.go",
+	}
+	for in, want := range cases {
+		if got := toSlashAnyHost(in); got != want {
+			t.Errorf("toSlashAnyHost(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A drive-bearing backslash path must still be REFUSED rather than translated: the
+// drive names a machine, which no amount of separator fixing makes local.
+func TestBackslashPathWithDriveIsStillRefused(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a drive element is ordinary on Windows")
+	}
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+
+	for _, in := range []string{`C:\repo\src\kglib\search.go`, `C:\..\src\kglib\search.go`} {
+		if got, err := store.GetFileContext("proj1", in); err == nil {
+			t.Errorf("GetFileContext(%q) answered with %d entities; a drive element must still be refused after separator conversion",
+				in, len(got))
+		}
+	}
+}
+
+// Fifth input family: a Windows UNC path, which names a HOST and has no drive
+// letter to trip either earlier check.
+//
+// This one was the worst-behaved, and the separator conversion is what made it
+// so: "\\fileserver\repo\a.go" converts to "//fileserver/repo/a.go", path.Clean
+// collapses the doubled separator to "/fileserver/repo/a.go", and the leading
+// slash is trimmed as an absolute marker -- leaving "fileserver/repo/a.go", an
+// ordinary-looking relative path with the host silently demoted to a directory.
+// Every other family merely failed to match; this one fabricates a plausible
+// path, so it is the only one that could match the WRONG file rather than none.
+func TestUNCPathIsRefusedRatherThanCollapsed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("UNC is resolvable on Windows")
+	}
+	store := setupTestStore(t)
+	defer store.Close()
+
+	// The trap concretely: a repo with a top-level directory sharing the host's
+	// name would otherwise be matched for a path naming another machine.
+	indexedFile(t, store, "proj1", "fileserver/repo/a.go",
+		map[string]string{"Decoy": "function"}, nil)
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+
+	for _, in := range []string{
+		`\\fileserver\repo\a.go`,
+		"//fileserver/repo/a.go",
+		`\\fileserver\repo\src\kglib\search.go`,
+	} {
+		got, err := store.GetFileContext("proj1", in)
+		if err == nil {
+			t.Errorf("GetFileContext(%q) answered with %d entities (%v); a UNC path names another machine and must be refused, not collapsed into a relative path",
+				in, len(got), entityIDSet(got))
+		}
+	}
+
+	// And specifically: the decoy must never be returned for the UNC path.
+	got, _ := store.GetFileContext("proj1", `\\fileserver\repo\a.go`)
+	if entityIDSet(got)["function:fileserver/repo/a.go:Decoy"] {
+		t.Error("a UNC path matched a real local file whose top directory happened to share the host name — the wrong file, not no file")
+	}
+}
+
+// A doubled separator mid-path is not a UNC root and must still resolve: only a
+// LEADING one names a host.
+func TestInteriorDoubleSeparatorStillResolves(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+
+	for _, in := range []string{"src//kglib/search.go", `src\\kglib\search.go`} {
+		got, err := store.GetFileContext("proj1", in)
+		if err != nil {
+			t.Fatalf("GetFileContext(%q): %v", in, err)
+		}
+		if !entityIDSet(got)["function:src/kglib/search.go:HybridSearch"] {
+			t.Errorf("GetFileContext(%q) found nothing; only a LEADING double separator is a UNC root, got %v",
+				in, entityIDSet(got))
+		}
+	}
+}
+
+// The seventh member of the family, and the first where the GUARD is the bug
+// rather than a cleaning primitive: the UNC check refused two-or-more leading
+// slashes while its own comment claimed exactly two.
+//
+// POSIX reserves only a leading "//"; three or more is specified to mean a single
+// slash, and path.Clean collapses it that way. So "///Users/someone/project/..."
+// is an ordinary absolute path carrying one redundant slash -- what naive joining
+// produces -- and it must resolve, not be refused as another machine.
+//
+// Both sides of the threshold are asserted here. Widening the check back to
+// two-or-more breaks the resolve cases; deleting it outright breaks the refusal
+// case. A test that only checked one side would call either mistake a pass.
+func TestExtraLeadingSlashesResolveButTwoIsStillAUNCRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("UNC is resolvable on Windows")
+	}
+	store := setupTestStore(t)
+	defer store.Close()
+
+	const root = "/Users/someone/project"
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+	// The hostile precondition: if the extra slashes were merely collapsed and the
+	// absolute path trimmed of its leading separator instead of being made relative
+	// to the root, THIS is the file that would answer. Indexing it means a regression
+	// returns the wrong file rather than nothing, which a bare "found something"
+	// assertion would wave through.
+	indexedFile(t, store, "proj1", "Users/someone/project/src/kglib/search.go",
+		map[string]string{"Decoy": "function"}, nil)
+
+	for _, in := range []string{
+		"///Users/someone/project/src/kglib/search.go",
+		"////Users/someone/project/src/kglib/search.go",
+		// Slash forms only. A backslash absolute path ("\\\\\\Users\\...") is NOT
+		// filepath.IsAbs on a POSIX host, so projectRoot is never stripped from it
+		// and it lands on the decoy -- a pre-existing consequence of this file's
+		// standing rule that absoluteness is decided by the server's GOOS, not of
+		// the UNC threshold under test here. Out of scope for this fix; asserting
+		// either answer for it would pin behaviour the reviewer did not ask for.
+	} {
+		got, err := store.GetFileContext("proj1", ResolveFilePath(root, in))
+		if err != nil {
+			t.Errorf("GetFileContext(ResolveFilePath(%q)) = %v; three or more leading slashes mean a single one, so this is an ordinary absolute path and must resolve",
+				in, err)
+			continue
+		}
+		if !entityIDSet(got)["function:src/kglib/search.go:HybridSearch"] {
+			t.Errorf("ResolveFilePath(%q) did not reach the file it names; got %v", in, entityIDSet(got))
+		}
+		if entityIDSet(got)["function:Users/someone/project/src/kglib/search.go:Decoy"] {
+			t.Errorf("ResolveFilePath(%q) matched the laundered absolute path instead of the root-relative one — the wrong file, not no file",
+				in)
+		}
+	}
+
+	// And exactly two is still a host reference, not a slash to collapse.
+	if _, err := store.GetFileContext("proj1", ResolveFilePath(root, "//Users/someone/project/src/kglib/search.go")); err == nil {
+		t.Error("exactly two leading slashes must still be refused as a UNC root; narrowing the check must not delete it")
+	}
+}

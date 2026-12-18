@@ -37,26 +37,59 @@ func validateArguments(tool Tool, args map[string]any) error {
 		return nil
 	}
 
+	// One pass, keeping whichever fault's argument name sorts lowest.
+	//
+	// Determinism is the requirement. Go randomizes map iteration, so ranging
+	// straight over args and returning on the first fault reported whichever
+	// one the runtime happened to reach: the same bad call produced different
+	// messages on different runs, a caller fixing the named fault met a second
+	// unrelated message, and a test pinning either one was flaky by
+	// construction. Which fault is reported is arbitrary either way -- only one
+	// can be returned, and fixing it reveals the next -- but arbitrary and
+	// stable beats arbitrary and shifting, because it survives a bug report.
+	//
+	// Tracking the minimum rather than sorting the keys first is the same
+	// answer -- the fault whose key sorts lowest, either way -- without the
+	// slice and the sort, which the sorted version paid for on every call
+	// including the overwhelmingly common one where nothing is wrong at all.
+	var faultKey string
+	var fault error
 	for key, raw := range args {
+		var err error
 		prop, declared := properties[key]
-		if !declared {
-			return fmt.Errorf("unknown argument %q for tool %q; it accepts: %s",
+		switch {
+		case !declared:
+			err = fmt.Errorf("unknown argument %q for tool %q; it accepts: %s",
 				key, tool.Name, strings.Join(declaredNames(properties), ", "))
+		case raw == nil:
+			// An explicit null is treated as absent: the required check below
+			// still catches it when the argument was mandatory.
+			continue
+		default:
+			want := declaredType(prop)
+			if want == "" {
+				continue
+			}
+			err = checkType(tool.Name, key, want, raw)
 		}
-		// An explicit null is treated as absent: the required check below
-		// still catches it when the argument was mandatory.
-		if raw == nil {
+		if err == nil {
 			continue
 		}
-		want := declaredType(prop)
-		if want == "" {
-			continue
-		}
-		if err := checkType(tool.Name, key, want, raw); err != nil {
-			return err
+		if fault == nil || key < faultKey {
+			faultKey, fault = key, err
 		}
 	}
+	if fault != nil {
+		return fault
+	}
 
+	// After the loop above, not before it, so a misspelled required argument is
+	// reported as the misspelling it is. `file_path` for `file` yields
+	// "unknown argument \"file_path\"; it accepts: file", which names the fix;
+	// checking required arguments first would answer the same call with
+	// "requires the argument \"file\"" and leave the caller to notice that the
+	// key they sent is not that one. requiredNames preserves the schema's own
+	// order, so this loop is already stable.
 	for _, key := range requiredNames(tool.InputSchema) {
 		raw, present := args[key]
 		if !present || raw == nil {

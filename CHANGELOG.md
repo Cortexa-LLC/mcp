@@ -52,6 +52,99 @@ are detailed under Changed below:
 
 ### Fixed
 
+- **A tool call with more than one bad argument reported a different one each run.**
+  `validateArguments` ranged over the arguments map directly, and Go randomizes map
+  iteration, so the same malformed call produced different messages on different runs: a
+  caller who fixed the named fault met a second unrelated message, and a test pinning
+  either one was flaky by construction. The arguments are now checked in sorted order.
+  Which fault is reported is arbitrary either way -- only one can be returned, and fixing
+  it reveals the next -- but arbitrary and stable beats arbitrary and shifting, because
+  it can be reproduced from a bug report. The required-argument pass already iterated the
+  schema's own order and was never affected.
+  - Unknown arguments are still checked **before** missing ones, which determinism now
+    makes observable and therefore worth stating: a misspelled required argument should
+    be reported as the misspelling it is. `file_path` for `file` answers "unknown
+    argument \"file_path\"; it accepts: file", which names the fix, where checking
+    required arguments first would answer "requires the argument \"file\"" and leave
+    the caller to notice that the key they sent is not that one.
+  - Determinism costs nothing on the valid path. Keeping the lowest-sorting fault during
+    the single pass gives the same answer as sorting the keys first -- the fault whose
+    name sorts lowest, either way -- without the slice and the sort that version paid for
+    on every call, including the overwhelmingly common one where nothing is wrong.
+    `TestValidCallDoesNotAllocate` pins it, since no other test here would fail if a
+    per-call sort came back.
+- **`get_file_context` answered a Windows path with silence.** On a POSIX server
+  `filepath.IsAbs` says no to `C:\repo\src\a.go`, so nothing strips the drive letter and
+  the lookup found no id -- reported as an empty result, which reads as "that file is not
+  indexed" when the real problem is that the path describes a different machine than the
+  one that indexed the graph. The drive element is now named in an error instead.
+  The path is still not translated: guessing at foreign path syntax is how a lookup starts
+  matching the wrong file rather than no file. Matched on a letter, a colon and a
+  separator, which rejects a POSIX path whose first segment is literally named `C:` --
+  a deliberate trade, since a directory named for a drive letter is far rarer than a
+  Windows path arriving here, and the cost is a message rather than a wrong answer.
+  - The guard runs **before** `path.Clean`, which otherwise deletes the prefix it is
+    looking for. `Clean` has no concept of a volume name, so a `..` straight after the
+    drive root consumes it: `Clean("C:/../src/kglib/search.go")` is
+    `"src/kglib/search.go"`, which does not merely lose the evidence but names a real
+    indexed file -- the caller would have received a confident answer about a local file
+    for a path describing another machine. Checked in `NormalizeFilePath`, the one
+    chokepoint every path crosses, because `ResolveFilePath` normalizes before
+    `GetFileContext` is reached and a check downstream of it would inspect an
+    already-cleaned path. Ordinary interior `..` still resolves as before.
+  - Matched per **element**, not per position: no element of the path may be a bare drive
+    letter. Keying on offset 0 was defeated by anything preceding the drive --
+    `"./C:/../foo"` and `"a/../C:/../foo"` both clean to `"foo"`, since `..` consumes
+    whatever precedes it, drive letters included -- and a leading `"./"` is input this
+    very function documents as expected. Position is the wrong key when the
+    transformation being guarded against reorders and deletes elements; element identity
+    survives it. Both separators are split on, because a Windows path reaching a POSIX
+    server contains no `/` at all. This widens the trade to any directory literally named
+    `C:`, `"src/C:/x"` included, on the same reasoning.
+  - Checked at **every exported entry point, on the raw string**, rather than at one
+    nominated chokepoint. `ResolveFilePath` guards ahead of `filepath.Rel`, which cleans
+    both its arguments as its first step, so for an absolute input the drive was
+    structurally gone before `NormalizeFilePath` ran:
+    `Rel("/root", "/root/C:/../src/kglib/search.go")` is `"src/kglib/search.go"`, a real
+    indexed file. Three cleaning primitives ate this evidence in turn -- `path.Clean`
+    twice and `filepath.Rel` once -- which is the rule: any path primitive upstream of
+    the check can delete what it looks for. One test now covers every entry point
+    against every input family, so a fourth primitive fails it rather than needing to be
+    found. Ordinary absolute paths, the case this resolution exists for, keep resolving.
+  - Separator conversion is **unconditional**, not host-dependent. `filepath.ToSlash`
+    converts the *local* separator, so on a POSIX host -- the case every one of these
+    comments describes -- it does nothing, and `path.Clean` has no notion of `\` either.
+    A Windows *relative* path therefore survived whole as one opaque element:
+    `"src\kglib\search.go"` matched no id and was answered with no entities and no
+    error, for a path naming a real indexed file. It carries no drive letter, which is
+    why every test here missed it. Such a path now resolves to the file the caller
+    meant, which beats refusing it; a drive-bearing one is still refused, since a drive
+    names a machine and no separator fixing makes it local.
+  - A **UNC root** (`\\fileserver\repo\a.go`) is refused too, checked before `path.Clean`.
+    This family was the worst-behaved, and unconditional separator conversion is what made
+    it so: the input becomes `//fileserver/repo/a.go`, `Clean` collapses the doubled
+    separator, and the leading slash is trimmed as an absolute marker -- leaving
+    `fileserver/repo/a.go`, an ordinary-looking relative path with the host silently
+    demoted to a directory. Every other family merely failed to match; this one
+    fabricates a plausible path, so it is the only one that could match the **wrong**
+    file rather than none, which a repository with a top-level directory sharing the
+    host's name demonstrates. Only a *leading* double separator is a UNC root; an
+    interior one still resolves.
+  - **Exactly two** leading separators, at that -- the one place in this family where the
+    guard itself was the defect rather than a cleaning primitive. POSIX reserves a leading
+    `//` as implementation-defined and nothing more: a run of three or more is specified
+    to mean a single slash, which is also what `Clean`'s separator-collapsing rule does
+    with it. The check tested `HasPrefix(p, "//")`, true of every longer run too, so
+    `///Users/someone/project/src/kglib/search.go` -- an ordinary absolute path carrying
+    one redundant slash, the kind naive joining (`"/" + absPath`, or a trailing-slash root
+    joined to a leading-slash path) produces -- was refused as `\\Users` instead of being
+    resolved to the real file by `filepath.Rel`. This one inverts the family's usual
+    failure: the other six were too permissive and answered about the wrong file or no
+    file, where this was too strict and refused a file it could have found. A threshold
+    that claims a bound in its own comment is worth testing at the bound, from both sides:
+    the regression test asserts that three and four leading slashes resolve *and* that two
+    are still refused, so neither widening the check back nor deleting it passes.
+
 - **`get_file_context` never looked at a file.** The handler read its `file` argument
   and passed it to `ListEntities`, whose second parameter is an entity **type**. Both
   are strings, so the wrong one type-checked and nothing failed. A real path matched no
