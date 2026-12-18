@@ -3,6 +3,7 @@ package kglib
 import (
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -176,10 +177,58 @@ func TestNormalizeFilePath(t *testing.T) {
 		"  src/a.go  ":          "src/a.go",
 		"":                      "",
 		"   ":                   "",
+		// Interior "." and ".." segments. An id holds a clean path, so leaving
+		// these in place would answer a valid path with silence -- the same
+		// shape as the defect this file fixes, by a rarer route.
+		"src/kglib/../kglib/search.go": "src/kglib/search.go",
+		"src/./kglib/search.go":        "src/kglib/search.go",
+		"./src/kglib/./search.go":      "src/kglib/search.go",
+		"/src/../src/a.go":             "src/a.go",
+		// Cleans to ".", which names the project root rather than any file.
+		".":   "",
+		"./":  "",
+		"/":   "",
+		"/..": "",
 	}
 	for in, want := range cases {
 		if got := NormalizeFilePath(in); got != want {
 			t.Errorf("NormalizeFilePath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A path that climbs out of the repo cannot match any id, since no id holds
+// "..". It must stay unmatched rather than be cleaned into something that does.
+func TestNormalizeFilePathKeepsAnEscapingPathUnmatchable(t *testing.T) {
+	for _, in := range []string{"../outside.go", "../../etc/passwd", "src/../../outside.go"} {
+		got := NormalizeFilePath(in)
+		if !strings.HasPrefix(got, "..") {
+			t.Errorf("NormalizeFilePath(%q) = %q, which no longer escapes; it must not be rewritten into a matchable path", in, got)
+		}
+	}
+}
+
+// The cleaning has to reach the store, not just the helper: a path with an
+// interior ".." must find the file it names.
+func TestGetFileContextResolvesInteriorSegments(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, []string{"fmt"})
+
+	for _, in := range []string{
+		"src/kglib/search.go",
+		"src/kglib/../kglib/search.go",
+		"./src/kglib/search.go",
+		"src/./kglib/search.go",
+	} {
+		got, err := store.GetFileContext("proj1", in)
+		if err != nil {
+			t.Fatalf("GetFileContext(%q): %v", in, err)
+		}
+		if !entityIDSet(got)["function:src/kglib/search.go:HybridSearch"] {
+			t.Errorf("GetFileContext(%q) found nothing; got %v", in, entityIDSet(got))
 		}
 	}
 }

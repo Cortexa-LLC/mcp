@@ -2,6 +2,7 @@ package kglib
 
 import (
 	"fmt"
+	"path"
 	"path/filepath"
 	"strings"
 )
@@ -24,14 +25,14 @@ import (
 // every file that imports it, and carries no path to match. BELONGS_TO is
 // deliberately left out; it points at the module the file is part of, which is
 // context about the file rather than content of it.
-func (s *Store) GetFileContext(projectID, path string) ([]*Entity, error) {
-	path = NormalizeFilePath(path)
-	if path == "" {
+func (s *Store) GetFileContext(projectID, filePath string) ([]*Entity, error) {
+	filePath = NormalizeFilePath(filePath)
+	if filePath == "" {
 		return nil, fmt.Errorf("file path is empty")
 	}
 
 	// The file node's own id, as the indexer writes it.
-	fileID := "file:" + path
+	fileID := "file:" + filePath
 
 	result, err := s.QueryParams(`
 		MATCH (f:Entity)-[:CONTAINS|IMPORTS]->(e:Entity)
@@ -69,16 +70,30 @@ func (s *Store) GetFileContext(projectID, path string) ([]*Entity, error) {
 // answer to a perfectly good path is an empty list. A leading "./" is the other
 // shape that reaches here, from shell completion.
 //
+// Interior "." and ".." segments are resolved too. An id holds a clean path, so
+// "src/kglib/../kglib/search.go" would match nothing and be reported as an
+// unindexed file — a valid input answered with silence, which is the shape of
+// the defect this file exists to fix, just reached by a rarer input.
+//
+// Cleaning runs on the slash form via path.Clean rather than filepath.Clean,
+// which on Windows would hand back backslashes and so never match an id.
+//
 // It cannot strip a repo root it has not been told about; ResolveFilePath does
 // that. This handles the forms that need no knowledge of where the repo is.
-func NormalizeFilePath(path string) string {
-	path = strings.TrimSpace(path)
-	if path == "" {
+func NormalizeFilePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
 		return ""
 	}
-	path = filepath.ToSlash(path)
-	path = strings.TrimPrefix(path, "./")
-	return strings.TrimPrefix(path, "/")
+	p = path.Clean(filepath.ToSlash(p))
+	p = strings.TrimPrefix(p, "/")
+	// Clean turns "." and "./" into ".", which names the project root rather
+	// than any file: no id can match it, and returning it would read as a real
+	// path downstream.
+	if p == "." {
+		return ""
+	}
+	return p
 }
 
 // ResolveFilePath makes path relative to projectRoot when it points inside it,
@@ -88,16 +103,24 @@ func NormalizeFilePath(path string) string {
 // lies outside it: a path from another tree is wrong rather than
 // reinterpretable, and silently rewriting it into something that happens to
 // match an entity would be worse than finding nothing.
-func ResolveFilePath(projectRoot, path string) string {
-	path = strings.TrimSpace(path)
-	if path == "" {
+//
+// Absoluteness is decided by the GOOS this server runs on, so a Windows-style
+// path ("C:\repo\src\a.go") reaching a POSIX server is not recognised as
+// absolute and keeps its drive letter; it then matches no id and reads as an
+// unindexed file. Accepted rather than handled: the path would have to have
+// come from a different machine than the graph it is being asked about, and
+// guessing at foreign path syntax is how a lookup starts matching the wrong
+// file instead of no file.
+func ResolveFilePath(projectRoot, p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
 		return ""
 	}
-	if projectRoot != "" && filepath.IsAbs(path) {
-		if rel, err := filepath.Rel(projectRoot, path); err == nil &&
+	if projectRoot != "" && filepath.IsAbs(p) {
+		if rel, err := filepath.Rel(projectRoot, p); err == nil &&
 			rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			path = rel
+			p = rel
 		}
 	}
-	return NormalizeFilePath(path)
+	return NormalizeFilePath(p)
 }
