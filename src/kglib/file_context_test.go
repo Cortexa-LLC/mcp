@@ -496,3 +496,70 @@ func TestOrdinaryAbsolutePathStillResolves(t *testing.T) {
 		}
 	}
 }
+
+// The fourth input family, and the one every test above missed: a Windows RELATIVE
+// path, with no drive letter to trip the drive check.
+//
+// filepath.ToSlash converts the LOCAL separator, so on a POSIX host it does nothing,
+// and the "path" package does not treat "\" as a separator either -- so the whole
+// backslash string survived as one opaque element, matched no id, and was answered
+// with no entities and no error. Silence, for a path naming a real indexed file.
+//
+// Resolving it beats refusing it: the caller gets the file they meant.
+func TestBackslashPathWithoutDriveResolves(t *testing.T) {
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, []string{"fmt"})
+
+	for _, in := range []string{
+		`src\kglib\search.go`,
+		`src\kglib\..\kglib\search.go`,
+		`.\src\kglib\search.go`,
+	} {
+		got, err := store.GetFileContext("proj1", in)
+		if err != nil {
+			t.Fatalf("GetFileContext(%q): %v", in, err)
+		}
+		if !entityIDSet(got)["function:src/kglib/search.go:HybridSearch"] {
+			t.Errorf("GetFileContext(%q) found nothing; a Windows relative path must reach the file it names, got %v",
+				in, entityIDSet(got))
+		}
+	}
+}
+
+func TestToSlashAnyHostConvertsRegardlessOfHost(t *testing.T) {
+	cases := map[string]string{
+		`src\kglib\search.go`: "src/kglib/search.go",
+		`\repo\src\a.go`:      "/repo/src/a.go",
+		"src/kglib/search.go": "src/kglib/search.go",
+		`C:\repo\a.go`:        "C:/repo/a.go",
+		`mixed/sep\here.go`:   "mixed/sep/here.go",
+	}
+	for in, want := range cases {
+		if got := toSlashAnyHost(in); got != want {
+			t.Errorf("toSlashAnyHost(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A drive-bearing backslash path must still be REFUSED rather than translated: the
+// drive names a machine, which no amount of separator fixing makes local.
+func TestBackslashPathWithDriveIsStillRefused(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a drive element is ordinary on Windows")
+	}
+	store := setupTestStore(t)
+	defer store.Close()
+
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+
+	for _, in := range []string{`C:\repo\src\kglib\search.go`, `C:\..\src\kglib\search.go`} {
+		if got, err := store.GetFileContext("proj1", in); err == nil {
+			t.Errorf("GetFileContext(%q) answered with %d entities; a drive element must still be refused after separator conversion",
+				in, len(got))
+		}
+	}
+}

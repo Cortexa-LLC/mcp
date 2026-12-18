@@ -115,7 +115,7 @@ func NormalizeFilePath(p string) string {
 	if p == "" {
 		return ""
 	}
-	p = filepath.ToSlash(p)
+	p = toSlashAnyHost(p)
 	if _, foreign := foreignWindowsPath(p); foreign {
 		return p
 	}
@@ -162,7 +162,7 @@ func ResolveFilePath(projectRoot, p string) string {
 	if p == "" {
 		return ""
 	}
-	if _, foreign := foreignWindowsPath(filepath.ToSlash(p)); foreign {
+	if _, foreign := foreignWindowsPath(toSlashAnyHost(p)); foreign {
 		return NormalizeFilePath(p)
 	}
 	if projectRoot != "" && filepath.IsAbs(p) {
@@ -219,4 +219,29 @@ func foreignWindowsPath(p string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// toSlashAnyHost converts Windows separators to "/" whatever this server runs on.
+//
+// filepath.ToSlash, which this used to call, converts the LOCAL separator -- so on a
+// POSIX host, where the separator is already "/", it does nothing at all. A Windows
+// client's relative path therefore arrived with its backslashes intact, and because the
+// "path" package has no notion of "\\" as a separator, path.Clean treated the whole
+// string as one opaque element: "src\\kglib\\search.go" stayed exactly that, matched no
+// id (the graph holds "file:src/kglib/search.go"), and GetFileContext returned no
+// entities and no error. Silence, for a path that names a real indexed file -- the
+// defect this file exists to remove, reached by the one input family every test here
+// had missed, because they all carried a drive letter and this one has none.
+//
+// So the separator conversion has to be unconditional rather than host-dependent: the
+// graph's ids are the target form, and the host the query happens to arrive on says
+// nothing about the form the caller typed.
+//
+// The cost is a POSIX filename containing a literal backslash, which becomes
+// unreachable through this tool. Same trade as the drive-letter check above, for the
+// same reason: such a name is pathological, a Windows client is not, and here the
+// outcome is better than a message -- "src\\kglib\\search.go" now resolves to the file
+// the caller meant instead of being refused.
+func toSlashAnyHost(p string) string {
+	return strings.ReplaceAll(p, "\\", "/")
 }

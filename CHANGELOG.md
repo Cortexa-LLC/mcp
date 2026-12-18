@@ -111,6 +111,15 @@ are detailed under Changed below:
     the check can delete what it looks for. One test now covers every entry point
     against every input family, so a fourth primitive fails it rather than needing to be
     found. Ordinary absolute paths, the case this resolution exists for, keep resolving.
+  - Separator conversion is **unconditional**, not host-dependent. `filepath.ToSlash`
+    converts the *local* separator, so on a POSIX host -- the case every one of these
+    comments describes -- it does nothing, and `path.Clean` has no notion of `\` either.
+    A Windows *relative* path therefore survived whole as one opaque element:
+    `"src\kglib\search.go"` matched no id and was answered with no entities and no
+    error, for a path naming a real indexed file. It carries no drive letter, which is
+    why every test here missed it. Such a path now resolves to the file the caller
+    meant, which beats refusing it; a drive-bearing one is still refused, since a drive
+    names a machine and no separator fixing makes it local.
 
 - **`get_file_context` never looked at a file.** The handler read its `file` argument
   and passed it to `ListEntities`, whose second parameter is an entity **type**. Both
