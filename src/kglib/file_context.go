@@ -220,6 +220,13 @@ func ResolveFilePath(projectRoot, p string) string {
 // ordinary POSIX absolute path. Same string, different dialect, different
 // answer. There is no chokepoint; every exported entry point classifies its own
 // raw input.
+//
+// So this runs up to twice for one call -- ResolveFilePath classifies, then the
+// NormalizeFilePath it delegates to classifies again. That is the design, not an
+// oversight, and it is cheap: classifyPath is one pass over a path-length string
+// plus the FieldsFunc slice it splits into, against a graph query. Collapsing
+// the second call is exactly how the chokepoint assumption comes back, so if a
+// profiling pass ever questions it, hoist the KIND rather than dropping a check.
 func foreignWindowsPath(p string) (string, bool) {
 	kind, what := classifyPath(p)
 	if !unresolvableHere(kind) {

@@ -84,6 +84,13 @@ const (
 // earlier test pinned the literal word "drive" from a message and broke as soon
 // as that message grew to cover a second kind. Callers assert that the element
 // is named; the wording around it stays free to change.
+//
+// It carries its own article, because its only caller splices it into
+// "it names %s": "a Windows drive element (\"C:\")" reads there, where
+// "Windows drive element \"C:\"" does not. The article belongs on the
+// descriptor rather than in the format string -- foreignWindowsPath's fallback
+// descriptor supplies its own too, and a format string cannot know which kind
+// it is about.
 func classifyPath(raw string) (pathKind, string) {
 	p := strings.TrimSpace(raw)
 	if p == "" {
@@ -95,7 +102,7 @@ func classifyPath(raw string) (pathKind, string) {
 	// drive it carries.
 	for _, elem := range strings.FieldsFunc(p, isAnySeparator) {
 		if isDriveElement(elem) {
-			return pathWindowsDrive, `Windows drive element "` + elem + `"`
+			return pathWindowsDrive, `a Windows drive element ("` + elem + `")`
 		}
 	}
 
@@ -121,9 +128,9 @@ func classifyPath(raw string) (pathKind, string) {
 		if fields := strings.FieldsFunc(p, isAnySeparator); len(fields) > 0 {
 			host = fields[0]
 		}
-		return pathWindowsUNC, `Windows network root "\\` + host + `"`
+		return pathWindowsUNC, `a Windows network root ("\\` + host + `")`
 	case lead > 0 && p[0] == '\\':
-		return pathWindowsRoot, `Windows drive-relative root "\"`
+		return pathWindowsRoot, `a Windows drive-relative root ("\")`
 	case lead > 0:
 		return pathPOSIXRoot, ""
 	default:
