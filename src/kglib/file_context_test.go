@@ -248,15 +248,28 @@ func TestResolveFilePathStripsTheProjectRoot(t *testing.T) {
 	if got := ResolveFilePath(root, "src/kglib/search.go"); got != "src/kglib/search.go" {
 		t.Errorf("a relative path should pass through, got %q", got)
 	}
-	// A path outside the project is wrong rather than reinterpretable:
-	// rewriting it into "../.."-relative junk, or into something that happens
-	// to match, would both be worse than finding nothing.
+	// A path outside the project is wrong rather than reinterpretable: rewriting
+	// it into "../.."-relative junk, or into something that happens to match,
+	// would both be worse than finding nothing.
+	//
+	// This assertion used to contradict the sentence above it. It required
+	// ResolveFilePath(root, "/etc/passwd") == "etc/passwd" -- exactly the
+	// "something that happens to match" just called worse than nothing -- because
+	// the ".." guard below declines to rewrite the path and then
+	// NormalizeFilePath's unconditional TrimPrefix rewrote it anyway. Whoever
+	// wrote it was reasoning about the "../.." half and did not notice the trim
+	// doing the other half. The path is now returned AS GIVEN, root marker
+	// included, which is what lets GetFileContext name it rather than answering
+	// about a top-level "etc/".
 	outside := "/etc/passwd"
-	if got := ResolveFilePath(root, outside); got != "etc/passwd" {
-		t.Errorf("a path outside the project = %q; it must not be rewritten relative to the root", got)
+	if got := ResolveFilePath(root, outside); got != outside {
+		t.Errorf("a path outside the project = %q, want it unchanged as %q; trimming the root marker is what let it match an in-project lookalike", got, outside)
 	}
-	if got := ResolveFilePath("", "/Users/me/Projects/mcp/src/a.go"); got != "Users/me/Projects/mcp/src/a.go" {
-		t.Errorf("with no project root the path cannot be stripped, got %q", got)
+	// Same rule where the root is unknown rather than known-not-to-contain it.
+	// "Inside the project" is unestablished either way, and only an established
+	// containment licenses stripping the marker.
+	if got := ResolveFilePath("", "/Users/me/Projects/mcp/src/a.go"); got != "/Users/me/Projects/mcp/src/a.go" {
+		t.Errorf("with no project root there is nothing to measure containment against, so the path must come back unchanged, got %q", got)
 	}
 }
 

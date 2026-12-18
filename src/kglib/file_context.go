@@ -41,6 +41,32 @@ func (s *Store) GetFileContext(projectID, filePath string) ([]*Entity, error) {
 		return nil, fmt.Errorf("file path %q cannot be resolved here: it names %s; pass a path relative to the project root, as the indexer records them",
 			filePath, foreign)
 	}
+	// A path rooted in this server's OWN filesystem is refused for the same
+	// reason, one step further in. Every file id the indexer writes is relative
+	// to the project root, so a rooted path matches no id as written -- and what
+	// happened instead was worse than a miss: NormalizeFilePath trims the leading
+	// separator unconditionally, so "/etc/passwd" reached the query as
+	// "etc/passwd" and a repository with a top-level "etc/" answered about a file
+	// nobody asked for. The guard that refuses to rewrite an out-of-tree path
+	// (ResolveFilePath's ".." test) was immediately followed by the line that
+	// rewrote it anyway.
+	//
+	// GetFileContext cannot tell an in-project root from an out-of-project one:
+	// it has no projectRoot to measure against. ResolveFilePath does, and strips
+	// the root from the paths that are inside it, so a rooted path arriving here
+	// is one of exactly two things -- one ResolveFilePath declined to strip
+	// because it lies outside the project, or one that never went through
+	// ResolveFilePath at all. Neither can be shown to name a file in this graph,
+	// and the caller can act on being told that; it cannot act on a lookalike.
+	//
+	// classifyPath, not filepath.IsAbs: absoluteness-per-GOOS is what let the
+	// Windows dialects through, and this check must not re-learn that mistake.
+	// It is reached only for the dialects foreignWindowsPath left alone, which
+	// off Windows means pathPOSIXRoot and on Windows means any rooted form.
+	if kind, _ := classifyPath(filePath); kind != pathRelative {
+		return nil, fmt.Errorf("file path %q cannot be resolved here: it names a location outside this project; pass a path relative to the project root, as the indexer records them",
+			filePath)
+	}
 	// Normalized here as well as in ResolveFilePath, which the MCP handler calls
 	// first. Deliberate, not redundant: NormalizeFilePath is idempotent, and
 	// this is the only normalization a direct caller of GetFileContext gets --
@@ -183,11 +209,28 @@ func ResolveFilePath(projectRoot, p string) string {
 	if _, foreign := foreignWindowsPath(p); foreign {
 		return NormalizeFilePath(p)
 	}
-	if projectRoot != "" && filepath.IsAbs(p) {
-		if rel, err := filepath.Rel(projectRoot, p); err == nil &&
-			rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			p = rel
+	if filepath.IsAbs(p) {
+		// Rooted in this server's filesystem. It resolves only if it can be shown
+		// to lie INSIDE the project; otherwise it is returned unchanged -- still
+		// rooted -- so that GetFileContext names it rather than NormalizeFilePath
+		// trimming the root marker off and turning "/etc/passwd" into the
+		// project-relative "etc/passwd".
+		//
+		// Both failing shapes return the path as given, including the one where
+		// there is no projectRoot to measure against. An unknown root is not the
+		// same as a root the path sits under: with nothing to compare, "inside the
+		// project" is unestablished, and trimming on an unestablished premise is
+		// precisely the laundering being removed here. In this binary the root is
+		// always known (findProjectRoot falls back to the working directory), so
+		// that branch is reachable only by a direct library caller.
+		if projectRoot == "" {
+			return p
 		}
+		rel, err := filepath.Rel(projectRoot, p)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return p
+		}
+		p = rel
 	}
 	return NormalizeFilePath(p)
 }

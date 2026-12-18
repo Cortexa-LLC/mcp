@@ -112,6 +112,43 @@ are detailed under Changed below:
     `\weird` in the repository root -- which is refused rather than looked up. Same trade
     as the drive-element check, for the same reason.
 
+- **An absolute path outside the project was answered with an in-project lookalike.**
+  The eighth member of the same family and the first reachable with no Windows dialect
+  involved: `ResolveFilePath("/Users/me/project", "/etc/passwd")` returned
+  `etc/passwd`, so a repository with a top-level `etc/` answered about a file nobody
+  asked for. `ResolveFilePath`'s own guard declines to rewrite such a path -- `filepath.Rel`
+  returns `../../../etc/passwd` with a **nil** error, so the error check catches nothing
+  and the `..` test is what refuses it -- and then `NormalizeFilePath`'s unconditional
+  `strings.TrimPrefix(p, "/")` rewrote it anyway, one function later. A guard and its
+  undoing, four lines apart.
+  - `ResolveFilePath` now returns such a path **as given**, root marker intact, and
+    `GetFileContext` refuses any still-rooted path by name. The refusal is split that way
+    because only `ResolveFilePath` holds a `projectRoot` to measure containment against;
+    `GetFileContext` cannot tell an in-project root from an out-of-project one, so it
+    refuses every rooted path and says so. That is not a narrowing — the MCP handler calls
+    `ResolveFilePath` first, which strips the root from the paths that are inside the
+    project.
+  - A path is refused for being **rooted**, never for its letters. `etc/config.go` is an
+    ordinary file in a repository and still resolves; only `/etc/config.go` names
+    somewhere else. Pinned from both sides, and mutation-checked in three directions:
+    restoring the trim in `ResolveFilePath` returns the decoy, deleting the
+    `GetFileContext` check returns the decoy by the other route, and keying the refusal on
+    the path's contents instead of its root marker breaks the legitimate relative form.
+  - An **unknown** project root is now treated like a root known not to contain the path:
+    both come back unchanged. With nothing to compare against, "inside the project" is
+    unestablished, and trimming on an unestablished premise is the laundering itself. In
+    this binary the root is always known (`findProjectRoot` falls back to the working
+    directory), so that branch is reachable only by a direct library caller.
+  - A test was pinning the bug. `TestResolveFilePathStripsTheProjectRoot` asserted
+    `== "etc/passwd"` directly beneath a comment saying that rewriting such a path "into
+    something that happens to match would be worse than finding nothing" -- the assertion
+    required exactly what the comment called worse. Whoever wrote it was reasoning about
+    the `../..` half and did not notice the trim doing the other half.
+  - Unchanged on Windows, where neither a POSIX root nor a drive-relative root is
+    `filepath.IsAbs` (`volumeNameLen` is 0 for both), so `filepath.Rel` never runs for
+    them and only the leading separator is trimmed. That residue is documented on
+    `path_policy_windows.go` and is not addressed here.
+
 - **A tool call with more than one bad argument reported a different one each run.**
   `validateArguments` ranged over the arguments map directly, and Go randomizes map
   iteration, so the same malformed call produced different messages on different runs: a
