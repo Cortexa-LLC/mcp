@@ -486,7 +486,12 @@ func (idx *Indexer) Index() (*IndexStats, error) {
 		// through `path`, the absolute walk path, which keeps its host form.
 		// The two filters this feeds both want slashes anyway: gitignore
 		// patterns are slash-separated by specification, and ShouldIncludePath
-		// already calls ToSlash on its own argument.
+		// is from here on handed a slash-form relPath unconditionally. Note
+		// that it does NOT normalise its own argument -- only matchesModulePath
+		// does, inside the `modules/` branch, while the Exclude and Include
+		// loops call filepath.Match on whatever they were given -- so handing
+		// it slashes is itself what makes its matching more correct on Windows,
+		// not merely redundant with something the callee already did.
 		relPath = filepath.ToSlash(relPath)
 
 		if info.IsDir() {
