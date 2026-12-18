@@ -17,8 +17,11 @@ fix under Fixed. One `kg index` rewrites every code-derived id; hand-written kno
 untouched, being keyed by UUID rather than by path. Application-log entities (`log:`) are
 not code-derived and so are not rewritten, but the re-index no longer duplicates them: the
 idempotency guard now compares separator-normalised keys, so a backslash-keyed `log:` name
-written before this release still matches its file. Graphs indexed anywhere else are
-unaffected, their ids having always been slash-separated.
+written before this release still matches its file. One consequence reaches POSIX hosts
+too, where a backslash is a legal filename character: a log file literally named
+`a\b.log` now keys the same as one at `a/b.log`, so a project holding both spellings at
+once would index only the first. Graphs indexed anywhere else are otherwise unaffected,
+their ids having always been slash-separated.
 
 Nothing else here needs a migration. The storage schema, the embed text recipe (still 3)
 and the Kuzu dependency are all unchanged, so there is no `kg migrate` and no

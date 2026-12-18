@@ -19,35 +19,15 @@ import (
 // everywhere else they read "file:src/pkg/thing.go". A fixture whose only source
 // file is "main.go" at the root has no separator in any path it produces, so it
 // cannot tell the two apart and the Windows CI job passed throughout.
+//
+// The nesting is the whole point of this fixture: keep "src/pkg/thing.go"
+// nested in anything that touches it, or the blind spot comes back silently.
 func nestedTestEnv(t *testing.T) (map[string]mcp.ToolHandler, string) {
 	t.Helper()
-	root := t.TempDir()
-	aiDir := filepath.Join(root, ".ai")
-	if err := os.MkdirAll(aiDir, 0755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	pkgDir := filepath.Join(root, "src", "pkg")
-	if err := os.MkdirAll(pkgDir, 0755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(pkgDir, "thing.go"),
-		[]byte("package pkg\n\nimport \"fmt\"\n\ntype Thing struct{}\n\nfunc Make() Thing { fmt.Print(); return Thing{} }\n"), 0644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "main.go"),
-		[]byte("package main\n\nfunc Run() {}\n"), 0644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-
-	dbPath := filepath.Join(aiDir, "knowledge.db")
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("OpenStore: %v", err)
-	}
-	store.Close()
-
-	_, handlers := buildTools(aiDir, nil, "testproj", root, PersonalConfig{})
-	return handlers, dbPath
+	return mcpTestEnv(t, srcFile{
+		rel:  "src/pkg/thing.go",
+		body: "package pkg\n\nimport \"fmt\"\n\ntype Thing struct{}\n\nfunc Make() Thing { fmt.Print(); return Thing{} }\n",
+	})
 }
 
 // Every id the indexer writes must be slash-separated, whatever host indexed it.

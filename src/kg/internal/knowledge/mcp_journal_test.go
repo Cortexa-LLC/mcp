@@ -11,10 +11,25 @@ import (
 	"github.com/cortexa-llc/mcp/kglib"
 )
 
+// srcFile is one source file to place in a fixture project. rel is always
+// written slash-separated, whatever host runs the test, and is converted to the
+// host's form on the way to disk -- a fixture that spelled its own paths with
+// the host separator could not describe a nested layout portably, which is the
+// property several tests here depend on.
+type srcFile struct {
+	rel  string
+	body string
+}
+
 // mcpTestEnv builds the real MCP handler map against a temporary project, and
 // returns the handlers alongside the database path so the journal beside it can
 // be inspected.
-func mcpTestEnv(t *testing.T) (map[string]mcp.ToolHandler, string) {
+//
+// Callers may pass extra source files. Anything nested belongs here rather than
+// in a parallel copy of this scaffolding: the fixture's shape is load-bearing
+// for the id-canonicalisation tests (see nestedTestEnv), so there should be one
+// place where it is built.
+func mcpTestEnv(t *testing.T, extra ...srcFile) (map[string]mcp.ToolHandler, string) {
 	t.Helper()
 	root := t.TempDir()
 	aiDir := filepath.Join(root, ".ai")
@@ -25,6 +40,15 @@ func mcpTestEnv(t *testing.T) (map[string]mcp.ToolHandler, string) {
 	if err := os.WriteFile(filepath.Join(root, "main.go"),
 		[]byte("package main\n\nfunc Run() {}\n"), 0644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
+	}
+	for _, f := range extra {
+		abs := filepath.Join(root, filepath.FromSlash(f.rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0755); err != nil {
+			t.Fatalf("MkdirAll %s: %v", filepath.Dir(abs), err)
+		}
+		if err := os.WriteFile(abs, []byte(f.body), 0644); err != nil {
+			t.Fatalf("WriteFile %s: %v", abs, err)
+		}
 	}
 
 	dbPath := filepath.Join(aiDir, "knowledge.db")
