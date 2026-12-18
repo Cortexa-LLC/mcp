@@ -101,6 +101,19 @@ func classifyPath(raw string) (pathKind, string) {
 
 	lead := leadingSeparators(p)
 	switch {
+	// The COUNT decides, and it is tested before the first byte's spelling. So a
+	// mixed pair -- "/\Users\x" or "\/Users/x" -- is a network root in either
+	// spelling, not a drive-relative root with a stray slash in front of it.
+	//
+	// Deliberate, and the one boundary in this file whose answer is a judgement
+	// rather than a fact. Both orderings are refused off Windows and resolved on
+	// it whichever kind they land in -- pathWindowsUNC and pathWindowsRoot have
+	// identical policy in both path_policy files -- so only the DESCRIPTOR
+	// differs, and keying on the count keeps "//host/share" and "\\host\share"
+	// answering alike, which element identity would not. The cost is that a
+	// POSIX file literally named "\Users\x" at the root is reported as a network
+	// root: the same pathological-filename trade already written down on
+	// unresolvableHere in path_policy_posix.go, reached by a rarer spelling.
 	case lead == 2:
 		// The host is the first element after the root, and it is what makes the
 		// path foreign: it names a machine on the network.

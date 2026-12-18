@@ -82,3 +82,45 @@ func TestDriveCheckLeavesOrdinaryNamesAlone(t *testing.T) {
 		}
 	}
 }
+
+// The mixed-separator boundary, which is the one classification in this file
+// decided by a judgement rather than by a fact about the string, and so the one
+// that needed pinning rather than merely documenting.
+//
+// A two-separator lead is a network root in EVERY spelling, mixed pairs
+// included, because classifyPath tests the leading-separator count before it
+// looks at the first byte. Pinned from both sides: a lead of one is still a root
+// in its own dialect however the REMAINDER is separated, so it is only the
+// leading run that decides, and a mixed remainder must not drag a path into the
+// UNC case.
+func TestClassifyPathMixedSeparatorBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want pathKind
+	}{
+		// Exactly two, mixed either way round.
+		{`/\Users\someone\x.go`, pathWindowsUNC},
+		{`\/Users/someone/x.go`, pathWindowsUNC},
+		// One separator: the leading run decides, and a mixed remainder does not
+		// promote it. Without this half the test would still pass if the UNC case
+		// were widened to "contains both separators".
+		{`/Users\someone\x.go`, pathPOSIXRoot},
+		{`\Users/someone/x.go`, pathWindowsRoot},
+		// Three, mixed: not two, so it falls to the first byte's dialect -- the
+		// other side of the count rule.
+		{`//\Users\someone\x.go`, pathPOSIXRoot},
+		{`\\/Users/someone/x.go`, pathWindowsRoot},
+	} {
+		if got, _ := classifyPath(tc.in); got != tc.want {
+			t.Errorf("classifyPath(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+
+	// The descriptor for a mixed pair names the host element, not the separator
+	// spelling: the element is what a caller has to change.
+	for _, in := range []string{`/\fileserver\repo\a.go`, `\/fileserver/repo/a.go`} {
+		if _, what := classifyPath(in); !strings.Contains(what, "fileserver") {
+			t.Errorf("classifyPath(%q) descriptor %q does not name the host element", in, what)
+		}
+	}
+}

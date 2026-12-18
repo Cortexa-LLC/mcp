@@ -26,33 +26,30 @@ import (
 // deliberately left out; it points at the module the file is part of, which is
 // context about the file rather than content of it.
 func (s *Store) GetFileContext(projectID, filePath string) ([]*Entity, error) {
+	// A foreign path is NAMED rather than searched for: it describes a different
+	// machine than the one that indexed this graph, so answering with an empty
+	// list -- which reads as "that file is not indexed" -- is the defect this
+	// file exists to fix.
+	//
+	// On the RAW argument, ahead of NormalizeFilePath, because normalization
+	// converts separators: once converted, a Windows drive-relative root
+	// ("\src\a.go") is byte-identical to an ordinary POSIX absolute path
+	// ("/src/a.go"), which this host resolves and trims. foreignWindowsPath owns
+	// that rule and the reasons behind it; this is only the one call site where
+	// getting the order wrong is what let that dialect through.
+	if foreign, ok := foreignWindowsPath(filePath); ok {
+		return nil, fmt.Errorf("file path %q cannot be resolved here: it names %s; pass a path relative to the project root, as the indexer records them",
+			filePath, foreign)
+	}
 	// Normalized here as well as in ResolveFilePath, which the MCP handler calls
 	// first. Deliberate, not redundant: NormalizeFilePath is idempotent, and
 	// this is the only normalization a direct caller of GetFileContext gets --
 	// every test below among them. Removing it as a duplicate would leave those
 	// callers passing raw paths straight into the query.
-	// Checked on the RAW argument, ahead of NormalizeFilePath, because
-	// normalization converts separators -- and once converted, a Windows
-	// drive-relative root ("\\src\\a.go") is byte-identical to an ordinary POSIX
-	// absolute path ("/src/a.go"), which this host resolves. Checking after
-	// normalizing is what let that dialect through: it was cleaned, had its
-	// leading slash trimmed as a root-relative convenience form, and reached the
-	// query as a plausible relative path naming another machine's drive root.
-	if foreign, ok := foreignWindowsPath(filePath); ok {
-		return nil, fmt.Errorf("file path %q cannot be resolved here: it names %s; pass a path relative to the project root, as the indexer records them",
-			filePath, foreign)
-	}
 	filePath = NormalizeFilePath(filePath)
 	if filePath == "" {
 		return nil, fmt.Errorf("file path is empty")
 	}
-	// A foreign-looking path is named rather than searched for. On a POSIX
-	// server filepath.IsAbs says no to "C:\repo\src\a.go", so ResolveFilePath
-	// leaves the drive letter on and the lookup finds nothing -- a valid path
-	// from the caller's point of view, answered with silence, which is the
-	// defect this file exists to fix. The path cannot be translated: it
-	// describes a different machine than the one that indexed this graph. So
-	// say that, instead of reporting it as a file nobody has indexed.
 	// The file node's own id, as the indexer writes it.
 	fileID := "file:" + filePath
 
