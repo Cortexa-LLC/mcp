@@ -157,6 +157,17 @@ func NormalizeFilePath(p string) string {
 // here tests the raw string before calling anything, rather than one of them
 // being nominated as a chokepoint -- an earlier comment claimed exactly that
 // guarantee for NormalizeFilePath and was false for every absolute input.
+//
+// Note the blast radius that raw check carries: it runs on the WHOLE input,
+// projectRoot's own prefix included, before the root is stripped. So if a repo
+// were checked out under a directory literally named "C:" -- the pathological
+// case foreignWindowsPath already accepts as a trade for file-relative paths --
+// the refusal would cover every lookup in that project, not just the one file
+// whose path contained such an element. Still the right trade (a colon is
+// invalid in Windows directory names and vanishingly rare on POSIX, and this
+// fails loud rather than answering about the wrong file), but it is a wider
+// trade than the one documented on foreignWindowsPath, so it is written down
+// here rather than left to be rediscovered.
 func ResolveFilePath(projectRoot, p string) string {
 	p = strings.TrimSpace(p)
 	if p == "" {
@@ -223,13 +234,29 @@ func foreignWindowsPath(p string) (string, bool) {
 	// plausible path, so it is the one that could match the WRONG file rather than
 	// none.
 	//
+	// EXACTLY two, not two-or-more. POSIX reserves a leading "//" as
+	// implementation-defined and nothing else: a run of THREE or more leading
+	// slashes is specified to mean the same as a single one, and path.Clean's
+	// first documented rule collapses it accordingly. So "///Users/someone/repo/a.go"
+	// is an ordinary absolute path with a redundant slash -- the kind naive joining
+	// ("/" + absPath, or a trailing-slash root joined to a leading-slash path)
+	// produces -- and filepath.Rel resolves it to the real file. An earlier version
+	// tested only HasPrefix(p, "//"), which is true of every longer run too, so that
+	// path was refused as `\\Users`: a loud, confident error about another machine
+	// for a local file that resolves fine. The threshold now matches what the
+	// paragraph below has always claimed it was.
+	//
 	// The cost is a POSIX path beginning with exactly two slashes, which POSIX itself
 	// leaves implementation-defined and which naive string joining can produce. Such
 	// a path is refused with a message instead of being collapsed and looked up. Same
 	// trade as the rest of this file, and for the same reason: a named refusal beats
 	// a confident answer about a file the caller did not ask for.
-	if strings.HasPrefix(toSlashAnyHost(p), "//") {
-		host := strings.SplitN(strings.TrimLeft(toSlashAnyHost(p), "/"), "/", 2)[0]
+	//
+	// Converted once into a local: two calls on the same input invite the two
+	// thresholds to drift apart, which is exactly the defect being fixed here.
+	slashed := toSlashAnyHost(p)
+	if strings.HasPrefix(slashed, "//") && !strings.HasPrefix(slashed, "///") {
+		host := strings.SplitN(strings.TrimLeft(slashed, "/"), "/", 2)[0]
 		if host == "" {
 			host = "(empty)"
 		}

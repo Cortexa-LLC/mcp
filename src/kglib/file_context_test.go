@@ -632,3 +632,64 @@ func TestInteriorDoubleSeparatorStillResolves(t *testing.T) {
 		}
 	}
 }
+
+// The seventh member of the family, and the first where the GUARD is the bug
+// rather than a cleaning primitive: the UNC check refused two-or-more leading
+// slashes while its own comment claimed exactly two.
+//
+// POSIX reserves only a leading "//"; three or more is specified to mean a single
+// slash, and path.Clean collapses it that way. So "///Users/someone/project/..."
+// is an ordinary absolute path carrying one redundant slash -- what naive joining
+// produces -- and it must resolve, not be refused as another machine.
+//
+// Both sides of the threshold are asserted here. Widening the check back to
+// two-or-more breaks the resolve cases; deleting it outright breaks the refusal
+// case. A test that only checked one side would call either mistake a pass.
+func TestExtraLeadingSlashesResolveButTwoIsStillAUNCRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("UNC is resolvable on Windows")
+	}
+	store := setupTestStore(t)
+	defer store.Close()
+
+	const root = "/Users/someone/project"
+	indexedFile(t, store, "proj1", "src/kglib/search.go",
+		map[string]string{"HybridSearch": "function"}, nil)
+	// The hostile precondition: if the extra slashes were merely collapsed and the
+	// absolute path trimmed of its leading separator instead of being made relative
+	// to the root, THIS is the file that would answer. Indexing it means a regression
+	// returns the wrong file rather than nothing, which a bare "found something"
+	// assertion would wave through.
+	indexedFile(t, store, "proj1", "Users/someone/project/src/kglib/search.go",
+		map[string]string{"Decoy": "function"}, nil)
+
+	for _, in := range []string{
+		"///Users/someone/project/src/kglib/search.go",
+		"////Users/someone/project/src/kglib/search.go",
+		// Slash forms only. A backslash absolute path ("\\\\\\Users\\...") is NOT
+		// filepath.IsAbs on a POSIX host, so projectRoot is never stripped from it
+		// and it lands on the decoy -- a pre-existing consequence of this file's
+		// standing rule that absoluteness is decided by the server's GOOS, not of
+		// the UNC threshold under test here. Out of scope for this fix; asserting
+		// either answer for it would pin behaviour the reviewer did not ask for.
+	} {
+		got, err := store.GetFileContext("proj1", ResolveFilePath(root, in))
+		if err != nil {
+			t.Errorf("GetFileContext(ResolveFilePath(%q)) = %v; three or more leading slashes mean a single one, so this is an ordinary absolute path and must resolve",
+				in, err)
+			continue
+		}
+		if !entityIDSet(got)["function:src/kglib/search.go:HybridSearch"] {
+			t.Errorf("ResolveFilePath(%q) did not reach the file it names; got %v", in, entityIDSet(got))
+		}
+		if entityIDSet(got)["function:Users/someone/project/src/kglib/search.go:Decoy"] {
+			t.Errorf("ResolveFilePath(%q) matched the laundered absolute path instead of the root-relative one — the wrong file, not no file",
+				in)
+		}
+	}
+
+	// And exactly two is still a host reference, not a slash to collapse.
+	if _, err := store.GetFileContext("proj1", ResolveFilePath(root, "//Users/someone/project/src/kglib/search.go")); err == nil {
+		t.Error("exactly two leading slashes must still be refused as a UNC root; narrowing the check must not delete it")
+	}
+}

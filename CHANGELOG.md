@@ -130,6 +130,20 @@ are detailed under Changed below:
     file rather than none, which a repository with a top-level directory sharing the
     host's name demonstrates. Only a *leading* double separator is a UNC root; an
     interior one still resolves.
+  - **Exactly two** leading separators, at that -- the one place in this family where the
+    guard itself was the defect rather than a cleaning primitive. POSIX reserves a leading
+    `//` as implementation-defined and nothing more: a run of three or more is specified
+    to mean a single slash, which is also what `Clean`'s separator-collapsing rule does
+    with it. The check tested `HasPrefix(p, "//")`, true of every longer run too, so
+    `///Users/someone/project/src/kglib/search.go` -- an ordinary absolute path carrying
+    one redundant slash, the kind naive joining (`"/" + absPath`, or a trailing-slash root
+    joined to a leading-slash path) produces -- was refused as `\\Users` instead of being
+    resolved to the real file by `filepath.Rel`. This one inverts the family's usual
+    failure: the other six were too permissive and answered about the wrong file or no
+    file, where this was too strict and refused a file it could have found. A threshold
+    that claims a bound in its own comment is worth testing at the bound, from both sides:
+    the regression test asserts that three and four leading slashes resolve *and* that two
+    are still refused, so neither widening the check back nor deleting it passes.
 
 - **`get_file_context` never looked at a file.** The handler read its `file` argument
   and passed it to `ListEntities`, whose second parameter is an entity **type**. Both
