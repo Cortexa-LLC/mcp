@@ -9,6 +9,47 @@ below an install actually has.
 
 ## [Unreleased]
 
+### Upgrading
+
+Nothing here needs a graph migration. The storage schema, the embed text recipe (still
+3) and the Kuzu dependency are all unchanged, so there is no `kg migrate` and no
+`kg embed --reset` to run — and the rewritten `get_file_context` traverses `CONTAINS`
+and `IMPORTS` edges from the `file:<path>` node, which the indexer has written since
+the first kg commit. It was checked against a graph indexed by the *previous* binary,
+before any re-index, and returned that file's entities correctly.
+
+1. **Install the binary**: `make build && make install`. Where `/usr/local/bin` is
+   root-owned, unlink and copy rather than overwrite in place — a running server holds
+   the old inode, so an overwrite can fail or be silently ignored.
+2. **Check `kg version` against the installed binary, not the repo build.** They diverge
+   exactly when it matters, which is right after a build that was never installed.
+3. **Reconnect the MCP server — this is the step that gets missed.** Replacing the
+   binary does nothing for a server that is already running: it keeps executing the old
+   inode, so the old behaviour persists with no indication that an upgrade happened.
+   The symptom is a tool that still answers the way it did before — `get_file_context`
+   returning `null` for a path a fresh `kg server --stdio` answers correctly. Use `/mcp`
+   or restart the host.
+4. **Re-index only to put new code in the graph** (`kg index`), never to make the fixes
+   above work. Hand-written knowledge is restored from the journal afterwards.
+
+**What changes for callers.** MCP tool arguments are now checked against each tool's
+declared schema, so arguments that were previously ignored are errors. Every tool still
+accepts every argument it documents — verified over stdio for all of them, including
+both `index_project` forms and the personal-store tools. The exposure is a client
+passing an **undeclared** argument: it was silently dropped before, with the call still
+reporting success, and now comes back as an error naming the key. That is the fix, but
+it is visible.
+
+**Two breaking changes are easy to under-report when summarising this release.** Both
+landed earlier in this same unreleased batch rather than with the fixes above, which is
+exactly why they get dropped from an upgrade note written around the latest change. Both
+are detailed under Changed below:
+
+- `add_entity` / `add_observation` return `{"written": …, "embedding": …}` instead of a
+  bare entity or observation. Any external client parsing the old shape breaks.
+- `DefaultSearchConfig()` sets `ShapeRouting: true`, so every caller that took the
+  default gets different ranking, including both MCP search tools and the hub endpoint.
+
 ### Fixed
 
 - **`get_file_context` never looked at a file.** The handler read its `file` argument
