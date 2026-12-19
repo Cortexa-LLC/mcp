@@ -75,7 +75,9 @@ A knowledge graph for this project is available via the `kg` MCP server.
 - `kg__search_knowledge({query: "..."})` — find entities, components, prior findings.
   Unexported symbols are included and rank below exported ones; add
   `public_only: true` to see just a package's API surface.
-- `kg__get_file_context({file: "path/to/file"})` — see what's in a file before reading it
+- `kg__get_file_context({file: "path/to/file"})` — see what's in a file before reading it.
+  Give the path relative to the project root, as file ids are recorded; some rooted
+  spellings are refused rather than reinterpreted.
 - `kg__query_graph({cypher: "..."})` — trace dependencies and call chains
 
 If the KG has an answer, use it directly. Only fall back to file search if the KG
@@ -94,7 +96,7 @@ A knowledge graph for this project is available via the `kg` MCP server.
 ### Before exploring code
 Search the KG first — it may already contain the answer:
 - `kg__search_knowledge({query: "..."})` — entities, observations, prior findings
-- `kg__get_file_context({file: "..."})` — file-level entity summary
+- `kg__get_file_context({file: "..."})` — file-level entity summary, by project-relative path
 - `kg__query_graph({cypher: "..."})` — Cypher for precise dependency traversal
 
 ### While working

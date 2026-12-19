@@ -173,7 +173,6 @@ func TestNormalizeFilePath(t *testing.T) {
 	cases := map[string]string{
 		"src/kglib/search.go":   "src/kglib/search.go",
 		"./src/kglib/search.go": "src/kglib/search.go",
-		"/src/kglib/search.go":  "src/kglib/search.go",
 		"  src/a.go  ":          "src/a.go",
 		"":                      "",
 		"   ":                   "",
@@ -183,16 +182,93 @@ func TestNormalizeFilePath(t *testing.T) {
 		"src/kglib/../kglib/search.go": "src/kglib/search.go",
 		"src/./kglib/search.go":        "src/kglib/search.go",
 		"./src/kglib/./search.go":      "src/kglib/search.go",
-		"/src/../src/a.go":             "src/a.go",
 		// Cleans to ".", which names the project root rather than any file.
-		".":   "",
-		"./":  "",
-		"/":   "",
-		"/..": "",
+		".":  "",
+		"./": "",
 	}
 	for in, want := range cases {
 		if got := NormalizeFilePath(in); got != want {
 			t.Errorf("NormalizeFilePath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// The rooted-no-volume dialect -- "/src/a.go", and "/" and "/.." with it -- is
+// the one input family whose normalization depends on the HOST, so it is the
+// one family the table above cannot hold.
+//
+// The reason is a policy table, not a code path: unresolvableHere is
+// build-tagged, and on Windows it refuses pathPOSIXRoot because a leading
+// separator with no volume behind it means "the root of the CURRENT drive",
+// which is kg-process working-directory state rather than anything the request
+// carries. NormalizeFilePath consults foreignWindowsPath first and short-circuits
+// on a refused dialect, returning the string RAW -- untrimmed and unconverted --
+// so that whoever inspects it next can still see which dialect arrived. Off
+// Windows the same kind resolves, the short-circuit is not taken, and the
+// leading separator is trimmed exactly as it always was.
+//
+// Asserted on BOTH hosts rather than skipped on Windows, which was the other
+// option on the table. A skip would leave the Windows CI leg validating nothing
+// about the function whose Windows behaviour this change alters -- the same
+// blind-spot shape that let a separator defect live untested for months behind a
+// fixture whose every path was a single segment. Both expectations are written
+// out literally, neither derived from unresolvableHere: a test that asks
+// production what to expect agrees with production by construction and cannot
+// catch it changing.
+//
+// Shaped after TestWindowsPolicyRefusesTheVolumelessRoots in
+// path_dialect_lookup_test.go, which this change split out the same way.
+//
+// This is a TEST-suite host-dependence, not a production one. Both entry points
+// refuse a volumeless root before NormalizeFilePath is reached -- GetFileContext
+// via foreignWindowsPath and then its classifyPath != pathRelative check, and
+// ResolveFilePath via foreignWindowsPath -- so no caller outside this file can
+// observe the raw string being returned.
+func TestNormalizeFilePathRootedNoVolumeIsHostDependent(t *testing.T) {
+	// Trimmed: this host can place a path rooted in its own filesystem.
+	posix := map[string]string{
+		"/src/kglib/search.go": "src/kglib/search.go",
+		"/src/../src/a.go":     "src/a.go",
+		"/":                    "",
+		"/..":                  "",
+	}
+	// Raw: no volume, so nothing in the request places it, and the dialect is
+	// refused with its spelling intact for the error message to name.
+	windows := map[string]string{
+		"/src/kglib/search.go": "/src/kglib/search.go",
+		"/src/../src/a.go":     "/src/../src/a.go",
+		"/":                    "/",
+		"/..":                  "/..",
+	}
+
+	// Every input here must really be the dialect this test is about; otherwise
+	// it would pin host-dependence for a kind that has none, and pass for the
+	// wrong reason. Checked against classifyPath, which is host-independent by
+	// construction, so this half asserts the same thing on both legs.
+	for in := range posix {
+		if kind, _ := classifyPath(in); kind != pathPOSIXRoot {
+			t.Fatalf("classifyPath(%q) = %v, want pathPOSIXRoot: this test only covers the rooted-no-volume dialect", in, kind)
+		}
+	}
+
+	want, why := posix, "off Windows the root is placeable, so it is trimmed"
+	if runtime.GOOS == "windows" {
+		want, why = windows, "on Windows the volumeless root is refused, so the raw string comes back"
+	}
+	for in, w := range want {
+		if got := NormalizeFilePath(in); got != w {
+			t.Errorf("NormalizeFilePath(%q) = %q, want %q (%s)", in, got, w, why)
+		}
+	}
+
+	// The two halves must actually DISAGREE on every input. Without this, the
+	// cheapest way to make a future failure go away is to copy one table over
+	// the other, which would pass on both legs while asserting nothing about the
+	// host split -- and on the POSIX leg would silently re-admit the laundering
+	// this package spent three releases removing.
+	for in := range posix {
+		if posix[in] == windows[in] {
+			t.Errorf("the two host expectations agree for %q (%q); then this test no longer pins any host-dependence", in, posix[in])
 		}
 	}
 }

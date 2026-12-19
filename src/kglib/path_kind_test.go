@@ -58,16 +58,24 @@ func TestClassifyPathNamesTheOffendingPart(t *testing.T) {
 		"//fileserver/repo/a.go": "fileserver",
 		`\src\a.go`:              `\`,
 		`\\\Users\someone\x.go`:  `\`,
+		// Described too, though a POSIX host resolves it: the descriptor is a
+		// property of the string, and Windows refuses this dialect because a
+		// leading separator with no volume behind it names the root of whichever
+		// drive the process is on. The earlier rule here was "a resolvable
+		// dialect gets no descriptor", which tied a property of the string to a
+		// property of a host and left the Windows refusal with nothing to name.
+		"/src/a.go": "/",
 	} {
 		_, what := classifyPath(in)
 		if !strings.Contains(what, want) {
 			t.Errorf("classifyPath(%q) descriptor %q does not name %q", in, what, want)
 		}
 	}
-	// A resolvable dialect gets no descriptor: there is nothing to report.
-	for _, in := range []string{"src/a.go", "/src/a.go", `src\a.go`} {
+	// Only a RELATIVE path gets no descriptor: it has no root to report. That is
+	// the line, and it is host-independent -- which "resolvable" was not.
+	for _, in := range []string{"src/a.go", `src\a.go`, "src/kglib/../kglib/a.go"} {
 		if _, what := classifyPath(in); what != "" {
-			t.Errorf("classifyPath(%q) described %q for a resolvable path", in, what)
+			t.Errorf("classifyPath(%q) described %q for a path with no root at all", in, what)
 		}
 	}
 }

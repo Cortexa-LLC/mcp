@@ -61,8 +61,10 @@ func (s *Store) GetFileContext(projectID, filePath string) ([]*Entity, error) {
 	//
 	// classifyPath, not filepath.IsAbs: absoluteness-per-GOOS is what let the
 	// Windows dialects through, and this check must not re-learn that mistake.
-	// It is reached only for the dialects foreignWindowsPath left alone, which
-	// off Windows means pathPOSIXRoot and on Windows means any rooted form.
+	// It is reached only for the dialects foreignWindowsPath left alone -- off
+	// Windows pathPOSIXRoot, and on Windows the two volume-bearing roots
+	// (pathWindowsDrive and pathWindowsUNC), which filepath can place and
+	// ResolveFilePath therefore strips when they lie inside the project.
 	if kind, _ := classifyPath(filePath); kind != pathRelative {
 		return nil, fmt.Errorf("file path %q cannot be resolved here: it names a location outside this project; pass a path relative to the project root, as the indexer records them",
 			filePath)

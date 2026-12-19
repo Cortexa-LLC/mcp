@@ -23,6 +23,16 @@ too, where a backslash is a legal filename character: a log file literally named
 once would index only the first. Graphs indexed anywhere else are otherwise unaffected,
 their ids having always been slash-separated.
 
+**Windows-hosted servers refuse two path spellings they used to accept.** A path rooted
+with no volume -- `\src\a.go` or `/src/a.go` -- is now refused with an error naming the
+root, where it used to be reinterpreted as project-relative. Send a path relative to the
+project root instead, which is how the indexer records every file id and what the error
+says. No graph change and no re-index: only the answer to those two spellings differs.
+A drive-rooted path (`C:\repo\src\a.go`) and a UNC root are unaffected -- they carry a
+volume, so they resolve exactly as before. POSIX-hosted servers are unaffected entirely;
+they already refused the backslash form and gained the same refusal for rooted paths one
+release earlier.
+
 Nothing else here needs a migration. The storage schema, the embed text recipe (still 3)
 and the Kuzu dependency are all unchanged, so there is no `kg migrate` and no
 `kg embed --reset` to run — and the rewritten `get_file_context` traverses `CONTAINS`
@@ -86,6 +96,38 @@ are detailed under Changed below:
   - The cost is a POSIX path that legitimately begins with a backslash -- a file named
     `\weird` in the repository root -- which is refused rather than looked up. Same trade
     as the drive-element check, for the same reason.
+
+- **A Windows-hosted server laundered a volumeless root into a project-relative path.**
+  The last member of this family, and the one the two releases before it documented rather
+  than fixed. `\src\a.go` and `/src/a.go` both have `volumeNameLen` 0 on Windows -- no
+  drive letter, and not two leading separators -- so `filepath.IsAbs` is false for both,
+  `ResolveFilePath`'s `filepath.Rel` branch never ran, and `NormalizeFilePath` trimmed the
+  leading separator as though it were a project-relative convenience form. A Windows
+  caller sending `\Users\someone\project\src\a.go` got a lookup for
+  `Users/someone/project/src/a.go`, which a repository with a top-level `Users` directory
+  answers with the **wrong file** -- the same defect removed off Windows one release
+  earlier, retained here because the authors could not exercise the platform locally.
+  - The fix is one entry in the build-tagged policy table, not new logic:
+    `unresolvableHere` now refuses `pathWindowsRoot` and `pathPOSIXRoot` on Windows. The
+    dialect/host split already routed a refused dialect to a named error at every entry
+    point, so the mechanism was there -- the Windows table was simply wrong.
+  - **The split is the volume, not the dialect.** A drive element or a UNC host gives
+    `volumeNameLen > 0`, so `filepath` places the path and containment is measured the
+    usual way; those two resolve as before. A volumeless root means "the root of the
+    current drive", which is process state rather than anything the request carries.
+  - Deliberately **not** resolved with `filepath.Abs`, which would place them against the
+    current drive. That is defensible for a local CLI and wrong for a server: the answer
+    would depend on the kg process's working directory, so the same request would resolve
+    differently for two clients of the same graph.
+  - `pathPOSIXRoot` now carries a descriptor (`a root with no drive letter ("/")`). The
+    earlier rule was that a resolvable dialect gets none, which tied a property of the
+    string to a property of a host and left the Windows refusal with nothing to name. Only
+    a path with no root at all is undescribed now.
+  - Two Windows-only tests were pinning the laundering, one of them explicitly as
+    "current behaviour, not desirable behaviour". Both now assert the refusal, with a decoy
+    indexed at the laundered id so a regression answers with the wrong file rather than
+    nothing, and the drive and UNC dialects asserted alongside so the refusal cannot
+    widen unnoticed.
 
 - **An absolute path outside the project was answered with an in-project lookalike.**
   The eighth member of the same family and the first reachable with no Windows dialect
