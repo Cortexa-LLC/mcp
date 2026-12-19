@@ -193,7 +193,7 @@ When connected as an MCP server, Claude has access to these tools:
 | `kg__add_observation` | Record a finding on an existing entity |
 | `kg__link_entities` | Create a typed edge between two entities |
 | `kg__query_graph` | Run a read-only Cypher query against the graph |
-| `kg__get_file_context` | List all entities indexed from a file |
+| `kg__get_file_context` | List all entities indexed from a file, named by a path relative to the project root |
 | `kg__get_preflight_context` | Summarise recent KG activity for agent preflight |
 | `kg__index_project` | Re-index the project (same as `kg index`) |
 | `kg__search_personal_knowledge` | Search the personal store (only if one exists) |
