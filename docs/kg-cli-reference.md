@@ -1087,6 +1087,15 @@ The server resolves the default scope at startup, so `search_knowledge` and
 `get_preflight_context` federate over that scope's layers. `query_graph`,
 `get_file_context`, and the write tools use the scope's own database only.
 
+**`get_file_context` wants a path relative to the project root**, which is how the
+indexer records every file id. A path rooted with no volume behind it — `/src/a.go`,
+or `\src\a.go` — is refused with an error naming the root rather than reinterpreted
+as project-relative, because on a Windows host it means "the root of the current
+drive": server-process state, not anything the request carries. A POSIX-hosted server
+still resolves an absolute path that lies inside the project, stripping the root
+first; a Windows-hosted one does that for the two spellings that carry a volume, a
+drive-rooted path (`C:\repo\src\a.go`) and a UNC root.
+
 If a [personal store](kg-personal-store.md) exists, the server also offers
 `search_personal_knowledge`. Recording personal knowledge is off unless enabled:
 
